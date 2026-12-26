@@ -173,7 +173,7 @@ function context() {
 
 // Feature modules (feedback, fixer) register themselves here as they land.
 function loadExtensions() {
-  for (const name of ['feedback']) {
+  for (const name of ['feedback', 'fixerExt']) {
     const mod = require(`./${name}`);
     extensions.push(mod.setup(context()));
   }
