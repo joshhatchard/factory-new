@@ -11,7 +11,14 @@ const { AppManager } = require('./appManager');
 app.setName('Factory');
 app.setPath('userData', path.join(app.getPath('appData'), 'Factory'));
 
-if (!app.requestSingleInstanceLock()) app.quit();
+const log = require('./log');
+log.setup(app);
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  console.log('Another Factory is already running; asking it to show its window.');
+  app.quit();
+}
 
 let cfg;
 let configFile;
@@ -44,11 +51,12 @@ function broadcast() {
 
 const trayIconPath = path.join(__dirname, '..', '..', 'assets', 'trayTemplate.png');
 const hasTrayIcon = fs.existsSync(trayIconPath);
+let trayIconLoaded = false;
 
 function trayGlyph() {
   const statuses = cfg.apps.map((a) => manager.status(a.id));
   const crashed = statuses.includes('crashed');
-  if (hasTrayIcon) return crashed ? '!' : ''; // the icon itself is the marker
+  if (trayIconLoaded) return crashed ? '!' : ''; // the icon itself is the marker
   if (crashed) return '◆!';
   if (statuses.includes('running')) return '◆';
   return '◇';
@@ -209,6 +217,16 @@ function loadExtensions() {
 }
 
 app.whenReady().then(async () => {
+  try {
+    await start();
+  } catch (err) {
+    console.error('Factory failed to start:', err && err.stack ? err.stack : err);
+    dialog.showErrorBox('Factory could not start', `${err && err.message}\n\nDetails are in ${log.path()}`);
+  }
+});
+
+async function start() {
+  if (!gotLock) return;
   if (process.platform === 'darwin') await loadShellPath().catch(() => false);
   if (process.platform === 'darwin' && app.dock) app.dock.hide();
   // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
@@ -221,19 +239,31 @@ app.whenReady().then(async () => {
 
   registerIpc();
   applyOpenAtLogin();
-  const icon = hasTrayIcon ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty();
-  if (hasTrayIcon) icon.setTemplateImage(true);
+  let icon = hasTrayIcon ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty();
+  if (icon.isEmpty()) {
+    console.warn(`Tray icon missing at ${trayIconPath}; using a text marker`);
+    trayIconLoaded = false;
+  } else {
+    icon.setTemplateImage(true);
+    trayIconLoaded = true;
+  }
   tray = new Tray(icon);
+  console.log('Menu-bar icon created');
   tray.setToolTip('Factory');
   loadExtensions();
   updateTray();
   manager.startWatching();
 
   if (cfg.selectedAppId) manager.start(cfg.selectedAppId);
-  if (!cfg.apps.length || process.env.FACTORY_SHOW_WINDOW) showWindow(process.env.FACTORY_SHOW_WINDOW);
-});
+  // Always open the window at launch, so there's something to see even if the
+  // menu-bar icon is hidden (for example behind the MacBook notch).
+  showWindow(process.env.FACTORY_SHOW_WINDOW || '');
+  console.log('Factory ready');
+}
 
-app.on('second-instance', showWindow);
+app.on('second-instance', () => cfg && showWindow());
+// Opening Factory again from Applications or Spotlight while it's running.
+app.on('activate', () => cfg && showWindow());
 app.on('window-all-closed', () => {}); // stay in the menu bar
 
 let quitting = false;
