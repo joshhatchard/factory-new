@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   defaultEngine: 'claude',
   fixerPaused: false,
   openAtLogin: false,
+  showInDock: false,
   customEngines: [],
 };
 

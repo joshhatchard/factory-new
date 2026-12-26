@@ -40,6 +40,7 @@
     root.innerHTML = `
       ${sw('autoApprove', 'Auto-approve tickets', 'On: your comment becomes an approved ticket and an engine starts on it. Off: an engine writes the ticket and it waits for you to edit and approve it.', s.autoApprove)}
       ${sw('autoMerge', 'Auto-merge fixes', 'On: a fix PR merges once checks pass, and your app restarts on it. Off: PRs wait for you on GitHub.', s.autoMerge)}
+      ${state.isMac ? sw('showInDock', 'Show in Dock', 'Adds Factory to the Dock as well as the menu bar, so you can always click it open.', s.showInDock) : ''}
       ${state.canOpenAtLogin ? sw('openAtLogin', 'Open at login', 'Starts Factory in the menu bar when you log in to your Mac.', s.openAtLogin) : ''}
       ${sw('fixerPaused', 'Pause fixing', 'Stops engines picking up new tickets. Tickets still get filed.', s.fixerPaused)}
       <div class="card">
