@@ -1,0 +1,203 @@
+// Files, lists and updates factory tickets (GitHub Issues).
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const labels = require('./labels');
+const tickets = require('./tickets');
+const engines = require('./engines');
+const { runEngine, installed } = require('./engineRunner');
+
+class TicketService extends EventEmitter {
+  constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed }) {
+    super();
+    this.getConfig = getConfig;
+    this.gh = gh;
+    this.dataDir = dataDir;
+    this.runEngine = runEngineFn;
+    this.installedFn = installedFn;
+    this.issues = {}; // appId -> {items, error, at}
+    this.pending = []; // tickets being filed: {id, appId, title, step}
+    this.labelsReady = new Set();
+    this.installedCache = null;
+  }
+
+  screensDir() {
+    const d = path.join(this.dataDir, 'screens');
+    fs.mkdirSync(d, { recursive: true });
+    return d;
+  }
+
+  app(id) {
+    return this.getConfig().apps.find((a) => a.id === id);
+  }
+
+  async engineInstalled() {
+    if (!this.installedCache) this.installedCache = await this.installedFn(this.getConfig().settings.customEngines);
+    return this.installedCache;
+  }
+
+  // The engine to write tickets with: the app's engine if it can draft,
+  // otherwise the first installed engine that can.
+  async draftEngine(app) {
+    const settings = this.getConfig().settings;
+    const custom = settings.customEngines;
+    const have = await this.engineInstalled();
+    const preferred = [app.engine, settings.defaultEngine, 'claude', 'codex', 'gemini'].filter(Boolean);
+    for (const id of preferred) {
+      const e = engines.find(id, custom);
+      if (e && e.canDraft && have[id]) return id;
+    }
+    return null;
+  }
+
+  async ensureLabels(repo) {
+    if (this.labelsReady.has(repo)) return;
+    await this.gh.ensureLabels(repo, labels.DEFINITIONS);
+    this.labelsReady.add(repo);
+  }
+
+  // Comment + screenshot -> issue. Files a raw issue first so nothing is lost,
+  // then writes it up properly and moves it to draft or approved.
+  async file({ appId, comment, screenshotPath }) {
+    const app = this.app(appId);
+    if (!app) throw new Error('Pick an app first');
+    if (!app.repo) throw new Error(`${app.name} has no GitHub repo set`);
+    if (!String(comment || '').trim()) throw new Error('Write a comment first');
+    const settings = this.getConfig().settings;
+    const pendingItem = { id: `p${Date.now()}`, appId, title: tickets.rawTitle(comment), step: 'Filing' };
+    this.pending.push(pendingItem);
+    this.emit('change');
+    const step = (s) => { pendingItem.step = s; this.emit('change'); };
+
+    try {
+      await this.ensureLabels(app.repo);
+      let screenshotName = null;
+      let localShot = null;
+      let screenshotUrl = null;
+      if (screenshotPath && fs.existsSync(screenshotPath)) {
+        screenshotName = `${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+        localShot = path.join(this.screensDir(), screenshotName);
+        fs.copyFileSync(screenshotPath, localShot);
+        step('Uploading screenshot');
+        try {
+          screenshotUrl = await this.gh.uploadScreenshot(app.repo, localShot, screenshotName);
+        } catch (err) {
+          this.emit('warn', `Screenshot upload failed: ${err.message}`);
+        }
+      }
+
+      step('Creating issue');
+      const issue = await this.gh.createIssue(app.repo, {
+        title: tickets.rawTitle(comment),
+        body: tickets.formatBody({ comment, screenshotUrl, appName: app.name, screenshotName }),
+        labels: labels.withState([], 'drafting'),
+      });
+
+      step('Writing up the ticket');
+      let draft = null;
+      const engineId = await this.draftEngine(app);
+      if (engineId) {
+        const res = await this.runEngine({
+          engineId,
+          mode: 'draft',
+          prompt: tickets.draftPrompt({
+            appName: app.name,
+            comment,
+            screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
+          }),
+          cwd: app.path,
+          screenshot: localShot,
+          addDirs: localShot ? [this.screensDir()] : [],
+          customEngines: settings.customEngines,
+          workDir: path.join(this.dataDir, 'runs'),
+          timeoutMs: 5 * 60 * 1000,
+        });
+        draft = res.ok ? tickets.parseDraft(res.text) : null;
+      }
+
+      const state = settings.autoApprove ? 'approved' : 'draft';
+      const fields = { labels: labels.withState(issue.labels, state) };
+      if (draft) {
+        fields.title = draft.title;
+        fields.body = tickets.formatBody({ comment, draft, screenshotUrl, appName: app.name, screenshotName });
+      }
+      const updated = await this.gh.updateIssue(app.repo, issue.number, fields);
+      await this.refresh(appId);
+      return updated;
+    } finally {
+      this.pending = this.pending.filter((p) => p !== pendingItem);
+      this.emit('change');
+    }
+  }
+
+  localScreenshot(issue) {
+    const meta = tickets.readMeta(issue.body);
+    if (!meta || !meta.screenshot) return null;
+    const p = path.join(this.screensDir(), path.basename(meta.screenshot));
+    return fs.existsSync(p) ? p : null;
+  }
+
+  async refresh(appId) {
+    const app = this.app(appId);
+    if (!app || !app.repo) return;
+    try {
+      const items = await this.gh.listIssues(app.repo, labels.BASE);
+      this.issues[appId] = { items: items.map(summarize), error: null, at: Date.now() };
+    } catch (err) {
+      this.issues[appId] = { items: this.issues[appId]?.items || [], error: err.message, at: Date.now() };
+    }
+    this.emit('change');
+  }
+
+  async refreshAll() {
+    for (const a of this.getConfig().apps) await this.refresh(a.id);
+  }
+
+  async setState(appId, number, state) {
+    const app = this.app(appId);
+    const issue = await this.gh.getIssue(app.repo, number);
+    await this.gh.setIssueLabels(app.repo, number, labels.withState(issue.labels, state));
+    await this.refresh(appId);
+  }
+
+  approve(appId, number) { return this.setState(appId, number, 'approved'); }
+  retry(appId, number) { return this.setState(appId, number, 'approved'); }
+
+  async edit(appId, number, { title, body }) {
+    const app = this.app(appId);
+    await this.gh.updateIssue(app.repo, number, { title, body });
+    await this.refresh(appId);
+  }
+
+  async setEngine(appId, number, engineId) {
+    const app = this.app(appId);
+    const issue = await this.gh.getIssue(app.repo, number);
+    await this.gh.setIssueLabels(app.repo, number, labels.withEngine(labels.names(issue.labels), engineId || null));
+    await this.refresh(appId);
+  }
+
+  async close(appId, number) {
+    const app = this.app(appId);
+    await this.gh.updateIssue(app.repo, number, { state: 'closed', state_reason: 'not_planned' });
+    await this.refresh(appId);
+  }
+
+  state() {
+    return { tickets: this.issues, pendingTickets: this.pending };
+  }
+}
+
+function summarize(i) {
+  return {
+    number: i.number,
+    title: i.title,
+    body: i.body || '',
+    url: i.html_url,
+    state: labels.stateOf(i.labels),
+    engine: labels.engineOf(i.labels),
+    labels: labels.names(i.labels),
+    updatedAt: i.updated_at,
+  };
+}
+
+module.exports = { TicketService, summarize };

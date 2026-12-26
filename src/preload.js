@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 // Feature channels the windows may use beyond the named calls below.
-const OPEN_PREFIXES = ['tickets:', 'feedback:', 'engines:'];
+const OPEN_PREFIXES = ['tickets:', 'feedback:', 'engines:', 'fixer:', 'tab'];
 const allowed = (channel) => OPEN_PREFIXES.some((p) => channel.startsWith(p));
 
 const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);

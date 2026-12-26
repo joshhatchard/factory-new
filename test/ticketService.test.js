@@ -1,0 +1,90 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { TicketService } = require('../src/main/ticketService');
+const { tmpdir } = require('./helpers');
+
+function fakeGh() {
+  const calls = [];
+  let n = 0;
+  const issues = {};
+  return {
+    calls,
+    issues,
+    ensureLabels: async () => calls.push('labels'),
+    uploadScreenshot: async (repo, file, name) => { calls.push(['upload', name]); return `https://github.com/${repo}/blob/factory-screenshots/.factory/screens/${name}?raw=true`; },
+    createIssue: async (repo, f) => { n++; issues[n] = { number: n, ...f, labels: f.labels.map((name) => ({ name })) }; calls.push(['create', f]); return issues[n]; },
+    updateIssue: async (repo, num, f) => { Object.assign(issues[num], f); calls.push(['update', f]); return issues[num]; },
+    getIssue: async (repo, num) => issues[num],
+    setIssueLabels: async (repo, num, labels) => { issues[num].labels = labels.map((name) => ({ name })); calls.push(['labels', labels]); },
+    listIssues: async () => Object.values(issues).map((i) => ({ ...i, html_url: 'u' })),
+  };
+}
+
+function setup({ autoApprove = false, draftText = '{"title":"Fix the export button","problem":"It is cut off","acceptance":["Visible"]}', ok = true } = {}) {
+  const dataDir = tmpdir();
+  const cfg = { apps: [{ id: 'a', name: 'Variant', path: dataDir, repo: 'josh/variant', engine: null }], settings: { autoApprove, defaultEngine: 'claude', customEngines: [] } };
+  const gh = fakeGh();
+  const runs = [];
+  const svc = new TicketService({
+    getConfig: () => cfg,
+    gh,
+    dataDir,
+    runEngineFn: async (o) => { runs.push(o); return { ok, text: draftText }; },
+    installedFn: async () => ({ claude: true, codex: false, gemini: false, aider: false }),
+  });
+  return { svc, gh, runs, dataDir, cfg };
+}
+
+test('files a raw issue, drafts it, then waits for approval when auto-approve is off', async () => {
+  const { svc, gh, runs, dataDir } = setup();
+  const shot = path.join(dataDir, 'cap.png');
+  fs.writeFileSync(shot, 'png');
+  const issue = await svc.file({ appId: 'a', comment: 'export is cut off', screenshotPath: shot });
+  const create = gh.calls.find((c) => c[0] === 'create')[1];
+  assert.deepEqual(create.labels, ['factory', 'factory:drafting']);
+  assert.match(create.body, /Screenshot/);
+  assert.equal(runs[0].engineId, 'claude');
+  assert.equal(runs[0].mode, 'draft');
+  assert.equal(issue.title, 'Fix the export button');
+  assert.deepEqual(issue.labels, ['factory', 'factory:draft']);
+  assert.match(issue.body, /It is cut off/);
+  assert.equal(svc.issues.a.items[0].state, 'draft');
+  assert.ok(svc.localScreenshot(issue));
+});
+
+test('auto-approve sends the ticket straight to the queue', async () => {
+  const { svc } = setup({ autoApprove: true });
+  const issue = await svc.file({ appId: 'a', comment: 'make it blue' });
+  assert.deepEqual(issue.labels, ['factory', 'factory:approved']);
+});
+
+test('keeps the raw comment when drafting fails', async () => {
+  const { svc } = setup({ ok: false });
+  const issue = await svc.file({ appId: 'a', comment: 'make it blue' });
+  assert.equal(issue.title, 'make it blue');
+  assert.deepEqual(issue.labels, ['factory', 'factory:draft']);
+});
+
+test('refuses without a repo or comment', async () => {
+  const { svc, cfg } = setup();
+  await assert.rejects(svc.file({ appId: 'a', comment: '  ' }), /comment/);
+  cfg.apps[0].repo = null;
+  await assert.rejects(svc.file({ appId: 'a', comment: 'x' }), /no GitHub repo/);
+});
+
+test('approve and engine choice change labels only', async () => {
+  const { svc, gh } = setup();
+  const issue = await svc.file({ appId: 'a', comment: 'x' });
+  await svc.setEngine('a', issue.number, 'codex');
+  await svc.approve('a', issue.number);
+  const names = gh.issues[issue.number].labels.map((l) => l.name).sort();
+  assert.deepEqual(names, ['engine:codex', 'factory', 'factory:approved']);
+});
+
+test('draft engine falls back when the app engine cannot draft', async () => {
+  const { svc, cfg } = setup();
+  cfg.apps[0].engine = 'aider';
+  assert.equal(await svc.draftEngine(cfg.apps[0]), 'claude');
+});
