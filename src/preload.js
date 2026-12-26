@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('factory', {
   revealApp: invoke('app:reveal'),
   setSetting: invoke('settings:set'),
   openUrl: invoke('open:url'),
+  quit: invoke('app:quit'),
   invoke: (channel, ...args) =>
     allowed(channel) ? ipcRenderer.invoke(channel, ...args) : Promise.reject(new Error('Blocked channel')),
   onState: listen('state'),

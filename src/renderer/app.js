@@ -122,7 +122,20 @@ factory.onLog(({ id, entry }) => {
   if (atBottom) box.scrollTop = box.scrollHeight;
 });
 
+// Everything in the menu-bar menu is also here, for when the icon is hidden.
+function renderQuick() {
+  const s = state.settings || {};
+  const box = (key, label) => `<label class="${s[key] ? 'on' : ''}"><input type="checkbox" data-q="${key}" ${s[key] ? 'checked' : ''}/>${label}</label>`;
+  $('#quick').innerHTML = `${box('autoApprove', 'Auto-approve')}${box('autoMerge', 'Auto-merge')}
+    <button class="btn primary" id="q-feedback">Give feedback</button>
+    <button class="btn" id="q-quit" title="Stops Factory and the apps it is running">Quit</button>`;
+  document.querySelectorAll('[data-q]').forEach((el) => el.addEventListener('change', () => factory.setSetting(el.dataset.q, el.checked)));
+  $('#q-feedback').addEventListener('click', () => factory.invoke('feedback:start'));
+  $('#q-quit').addEventListener('click', () => factory.quit());
+}
+
 function render() {
+  renderQuick();
   if (!viewingId || !state.apps.some((a) => a.id === viewingId)) viewingId = state.selectedAppId || state.apps[0]?.id || null;
   renderAppList();
   const focused = document.activeElement?.id;

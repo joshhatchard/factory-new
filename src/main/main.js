@@ -7,17 +7,31 @@ const git = require('./git');
 const { loadShellPath } = require('./shell');
 const { AppManager } = require('./appManager');
 
-// Same data folder whether run with `npm start` or as Factory.app.
+// The installed app and a copy run with `npm start` use separate data
+// folders, so they never block each other.
 app.setName('Factory');
-app.setPath('userData', path.join(app.getPath('appData'), 'Factory'));
+app.setPath('userData', path.join(app.getPath('appData'), app.isPackaged ? 'Factory' : 'Factory Dev'));
 
 const log = require('./log');
 log.setup(app);
 
-const gotLock = app.requestSingleInstanceLock();
+const { clearStaleLock } = require('./singleton');
+console.log(`Single-instance check: ${clearStaleLock(app.getPath('userData'))}`);
+
+let gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  console.log('Another Factory is already running; asking it to show its window.');
-  app.quit();
+  // Either another Factory is running (it will show its window), or the lock
+  // was stale and something still held it. Retry once after clearing.
+  const why = clearStaleLock(app.getPath('userData'));
+  console.log(`Could not get the single-instance lock: ${why}`);
+  if (why.startsWith('cleared') && !process.argv.includes('--factory-relaunched')) {
+    console.log('Relaunching after clearing the stale lock');
+    app.relaunch({ args: [...process.argv.slice(1), '--factory-relaunched'] });
+    app.exit(0);
+  } else {
+    console.log('Another Factory is already running; asking it to show its window, then exiting.');
+    app.quit();
+  }
 }
 
 let cfg;
@@ -39,6 +53,7 @@ function state() {
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
     canOpenAtLogin: canOpenAtLogin(),
+    isMac: process.platform === 'darwin',
   };
   for (const ext of extensions) if (ext.state) Object.assign(base, ext.state());
   return base;
@@ -64,6 +79,12 @@ function trayGlyph() {
 
 function canOpenAtLogin() {
   return app.isPackaged && process.platform === 'darwin';
+}
+
+function applyDock() {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  if (cfg.settings.showInDock) app.dock.show().catch?.(() => {});
+  else app.dock.hide();
 }
 
 function applyOpenAtLogin() {
@@ -185,8 +206,10 @@ function registerIpc() {
     cfg = config.normalize(cfg);
     saveConfig();
     if (key === 'openAtLogin') applyOpenAtLogin();
+    if (key === 'showInDock') applyDock();
     for (const ext of extensions) ext.onSettings?.(key, value);
   });
+  ipcMain.handle('app:quit', () => app.quit());
   ipcMain.handle('open:url', (_e, url) => {
     if (/^https:\/\/github\.com\//.test(url)) shell.openExternal(url);
   });
@@ -228,7 +251,6 @@ app.whenReady().then(async () => {
 async function start() {
   if (!gotLock) return;
   if (process.platform === 'darwin') await loadShellPath().catch(() => false);
-  if (process.platform === 'darwin' && app.dock) app.dock.hide();
   // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]));
   configFile = path.join(app.getPath('userData'), 'config.json');
@@ -239,6 +261,7 @@ async function start() {
 
   registerIpc();
   applyOpenAtLogin();
+  applyDock();
   let icon = hasTrayIcon ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty();
   if (icon.isEmpty()) {
     console.warn(`Tray icon missing at ${trayIconPath}; using a text marker`);
