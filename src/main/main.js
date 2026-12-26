@@ -78,8 +78,10 @@ function selectAndStart(id) {
   manager.start(id);
 }
 
-function showWindow() {
+function showWindow(tab) {
+  if (typeof tab !== 'string') tab = '';
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (tab) mainWindow.webContents.send('tab', tab);
     mainWindow.show();
     mainWindow.focus();
     return;
@@ -92,7 +94,7 @@ function showWindow() {
     autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
-  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { hash: tab || '' });
   mainWindow.on('closed', () => (mainWindow = null));
 }
 
@@ -153,8 +155,10 @@ function registerIpc() {
   });
 }
 
+let sharedContext;
 function context() {
-  return {
+  if (sharedContext) return sharedContext;
+  sharedContext = {
     app,
     getConfig: () => cfg,
     saveConfig,
@@ -164,11 +168,12 @@ function context() {
     send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
     dataDir: app.getPath('userData'),
   };
+  return sharedContext;
 }
 
 // Feature modules (feedback, fixer) register themselves here as they land.
 function loadExtensions() {
-  for (const name of []) {
+  for (const name of ['feedback']) {
     const mod = require(`./${name}`);
     extensions.push(mod.setup(context()));
   }
@@ -190,7 +195,7 @@ app.whenReady().then(() => {
   manager.startWatching();
 
   if (cfg.selectedAppId) manager.start(cfg.selectedAppId);
-  if (!cfg.apps.length || process.env.FACTORY_SHOW_WINDOW) showWindow();
+  if (!cfg.apps.length || process.env.FACTORY_SHOW_WINDOW) showWindow(process.env.FACTORY_SHOW_WINDOW);
 });
 
 app.on('second-instance', showWindow);

@@ -1,0 +1,66 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const { makeGh } = require('../src/main/github');
+
+function ghWith(responses) {
+  const seen = [];
+  const gh = makeGh(async (args, opts) => {
+    const path = args[5];
+    seen.push({ args, input: opts.input });
+    const r = responses(path, args, opts);
+    return typeof r === 'string' ? { code: 0, stdout: r, stderr: '' } : r;
+  });
+  return { gh, seen };
+}
+
+test('api sends JSON bodies on stdin', async () => {
+  const { gh, seen } = ghWith(() => '{"number":5}');
+  const res = await gh.createIssue('o/r', { title: 't', body: 'b', labels: ['factory'] });
+  assert.equal(res.number, 5);
+  assert.deepEqual(seen[0].args.slice(0, 3), ['api', '-X', 'POST']);
+  assert.deepEqual(JSON.parse(seen[0].input), { title: 't', body: 'b', labels: ['factory'] });
+});
+
+test('listIssues drops pull requests', async () => {
+  const { gh } = ghWith(() => JSON.stringify([{ number: 1 }, { number: 2, pull_request: {} }]));
+  assert.deepEqual((await gh.listIssues('o/r')).map((i) => i.number), [1]);
+});
+
+test('ensureLabels ignores labels that already exist', async () => {
+  const { gh } = ghWith(() => ({ code: 1, stdout: '', stderr: 'gh: Validation Failed (HTTP 422)' }));
+  await gh.ensureLabels('o/r', [{ name: 'factory', color: 'fff' }]);
+});
+
+test('errors carry the HTTP status', async () => {
+  const { gh } = ghWith(() => ({ code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }));
+  await assert.rejects(gh.getIssue('o/r', 1), (e) => e.status === 404);
+});
+
+test('checksState combines check runs and statuses', async () => {
+  const make = (runs, statuses) => ghWith((p) => (p.includes('check-runs') ? JSON.stringify({ check_runs: runs }) : JSON.stringify({ statuses }))).gh;
+  assert.equal(await make([], []).checksState('o/r', 's'), 'none');
+  assert.equal(await make([{ status: 'completed', conclusion: 'success' }], []).checksState('o/r', 's'), 'success');
+  assert.equal(await make([{ status: 'in_progress' }], []).checksState('o/r', 's'), 'pending');
+  assert.equal(await make([{ status: 'completed', conclusion: 'failure' }, { status: 'in_progress' }], []).checksState('o/r', 's'), 'failure');
+  assert.equal(await make([], [{ state: 'error' }]).checksState('o/r', 's'), 'failure');
+  assert.equal(await make([{ status: 'completed', conclusion: 'skipped' }], [{ state: 'success' }]).checksState('o/r', 's'), 'success');
+});
+
+test('uploadScreenshot creates the side branch when missing', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gh-')), 's.png');
+  fs.writeFileSync(file, 'PNG');
+  const { gh, seen } = ghWith((p, args) => {
+    if (p === 'repos/o/r') return '{"default_branch":"main"}';
+    if (p.endsWith('heads/factory-screenshots')) return { code: 1, stdout: '', stderr: 'Not Found (HTTP 404)' };
+    if (p.endsWith('heads/main')) return '{"object":{"sha":"abc"}}';
+    return '{}';
+  });
+  const url = await gh.uploadScreenshot('o/r', file, 's.png');
+  assert.equal(url, 'https://github.com/o/r/blob/factory-screenshots/.factory/screens/s.png?raw=true');
+  const put = seen.find((s) => s.args[5] === 'repos/o/r/contents/.factory/screens/s.png');
+  assert.equal(JSON.parse(put.input).content, Buffer.from('PNG').toString('base64'));
+  assert.ok(seen.some((s) => s.args[5] === 'repos/o/r/git/refs'));
+});

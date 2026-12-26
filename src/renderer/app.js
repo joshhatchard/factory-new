@@ -14,6 +14,12 @@ document.querySelectorAll('.tab').forEach((t) =>
   }),
 );
 
+function showTab(name) {
+  document.querySelector(`.tab[data-view="${name}"]`)?.click();
+}
+if (location.hash) setTimeout(() => showTab(location.hash.slice(1)), 0);
+factory.on('tab', showTab);
+
 $('#add-app').addEventListener('click', async () => {
   const added = await factory.addApp();
   if (added) viewingId = added.id;
