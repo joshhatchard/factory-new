@@ -1,0 +1,121 @@
+// Owns the app runners and the "keep up to date with main" loop.
+const { EventEmitter } = require('node:events');
+const { AppRunner } = require('./runner');
+const git = require('./git');
+const { run } = require('./shell');
+
+class AppManager extends EventEmitter {
+  constructor({
+    getConfig,
+    makeRunner = (app) => new AppRunner(app),
+    checkForUpdate = git.checkForUpdate,
+    runInstall = (app, onLine) => run('npm install --no-audit --no-fund', { cwd: app.path, onLine }),
+  }) {
+    super();
+    this.getConfig = getConfig;
+    this.makeRunner = makeRunner;
+    this.checkForUpdate = checkForUpdate;
+    this.runInstall = runInstall;
+    this.runners = new Map();
+    this.checks = {}; // appId -> {at, status, reason}
+    this.busy = new Set();
+    this.timer = null;
+  }
+
+  app(id) {
+    return this.getConfig().apps.find((a) => a.id === id);
+  }
+
+  runner(id) {
+    const app = this.app(id);
+    if (!app) return null;
+    let r = this.runners.get(id);
+    if (!r) {
+      r = this.makeRunner(app);
+      r.on('log', (entry) => this.emit('log', id, entry));
+      r.on('status', () => this.emit('change'));
+      this.runners.set(id, r);
+    }
+    r.app = app; // pick up edits to the run command
+    return r;
+  }
+
+  status(id) {
+    return this.runners.get(id)?.status || 'stopped';
+  }
+
+  start(id) { this.runner(id)?.start(); }
+  stop(id) { return this.runner(id)?.stop(); }
+  restart(id) { return this.runner(id)?.restart(); }
+
+  async remove(id) {
+    await this.stop(id);
+    this.runners.delete(id);
+    delete this.checks[id];
+  }
+
+  async stopAll() {
+    await Promise.all([...this.runners.values()].map((r) => r.stop({ graceMs: 3000 })));
+  }
+
+  // Check one app against GitHub; pull, install and restart when main moved.
+  async check(id) {
+    const app = this.app(id);
+    if (!app || this.busy.has(id)) return null;
+    this.busy.add(id);
+    const r = this.runner(id);
+    try {
+      const prevLogged = this.checks[id]?.lastLogged;
+      const result = await this.checkForUpdate(app.path, app.branch);
+      this.checks[id] = { at: Date.now(), status: result.status, reason: result.reason || null };
+      if (result.status === 'updated') {
+        const n = result.changed?.length ?? 0;
+        r.log(`Pulled new commits from ${app.branch} (${n} file${n === 1 ? '' : 's'} changed)`, 'factory');
+        if (result.needsInstall) {
+          r.log('Dependencies changed, running npm install', 'factory');
+          const res = await this.runInstall(app, (l) => r.log(l, 'install'));
+          if (res.code !== 0) {
+            r.log('npm install failed, app not restarted', 'factory');
+            this.checks[id] = { at: Date.now(), status: 'error', reason: 'npm install failed' };
+            return result;
+          }
+        }
+        if (r.status === 'running') {
+          r.log('Restarting on the new code', 'factory');
+          await r.restart();
+        }
+        this.emit('updated', id, result);
+      } else if (result.status === 'error' || result.status === 'skipped') {
+        if (prevLogged !== result.reason) r.log(`Auto-update: ${result.reason}`, 'factory');
+        this.checks[id].lastLogged = result.reason;
+      }
+      return result;
+    } finally {
+      this.busy.delete(id);
+      this.emit('change');
+    }
+  }
+
+  async checkAll() {
+    for (const app of this.getConfig().apps) {
+      if (app.autoPull) await this.check(app.id);
+    }
+  }
+
+  startWatching() {
+    this.stopWatching();
+    const loop = async () => {
+      await this.checkAll().catch(() => {});
+      const secs = this.getConfig().settings.pollSeconds;
+      this.timer = setTimeout(loop, secs * 1000);
+    };
+    this.timer = setTimeout(loop, 2000);
+  }
+
+  stopWatching() {
+    clearTimeout(this.timer);
+    this.timer = null;
+  }
+}
+
+module.exports = { AppManager };
