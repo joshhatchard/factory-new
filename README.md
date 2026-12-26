@@ -22,14 +22,18 @@ brew install gh
 gh auth login
 gh auth setup-git
 
-# 3. Get the factory and start it
+# 3. Get the factory and install it as a Mac app
 git clone https://github.com/joshhatchard/factory-new.git ~/Desktop/factory
 cd ~/Desktop/factory
-npm install
-npm start
+npm run install-app
 ```
 
-A ◇ appears in the menu bar (◆ when an app is running). The Factory window opens the first time.
+`npm run install-app` builds **Factory.app**, puts it in Applications and opens it. A diamond appears in the menu bar. There's no Dock icon, and it keeps running after you close Terminal.
+
+- **Open at login:** tick it in the menu-bar menu (or Settings) so Factory starts whenever you log in.
+- **Updating Factory itself:** `cd ~/Desktop/factory && git pull && npm run install-app`.
+- **If macOS says it can't open Factory:** right-click Factory in Applications and choose **Open**, or run `xattr -cr /Applications/Factory.app`. The install script already does this, so you shouldn't need it.
+- **Running from source instead:** `npm start` still works for development, but closing Terminal stops it.
 
 ### Register Variant
 
@@ -41,13 +45,13 @@ The app you had running starts again by itself next time you open the factory.
 
 ### Give feedback
 
-- Press **Cmd+Shift+.** anywhere (or choose **Give feedback…** from the menu bar).
+- Press **Control+Option+F** (⌃⌥F) anywhere (or choose **Give feedback…** from the menu bar).
 - Drag over the part of the screen you mean (or press Space and click a window). Esc cancels.
 - Type what should change and press **Cmd+Return**.
 
-The first time, macOS asks to allow screen recording. Allow it for **Terminal** (the app you ran `npm start` from) in System Settings > Privacy & Security > Screen & System Audio Recording, then quit and restart the factory.
+The first time, macOS asks to allow screen recording. Turn it on for **Factory** in System Settings > Privacy & Security > Screen & System Audio Recording, then quit Factory from the menu bar and open it again. After reinstalling Factory, macOS may ask again; if screenshots come out blank, turn Factory off and on in that list.
 
-The factory files the issue on that app's repo right away, then has your engine read the code and write it up properly (problem, expected result, where to look, acceptance criteria). You can change the shortcut in Settings.
+The factory files the issue on that app's repo right away, then has your engine read the code and write it up properly (problem, expected result, where to look, acceptance criteria). If that shortcut clashes with another app, click the shortcut box in Settings and press the keys you want instead.
 
 ### The switches
 
@@ -85,6 +89,17 @@ Tickets are ordinary GitHub Issues. The state is in labels, so a cloud agent or 
 - `factory:needs-help`: needs a person
 
 Screenshots are stored on a `factory-screenshots` branch of the same repo (never merged), so they show in the issue for anyone with access to the private repo.
+
+## Daily use
+
+1. **Start your app** from the menu bar (click the diamond, then the app, then **Start**). Leave it running. When a fix merges into `main`, Factory pulls it and restarts the app, so you never run `npm run dev` again.
+2. **Use the app as normal.** When something's off, press **⌃⌥F**, drag over it, write what should change, press **Cmd+Return**.
+3. **Approve tickets** (when Auto-approve is off): open Factory > **Tickets**. Each ticket shows its state. Click **Edit** to tweak the write-up, **Approve** to queue it, or change the engine in the dropdown.
+4. **Let it work.** The engine picks up approved tickets one at a time. The Tickets tab shows what it's doing; click **Engine log** to watch.
+5. **Merge** (when Auto-merge is off): you get a notification when a PR is ready. Review and merge it on GitHub, and your app restarts on it.
+6. **When something needs you**, the ticket says **Needs help** with the reason in a GitHub comment. Fix the cause, then click **Try again**.
+
+Going out? Turn on **Auto-approve tickets** and **Auto-merge fixes** in the menu bar and leave your Mac on. Want more control? Turn them off, and everything waits for you.
 
 ## Development
 

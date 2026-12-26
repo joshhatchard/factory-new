@@ -86,4 +86,17 @@ function spawnLong(cmd, { cwd, onLine, extraEnv } = {}) {
   return child;
 }
 
-module.exports = { env, shellQuote, loginShell, runFile, run, spawnLong, lineStream };
+// Apps opened from Finder get a bare PATH, so tools installed through
+// Homebrew, nvm or the Claude/Codex installers aren't found. Ask the user's
+// interactive login shell for its PATH once and use that.
+async function loadShellPath(exec = runFile) {
+  const marker = '__FACTORY_PATH__';
+  const r = await exec(loginShell(), ['-ilc', `printf '${marker}%s${marker}' "$PATH"`], { timeoutMs: 8000 });
+  const m = (r.stdout || '').match(new RegExp(`${marker}(.*?)${marker}`));
+  if (!m) return false;
+  const merged = [...m[1].split(':'), ...(process.env.PATH || '').split(':')].filter(Boolean);
+  process.env.PATH = [...new Set(merged)].join(':');
+  return true;
+}
+
+module.exports = { loadShellPath, env, shellQuote, loginShell, runFile, run, spawnLong, lineStream };

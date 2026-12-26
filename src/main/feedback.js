@@ -5,6 +5,7 @@ const { captureRegion } = require('./capture');
 const { makeGh } = require('./github');
 const { TicketService } = require('./ticketService');
 const engines = require('./engines');
+const { prettyShortcut } = require('./config');
 
 function setup(ctx) {
   const { getConfig, broadcast, dataDir } = ctx;
@@ -59,11 +60,17 @@ function setup(ctx) {
     globalShortcut.unregisterAll();
     const accel = getConfig().settings.shortcut;
     shortcutError = null;
+    const pretty = prettyShortcut(accel);
     try {
-      if (!globalShortcut.register(accel, startFeedback)) shortcutError = `Shortcut ${accel} is taken by another app`;
+      if (!globalShortcut.register(accel, startFeedback)) shortcutError = `${pretty} is taken by another app. Pick another shortcut in Settings.`;
     } catch (err) {
-      shortcutError = `Shortcut ${accel} is not valid`;
+      shortcutError = `${pretty || 'That'} is not a valid shortcut. Pick another in Settings.`;
     }
+    if (shortcutError) {
+      console.error(`Feedback shortcut: ${shortcutError}`);
+      notify('Feedback shortcut not working', `${shortcutError} You can still use Give feedback in the menu bar.`);
+    }
+    broadcast();
   }
 
   ipcMain.handle('feedback:start', () => startFeedback());
@@ -106,6 +113,7 @@ function setup(ctx) {
     const have = await service.engineInstalled();
     return engines.list(custom).map((e) => ({ ...e, installed: !!have[e.id] }));
   });
+  ipcMain.handle('feedback:pretty', (_e, accel) => prettyShortcut(accel));
   ipcMain.handle('engines:gh', async () => ({ login: await gh.login() }));
 
   registerShortcut();
@@ -118,7 +126,10 @@ function setup(ctx) {
   });
 
   return {
-    menuItems: () => [{ label: 'Give feedback…', accelerator: getConfig().settings.shortcut, click: startFeedback }],
+    menuItems: () => [
+      { label: `Give feedback…  ${shortcutError ? '' : prettyShortcut(getConfig().settings.shortcut)}`.trim(), click: startFeedback },
+      ...(shortcutError ? [{ label: `⚠ Shortcut not working: open Settings`, click: () => ctx.showWindow('settings') }] : []),
+    ],
     state: () => ({ ...service.state(), shortcutError }),
     onSettings: (key) => {
       if (key === 'shortcut') registerShortcut();

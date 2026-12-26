@@ -7,12 +7,46 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
-    "check": "node scripts/check.js"
+    "check": "node scripts/check.js",
+    "dist": "electron-builder --mac dir",
+    "install-app": "bash scripts/install-mac.sh"
   },
   "devDependencies": {
-    "electron": "^39.0.0"
+    "electron": "^39.0.0",
+    "electron-builder": "^26.18.0"
   },
   "engines": {
     "node": ">=20"
+  },
+  "productName": "Factory",
+  "build": {
+    "appId": "com.joshhatchard.factory",
+    "productName": "Factory",
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "identity": null,
+      "target": [
+        "dir"
+      ],
+      "extendInfo": {
+        "LSUIElement": true,
+        "NSScreenCaptureUsageDescription": "Factory takes screenshots when you give feedback on an app."
+      }
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ]
+    }
   }
 }
