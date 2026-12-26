@@ -12,7 +12,7 @@ A small macOS menu-bar app that sits next to the apps Josh is building. It does 
 
 ## 2. Feedback without touching the shipped app
 
-- A global shortcut (default `Cmd+Shift+.`) opens the macOS drag-to-select screenshot tool.
+- A global shortcut (default `Control+Option+F`) opens the macOS drag-to-select screenshot tool.
 - A small window shows the screenshot, an app picker and a comment box.
 - On submit the factory files a GitHub Issue on that app's repo, labelled `factory`.
 - Screenshots for private repos: committed to a `factory-screenshots` branch in the same repo (never merged) and linked from the issue, so anyone with repo access sees them. A local copy is kept for the engines.

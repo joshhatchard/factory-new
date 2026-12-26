@@ -7,9 +7,10 @@ const DEFAULT_SETTINGS = {
   autoApprove: false,
   autoMerge: false,
   pollSeconds: 60,
-  shortcut: 'CommandOrControl+Shift+.',
+  shortcut: 'Control+Alt+F',
   defaultEngine: 'claude',
   fixerPaused: false,
+  openAtLogin: false,
   customEngines: [],
 };
 
@@ -26,6 +27,8 @@ function normalize(raw) {
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
   if (!Array.isArray(cfg.settings.customEngines)) cfg.settings.customEngines = [];
+  // The first default (Cmd+Shift+.) clashes with Finder and other apps.
+  if (!cfg.settings.shortcut || cfg.settings.shortcut === 'CommandOrControl+Shift+.') cfg.settings.shortcut = DEFAULT_SETTINGS.shortcut;
   return cfg;
 }
 
@@ -65,4 +68,13 @@ function guessRunCommand(pkg) {
   return 'npm run dev';
 }
 
-module.exports = { DEFAULT_SETTINGS, defaults, normalize, normalizeApp, load, save, guessRunCommand };
+// Electron accelerator -> what to show people, e.g. "Control+Alt+F" -> "⌃⌥F".
+function prettyShortcut(accel, mac = process.platform === 'darwin') {
+  if (!accel) return '';
+  const map = mac
+    ? { CommandOrControl: '⌘', CmdOrCtrl: '⌘', Command: '⌘', Cmd: '⌘', Control: '⌃', Ctrl: '⌃', Alt: '⌥', Option: '⌥', Shift: '⇧', Super: '⌘' }
+    : { CommandOrControl: 'Ctrl+', CmdOrCtrl: 'Ctrl+', Control: 'Ctrl+', Ctrl: 'Ctrl+', Alt: 'Alt+', Option: 'Alt+', Shift: 'Shift+', Super: 'Super+' };
+  return accel.split('+').map((k) => map[k] ?? k).join('');
+}
+
+module.exports = { prettyShortcut, DEFAULT_SETTINGS, defaults, normalize, normalizeApp, load, save, guessRunCommand };

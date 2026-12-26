@@ -4,7 +4,12 @@ const path = require('node:path');
 const fs = require('node:fs');
 const config = require('./config');
 const git = require('./git');
+const { loadShellPath } = require('./shell');
 const { AppManager } = require('./appManager');
+
+// Same data folder whether run with `npm start` or as Factory.app.
+app.setName('Factory');
+app.setPath('userData', path.join(app.getPath('appData'), 'Factory'));
 
 if (!app.requestSingleInstanceLock()) app.quit();
 
@@ -26,6 +31,7 @@ function state() {
     apps: cfg.apps.map((a) => ({ ...a, status: manager.status(a.id), check: manager.checks[a.id] || null })),
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
+    canOpenAtLogin: canOpenAtLogin(),
   };
   for (const ext of extensions) if (ext.state) Object.assign(base, ext.state());
   return base;
@@ -36,11 +42,24 @@ function broadcast() {
   updateTray();
 }
 
+const trayIconPath = path.join(__dirname, '..', '..', 'assets', 'trayTemplate.png');
+const hasTrayIcon = fs.existsSync(trayIconPath);
+
 function trayGlyph() {
   const statuses = cfg.apps.map((a) => manager.status(a.id));
-  if (statuses.includes('crashed')) return '◆!';
+  const crashed = statuses.includes('crashed');
+  if (hasTrayIcon) return crashed ? '!' : ''; // the icon itself is the marker
+  if (crashed) return '◆!';
   if (statuses.includes('running')) return '◆';
   return '◇';
+}
+
+function canOpenAtLogin() {
+  return app.isPackaged && process.platform === 'darwin';
+}
+
+function applyOpenAtLogin() {
+  if (canOpenAtLogin()) app.setLoginItemSettings({ openAtLogin: !!cfg.settings.openAtLogin });
 }
 
 function updateTray() {
@@ -66,6 +85,14 @@ function updateTray() {
       { type: 'separator' },
       ...extItems,
       ...(extItems.length ? [{ type: 'separator' }] : []),
+      ...(canOpenAtLogin()
+        ? [{
+            label: 'Open at login',
+            type: 'checkbox',
+            checked: !!cfg.settings.openAtLogin,
+            click: () => { cfg.settings.openAtLogin = !cfg.settings.openAtLogin; applyOpenAtLogin(); saveConfig(); },
+          }]
+        : []),
       { label: 'Open Factory…', click: showWindow },
       { label: 'Quit Factory', click: () => app.quit() },
     ]),
@@ -149,6 +176,7 @@ function registerIpc() {
     cfg.settings[key] = value;
     cfg = config.normalize(cfg);
     saveConfig();
+    if (key === 'openAtLogin') applyOpenAtLogin();
     for (const ext of extensions) ext.onSettings?.(key, value);
   });
   ipcMain.handle('open:url', (_e, url) => {
@@ -180,7 +208,8 @@ function loadExtensions() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  if (process.platform === 'darwin') await loadShellPath().catch(() => false);
   if (process.platform === 'darwin' && app.dock) app.dock.hide();
   // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]));
@@ -191,7 +220,10 @@ app.whenReady().then(() => {
   manager.on('log', (id, entry) => mainWindow?.webContents.send('log', { id, entry }));
 
   registerIpc();
-  tray = new Tray(nativeImage.createEmpty());
+  applyOpenAtLogin();
+  const icon = hasTrayIcon ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty();
+  if (hasTrayIcon) icon.setTemplateImage(true);
+  tray = new Tray(icon);
   tray.setToolTip('Factory');
   loadExtensions();
   updateTray();

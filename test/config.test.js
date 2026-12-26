@@ -36,3 +36,15 @@ test('guessRunCommand prefers local, then dev, then start', () => {
   assert.equal(config.guessRunCommand({ scripts: { start: 'y' } }), 'npm start');
   assert.equal(config.guessRunCommand(null), 'npm run dev');
 });
+
+test('the old clashing shortcut moves to the new default', () => {
+  assert.equal(config.normalize({ settings: { shortcut: 'CommandOrControl+Shift+.' } }).settings.shortcut, 'Control+Alt+F');
+  assert.equal(config.normalize({ settings: { shortcut: 'Command+Shift+K' } }).settings.shortcut, 'Command+Shift+K');
+  assert.equal(config.defaults().settings.shortcut, 'Control+Alt+F');
+});
+
+test('prettyShortcut shows Mac symbols', () => {
+  assert.equal(config.prettyShortcut('Control+Alt+F', true), '⌃⌥F');
+  assert.equal(config.prettyShortcut('Command+Shift+K', true), '⌘⇧K');
+  assert.equal(config.prettyShortcut('Control+Alt+F', false), 'Ctrl+Alt+F');
+});
