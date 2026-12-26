@@ -80,6 +80,7 @@ function selectAndStart(id) {
 
 function showWindow(tab) {
   if (typeof tab !== 'string') tab = '';
+  if (process.platform === 'darwin') app.focus({ steal: true });
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (tab) mainWindow.webContents.send('tab', tab);
     mainWindow.show();
@@ -181,6 +182,8 @@ function loadExtensions() {
 
 app.whenReady().then(() => {
   if (process.platform === 'darwin' && app.dock) app.dock.hide();
+  // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]));
   configFile = path.join(app.getPath('userData'), 'config.json');
   cfg = config.load(configFile);
   manager = new AppManager({ getConfig: () => cfg });
