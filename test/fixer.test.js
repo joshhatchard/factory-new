@@ -1,0 +1,176 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runFile } = require('../src/main/shell');
+const { Fixer, detectChecks, fixPrompt } = require('../src/main/fixer');
+const labels = require('../src/main/labels');
+const { tmpdir, makeRepos, sh } = require('./helpers');
+
+function fakeGh(issues) {
+  const calls = [];
+  const pulls = {};
+  let prN = 100;
+  return {
+    calls, pulls,
+    listIssues: async (repo, label) => Object.values(issues).filter((i) => labels.names(i.labels).includes(label)),
+    getIssue: async (repo, n) => issues[n],
+    setIssueLabels: async (repo, n, l) => { issues[n].labels = l.map((name) => ({ name })); calls.push(['labels', n, l]); },
+    comment: async (repo, n, body) => calls.push(['comment', n, body]),
+    api: async () => [],
+    createPull: async (repo, f) => { prN++; pulls[prN] = { number: prN, html_url: `https://github.com/${repo}/pull/${prN}`, ...f }; calls.push(['pr', f]); return pulls[prN]; },
+    getPull: async (repo, n) => pulls[n],
+    checksState: async () => pulls.checks || 'success',
+    mergePull: async (repo, n) => { pulls[n].merged = true; calls.push(['merge', n]); },
+  };
+}
+
+function setup({ engine, checkCommand = '', autoMerge = false } = {}) {
+  const repos = makeRepos();
+  const dataDir = tmpdir();
+  const issues = { 7: { number: 7, title: 'Make it blue', body: 'Change the colour', labels: [{ name: 'factory' }, { name: 'factory:approved' }] } };
+  const gh = fakeGh(issues);
+  const cfg = {
+    apps: [{ id: 'a', name: 'App', path: repos.local, repo: 'josh/app', branch: 'main', engine: null, checkCommand }],
+    settings: { defaultEngine: 'claude', customEngines: [], autoMerge, fixerPaused: false },
+  };
+  const engineRuns = [];
+  const fixer = new Fixer({
+    getConfig: () => cfg,
+    gh,
+    dataDir,
+    tickets: { localScreenshot: () => null, refresh: () => {} },
+    // "gh repo clone" -> clone the local bare remote instead of GitHub
+    ghCli: async (args) => runFile('git', ['clone', '-q', repos.remote, args[3]]),
+    exec: (args, opts) => runFile('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], opts),
+    shell: async (cmd, opts) => (cmd.startsWith('npm install') ? { code: 0, stdout: '', stderr: '' } : require('../src/main/shell').run(cmd, opts)),
+    runEngineFn: async (o) => { engineRuns.push(o); return engine ? engine(o) : { ok: true, text: 'done' }; },
+    installed: async () => ({ claude: true }),
+  });
+  return { repos, fixer, gh, issues, engineRuns, cfg };
+}
+
+test('detectChecks ignores the npm placeholder test script', () => {
+  assert.deepEqual(detectChecks({ scripts: { test: 'echo "Error: no test specified" && exit 1', lint: 'eslint .' } }), ['npm run lint']);
+  assert.deepEqual(detectChecks({ scripts: { test: 'vitest', typecheck: 'tsc' } }), ['npm test', 'npm run typecheck']);
+  assert.deepEqual(detectChecks(null), []);
+});
+
+test('fixPrompt tells the engine not to commit and which checks must pass', () => {
+  const p = fixPrompt({ issue: { number: 3, title: 'T', body: 'B' }, screenshot: '/s.png', checks: ['npm test'] });
+  assert.match(p, /#3/);
+  assert.match(p, /Do not commit/);
+  assert.match(p, /npm test/);
+  assert.match(p, /\/s\.png/);
+});
+
+test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async () => {
+  const { repos, fixer, gh, issues, engineRuns } = setup({
+    checkCommand: 'test -f blue.txt',
+    engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue'); return { ok: true, text: 'Made it blue.' }; },
+  });
+  await fixer.tick();
+  assert.equal(engineRuns.length, 1);
+  assert.equal(engineRuns[0].mode, 'fix');
+  assert.equal(engineRuns[0].engineId, 'claude');
+  const remoteFile = sh(repos.root, '--git-dir', repos.remote, 'show', 'factory/issue-7:blue.txt');
+  assert.equal(remoteFile, 'blue');
+  const pr = gh.calls.find((c) => c[0] === 'pr')[1];
+  assert.equal(pr.head, 'factory/issue-7');
+  assert.equal(pr.base, 'main');
+  assert.match(pr.body, /^Fixes #7/);
+  assert.match(pr.body, /Made it blue/);
+  assert.equal(labels.stateOf(issues[7].labels), 'prOpen');
+  assert.equal(fixer.memory['josh/app#7'].pr, 101);
+  assert.equal(fixer.current, null);
+});
+
+test('a ticket label picks the engine', async () => {
+  const { fixer, issues, engineRuns } = setup({
+    engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'x.txt'), '1'); return { ok: true, text: '' }; },
+  });
+  issues[7].labels.push({ name: 'engine:codex' });
+  fixer.installed = async () => ({ codex: true });
+  await fixer.tick();
+  assert.equal(engineRuns[0].engineId, 'codex');
+});
+
+test('no changes -> needs help, no PR', async () => {
+  const { fixer, gh, issues } = setup({ engine: () => ({ ok: true, text: 'Nothing to do' }) });
+  await fixer.tick();
+  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  assert.ok(!gh.calls.some((c) => c[0] === 'pr'));
+  assert.match(gh.calls.filter((c) => c[0] === 'comment').pop()[2], /without changing any files/);
+});
+
+test('failing checks get one retry, then the branch is pushed without a PR', async () => {
+  const { repos, fixer, gh, issues, engineRuns } = setup({
+    checkCommand: 'exit 1',
+    engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'y.txt'), String(Math.random())); return { ok: true, text: '' }; },
+  });
+  await fixer.tick();
+  assert.equal(engineRuns.length, 2);
+  assert.match(engineRuns[1].prompt, /failed/);
+  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  assert.ok(!gh.calls.some((c) => c[0] === 'pr'));
+  assert.ok(sh(repos.root, '--git-dir', repos.remote, 'branch', '--list', 'factory/issue-7'));
+});
+
+test('a missing engine is reported on the ticket', async () => {
+  const { fixer, issues, engineRuns } = setup();
+  fixer.installed = async () => ({ claude: false });
+  await fixer.tick();
+  assert.equal(engineRuns.length, 0);
+  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+});
+
+test('pause stops new work', async () => {
+  const { fixer, cfg, engineRuns } = setup();
+  cfg.settings.fixerPaused = true;
+  await fixer.tick();
+  assert.equal(engineRuns.length, 0);
+});
+
+test('auto-merge merges only when on and checks pass', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'z.txt'), '1'); return { ok: true, text: '' }; } });
+  await s.fixer.tick();
+  const prNumber = s.fixer.memory['josh/app#7'].pr;
+  s.gh.pulls[prNumber].state = 'open';
+  s.gh.pulls[prNumber].mergeable = true;
+  s.gh.pulls[prNumber].head = { sha: 'abc' };
+
+  await s.fixer.mergeTick();
+  assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'), 'off by default');
+
+  s.cfg.settings.autoMerge = true;
+  s.gh.pulls.checks = 'pending';
+  await s.fixer.mergeTick();
+  assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'), 'waits for pending checks');
+
+  s.gh.pulls.checks = 'success';
+  const merged = new Promise((res) => s.fixer.once('merged', res));
+  await s.fixer.mergeTick();
+  await merged;
+  assert.ok(s.gh.calls.some((c) => c[0] === 'merge' && c[1] === prNumber));
+});
+
+test('auto-merge does not merge on failed checks or conflicts', async () => {
+  const s = setup();
+  s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'x' } };
+  s.gh.pulls.checks = 'failure';
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'failed');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  s.gh.pulls[5].mergeable = false;
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
+  s.gh.pulls[5].mergeable = null;
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'waiting');
+});
+
+test('stale claims from a previous run go back to approved', async () => {
+  const s = setup();
+  s.issues[7].labels = [{ name: 'factory' }, { name: 'factory:working' }];
+  s.fixer.remember('josh/app', 7, { claimed: true });
+  await s.fixer.releaseStaleClaims();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.equal(s.fixer.memory['josh/app#7'].claimed, false);
+});

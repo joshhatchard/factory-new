@@ -45,6 +45,21 @@
     </div>`;
   }
 
+  function fixerCard(fixer, forApp) {
+    if (!fixer) return '';
+    const s = factoryUI.getState().settings || {};
+    const mode = `<span class="pill ${s.autoApprove ? 'accent' : ''}">Auto-approve ${s.autoApprove ? 'on' : 'off'}</span>
+      <span class="pill ${s.autoMerge ? 'accent' : ''}">Auto-merge ${s.autoMerge ? 'on' : 'off'}</span>
+      ${s.fixerPaused ? '<span class="pill warn">Fixing paused</span>' : ''}`;
+    const cur = fixer.current;
+    const line = cur
+      ? `<b>${esc(cur.engine)}</b> on #${cur.number} ${cur.appId === forApp ? '' : '(another app)'}: ${esc(cur.step)}`
+      : '<span class="muted">No engine running</span>';
+    const log = (fixer.log || []).slice(-12).map((l) => esc(l.line)).join('\n');
+    return `<div class="card"><div class="row">${line}<span class="grow"></span>${mode}</div>
+      ${cur || fixer.lastError ? `<details><summary class="muted">Engine log</summary><div class="logs" style="min-height:0;max-height:220px">${log}</div></details>` : ''}</div>`;
+  }
+
   function render(state) {
     const apps = state.apps || [];
     if (!appId || !apps.some((a) => a.id === appId)) appId = state.selectedAppId || apps[0]?.id || null;
@@ -60,6 +75,7 @@
           ${state.shortcutError ? `<span class="pill bad">${esc(state.shortcutError)}</span>` : ''}
           <button class="btn" id="t-refresh">Refresh</button>
           <button class="btn primary" id="t-new">Give feedback</button></div>
+        ${fixerCard(state.fixer, appId)}
         ${data.error ? `<div class="pill bad">${esc(data.error)}</div>` : ''}
         ${app && !app.repo ? '<div class="muted">Set this app\'s GitHub repo on the Apps tab to file tickets.</div>' : ''}
         ${pending.map((p) => `<div class="card"><div class="row"><b class="grow">${esc(p.title)}</b><span class="pill">${esc(p.step)}…</span></div></div>`).join('')}

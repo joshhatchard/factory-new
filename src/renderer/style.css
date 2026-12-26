@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #111113; --panel: #18181b; --line: #27272a; --text: #ececee; --muted: #8b8b93;
   --accent: #7c8cff; --ok: #3ecf8e; --warn: #f5a524; --bad: #f05252;
   font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; color: var(--text);
@@ -39,6 +40,6 @@ label.field input, label.field select { color: var(--text); font-size: 13px; }
 .empty { margin: auto; text-align: center; color: var(--muted); display: flex; flex-direction: column; gap: 12px; align-items: center; }
 .switch { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .switch input { margin-top: 3px; }
-.switch b { display: block; }
+.switch b, .switch span { display: block; }
 .settings { padding: 16px; display: flex; flex-direction: column; gap: 12px; max-width: 640px; overflow: auto; }
 .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; }

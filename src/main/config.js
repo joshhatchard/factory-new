@@ -9,6 +9,7 @@ const DEFAULT_SETTINGS = {
   pollSeconds: 60,
   shortcut: 'CommandOrControl+Shift+.',
   defaultEngine: 'claude',
+  fixerPaused: false,
   customEngines: [],
 };
 
