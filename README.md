@@ -33,6 +33,8 @@ npm run install-app
 - **Open at login:** tick it in the menu-bar menu (or Settings) so Factory starts whenever you log in.
 - **Updating Factory itself:** `cd ~/Desktop/factory && git pull && npm run install-app`.
 - **If macOS says it can't open Factory:** right-click Factory in Applications and choose **Open**, or run `xattr -cr /Applications/Factory.app`. The install script already does this, so you shouldn't need it.
+- **Can't see the diamond?** On a MacBook the notch can hide menu-bar icons when there are many. The Factory window opens every time you launch the app, so open Factory from Applications or Spotlight to get to it. Hold Cmd and drag other menu-bar icons to make room.
+- **Something wrong?** The log is at `~/Library/Logs/Factory/main.log` (`open ~/Library/Logs/Factory`). To see it live, run `/Applications/Factory.app/Contents/MacOS/Factory` in Terminal.
 - **Running from source instead:** `npm start` still works for development, but closing Terminal stops it.
 
 ### Register Variant
