@@ -19,6 +19,14 @@
     };
   }
 
+  // Plain text with code blocks and **bold** from a Factory comment.
+  function formatReason(text) {
+    const parts = String(text).split(/```/);
+    return parts
+      .map((p, i) => (i % 2 ? `<pre>${esc(p.replace(/^\n|\n$/g, ''))}</pre>` : esc(p).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>')))
+      .join('');
+  }
+
   function ticketRow(t) {
     const [label, cls] = STATE_LABEL[t.state] || [t.state, ''];
     const engineOptions = ['<option value="">Default engine</option>']
@@ -41,6 +49,7 @@
     actions.push('<button class="btn danger" data-act="close" title="Close without fixing">Close</button>');
     return `<div class="card" data-n="${t.number}">
       <div class="row"><span class="muted">#${t.number}</span><b class="grow">${esc(t.title)}</b><span class="pill ${cls}">${label}</span></div>
+      ${t.state === 'needsHelp' && t.reason ? `<div class="help"><b>Why it stopped</b><div>${formatReason(t.reason)}</div></div>` : ''}
       <div class="row"><select data-act="engine">${engineOptions}</select><span class="grow"></span>${actions.join('')}</div>
     </div>`;
   }

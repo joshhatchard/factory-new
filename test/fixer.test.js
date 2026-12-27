@@ -154,16 +154,59 @@ test('auto-merge merges only when on and checks pass', async () => {
   assert.ok(s.gh.calls.some((c) => c[0] === 'merge' && c[1] === prNumber));
 });
 
-test('auto-merge does not merge on failed checks or conflicts', async () => {
+test('conflicts go to needs help once with a plain reason', async () => {
+  const s = setup();
+  s.gh.pulls[5] = { number: 5, state: 'open', mergeable: false, head: { sha: 'x' } };
+  s.gh.pulls.checks = 'success';
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.match(s.gh.calls.filter((c) => c[0] === 'comment').pop()[2], /Try again/);
+  const comments = s.gh.calls.filter((c) => c[0] === 'comment').length;
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
+  assert.equal(s.gh.calls.filter((c) => c[0] === 'comment').length, comments, 'no second comment for the same commit');
+  s.gh.pulls[5].mergeable = null;
+  s.gh.pulls[5].head.sha = 'y';
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'waiting');
+});
+
+test('without auto-merge a passing PR waits for the user', async () => {
   const s = setup();
   s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'x' } };
+  s.gh.pulls.checks = 'success';
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'ready');
+  assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'));
+});
+
+test('failed GitHub checks get one engine fix on the same branch, then needs help', async () => {
+  let n = 0;
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, `f${n++}.txt`), '1'); return { ok: true, text: 'fixed' }; } });
+  s.gh.failedChecks = async () => [{ name: 'e2e', log: 'Expected: <= 386' }];
+  await s.fixer.tick(); // first fix opens the PR
+  const pr = s.fixer.memory['josh/app#7'].pr;
+  Object.assign(s.gh.pulls[pr], { state: 'open', mergeable: true, head: { sha: 'aaa' } });
   s.gh.pulls.checks = 'failure';
-  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'failed');
+
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], pr), 'retrying');
+  const ciRun = s.engineRuns[s.engineRuns.length - 1];
+  assert.match(ciRun.prompt, /GitHub's checks failed/);
+  assert.match(ciRun.prompt, /Expected: <= 386/);
+  const branchFiles = sh(s.repos.root, '--git-dir', s.repos.remote, 'ls-tree', '--name-only', 'factory/issue-7');
+  assert.match(branchFiles, /f0\.txt/); // first fix kept
+  assert.match(branchFiles, /f1\.txt/); // CI fix added on top
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+
+  s.gh.pulls[pr].head.sha = 'bbb'; // checks fail again on the new commit
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], pr), 'failed');
   assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
-  s.gh.pulls[5].mergeable = false;
-  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
-  s.gh.pulls[5].mergeable = null;
-  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'waiting');
+  assert.match(s.gh.calls.filter((c) => c[0] === 'comment').pop()[2], /still fail/);
+});
+
+test('a dirty working copy from an interrupted run does not block the next ticket', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'app.js'), 'changed'); return { ok: true, text: '' }; } });
+  const dir = await s.fixer.prepareWorkspace(s.cfg.apps[0], 'factory/issue-1');
+  fs.writeFileSync(path.join(dir, 'app.js'), 'half-finished edit');
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
 });
 
 test('stale claims from a previous run go back to approved', async () => {

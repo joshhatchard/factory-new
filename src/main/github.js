@@ -103,10 +103,38 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
     return pending ? 'pending' : 'success';
   }
 
+  // Failed check runs on a commit, with the end of each GitHub Actions log.
+  async function failedChecks(repo, sha) {
+    const runs = (await api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`)).check_runs || [];
+    const failed = runs.filter((r) => r.status === 'completed' && ['failure', 'timed_out'].includes(r.conclusion));
+    const out = [];
+    for (const r of failed.slice(0, 3)) {
+      let log = '';
+      if (r.app && r.app.slug === 'github-actions') {
+        const res = await exec(['api', `repos/${repo}/actions/jobs/${r.id}/logs`], { timeoutMs: 60000 });
+        if (res.code === 0) log = logTail(res.stdout);
+      }
+      out.push({ name: r.name, summary: (r.output && (r.output.summary || r.output.title)) || '', log, url: r.html_url });
+    }
+    return out;
+  }
+
   return {
-    api, login, ensureLabels, createIssue, updateIssue, getIssue, setIssueLabels, comment, listIssues,
+    failedChecks, api, login, ensureLabels, createIssue, updateIssue, getIssue, setIssueLabels, comment, listIssues,
     uploadScreenshot, createPull, getPull, mergePull, checksState,
   };
 }
 
-module.exports = { makeGh, SCREENSHOT_BRANCH };
+// The useful part of a GitHub Actions log: lines that mention a failure, plus the end.
+function logTail(text, max = 3000) {
+  const lines = String(text || '')
+    .split('\n')
+    .map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, '').replace(/\x1b\[[0-9;]*m/g, ''))
+    .filter((l) => l.trim() && !l.startsWith('##[group]') && !l.startsWith('##[endgroup]'));
+  const hits = lines.filter((l) => /error|fail|expect|✘|×|assert|timed out/i.test(l)).slice(-25);
+  const end = lines.slice(-15);
+  const picked = [...new Set([...hits, ...end])].join('\n');
+  return picked.length > max ? picked.slice(-max) : picked;
+}
+
+module.exports = { makeGh, logTail, SCREENSHOT_BRANCH };

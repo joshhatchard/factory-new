@@ -18,7 +18,8 @@ function fakeGh() {
     updateIssue: async (repo, num, f) => { Object.assign(issues[num], f); calls.push(['update', f]); return issues[num]; },
     getIssue: async (repo, num) => issues[num],
     setIssueLabels: async (repo, num, labels) => { issues[num].labels = labels.map((name) => ({ name })); calls.push(['labels', labels]); },
-    listIssues: async () => Object.values(issues).map((i) => ({ ...i, html_url: 'u' })),
+    listIssues: async () => Object.values(issues).map((i) => ({ updated_at: new Date().toISOString(), ...i, html_url: 'u' })),
+    api: async (p) => (p.includes('/comments') ? [{ body: 'Factory: Claude Code is working' }, { body: 'GitHub checks still fail on PR #3.\n\nWhat you can do: click **Try again**' }] : []),
   };
 }
 
@@ -87,4 +88,22 @@ test('draft engine falls back when the app engine cannot draft', async () => {
   const { svc, cfg } = setup();
   cfg.apps[0].engine = 'aider';
   assert.equal(await svc.draftEngine(cfg.apps[0]), 'claude');
+});
+
+test('needs-help tickets carry the latest Factory reason', async () => {
+  const { svc, gh } = setup();
+  const issue = await svc.file({ appId: 'a', comment: 'x' });
+  gh.issues[issue.number].labels = [{ name: 'factory' }, { name: 'factory:needs-help' }];
+  await svc.refresh('a');
+  assert.match(svc.issues.a.items[0].reason, /still fail/);
+});
+
+test('a ticket stuck writing up for a while becomes a draft', async () => {
+  const { svc, gh } = setup();
+  const issue = await svc.file({ appId: 'a', comment: 'x' });
+  gh.issues[issue.number].labels = [{ name: 'factory' }, { name: 'factory:drafting' }];
+  gh.issues[issue.number].updated_at = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  await svc.refresh('a');
+  assert.equal(svc.issues.a.items[0].state, 'draft');
+  assert.deepEqual(gh.issues[issue.number].labels.map((l) => l.name), ['factory', 'factory:draft']);
 });
