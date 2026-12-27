@@ -53,9 +53,17 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
   const comment = (repo, number, body) =>
     api(`repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body } });
 
-  async function listIssues(repo, label = 'factory') {
-    const items = await api(`repos/${repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`);
-    return (items || []).filter((i) => !i.pull_request);
+  async function listIssues(repo, label = 'factory', state = 'open') {
+    const items = [];
+    for (let page = 1; page <= 100; page++) {
+      const batch = await api(`repos/${repo}/issues?state=${encodeURIComponent(state)}&labels=${encodeURIComponent(label)}&per_page=100&page=${page}`);
+      // A malformed page is incomplete data, not permission to silently skip
+      // tickets. Callers can surface the error and retry on the next poll.
+      if (!Array.isArray(batch)) throw new Error('GitHub issues response was incomplete');
+      items.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return items.filter((i) => !i.pull_request);
   }
 
   // Store a screenshot on a side branch of the same repo and return a link
@@ -88,11 +96,11 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
   const getPull = (repo, number) => api(`repos/${repo}/pulls/${number}`);
 
   // Squash if the repo allows it, otherwise fall back to the methods it does allow.
-  async function mergePull(repo, number) {
+  async function mergePull(repo, number, expectedSha) {
     let lastErr;
     for (const method of ['squash', 'merge', 'rebase']) {
       try {
-        return await api(`repos/${repo}/pulls/${number}/merge`, { method: 'PUT', body: { merge_method: method } });
+        return await api(`repos/${repo}/pulls/${number}/merge`, { method: 'PUT', body: { merge_method: method, sha: expectedSha } });
       } catch (err) {
         lastErr = err;
         if (err.status !== 405 || !/merge method|not allowed/i.test(err.message)) throw err;
@@ -105,15 +113,23 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   // Combined result of GitHub checks on a commit: 'success' | 'pending' | 'failure' | 'none'
   async function checksState(repo, sha) {
-    const runs = (await api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`)).check_runs || [];
+    const runResponse = await api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`);
     const status = await api(`repos/${repo}/commits/${sha}/status`);
-    const statuses = status.statuses || [];
+    if (!Array.isArray(runResponse?.check_runs) || !Array.isArray(status?.statuses)
+      || Number(runResponse.total_count) > runResponse.check_runs.length
+      || Number(status.total_count) > status.statuses.length) return 'pending';
+    const runs = runResponse.check_runs;
+    const statuses = status.statuses;
     if (!runs.length && !statuses.length) return 'none';
     const failed = runs.some((r) => r.status === 'completed' && !['success', 'neutral', 'skipped'].includes(r.conclusion))
       || statuses.some((s) => ['failure', 'error'].includes(s.state));
     if (failed) return 'failure';
     const pending = runs.some((r) => r.status !== 'completed') || statuses.some((s) => s.state === 'pending');
-    return pending ? 'pending' : 'success';
+    // Neutral and skipped checks never prove a branch is safe to merge. At
+    // least one actual successful check/status must have completed.
+    const succeeded = runs.some((r) => r.status === 'completed' && r.conclusion === 'success')
+      || statuses.some((s) => s.state === 'success');
+    return !succeeded || pending ? 'pending' : 'success';
   }
 
   // Failed check runs on a commit, with the end of each GitHub Actions log.

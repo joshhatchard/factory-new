@@ -14,7 +14,17 @@ const DEFAULT_SETTINGS = {
   showInDock: false,
   parallelTickets: 2,
   fullLocalChecks: false,
-  fastModel: 'sonnet',
+  fastModel: 'haiku',
+  normalModel: 'sonnet',
+  complexModel: '',
+  plannerModel: 'opus',
+  codexEffort: 'medium',
+  ticketOutputBudget: 20000,
+  ticketAttemptLimit: 5,
+  usageReservePercent: 15,
+  engineRemainingPercent: {},
+  allowAlternateEngine: false,
+  requireDiffReview: true,
   customEngines: [],
 };
 
@@ -30,7 +40,14 @@ function normalize(raw) {
   cfg.settings = { ...DEFAULT_SETTINGS, ...(raw.settings || {}) };
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
+  if (!['low', 'medium', 'high', 'xhigh'].includes(cfg.settings.codexEffort)) cfg.settings.codexEffort = DEFAULT_SETTINGS.codexEffort;
   if (!Array.isArray(cfg.settings.customEngines)) cfg.settings.customEngines = [];
+  if (!cfg.settings.engineRemainingPercent || typeof cfg.settings.engineRemainingPercent !== 'object' || Array.isArray(cfg.settings.engineRemainingPercent)) cfg.settings.engineRemainingPercent = {};
+  for (const [engine, remaining] of Object.entries(cfg.settings.engineRemainingPercent)) {
+    if (remaining === '' || remaining == null) continue;
+    const n = Number(remaining);
+    cfg.settings.engineRemainingPercent[engine] = Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : '';
+  }
   // The first default (Cmd+Shift+.) clashes with Finder and other apps.
   if (!cfg.settings.shortcut || cfg.settings.shortcut === 'CommandOrControl+Shift+.') cfg.settings.shortcut = DEFAULT_SETTINGS.shortcut;
   return cfg;

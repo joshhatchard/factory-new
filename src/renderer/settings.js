@@ -62,6 +62,16 @@
         <div class="row"><span class="grow">Tickets worked on at the same time</span>
           <select id="s-parallel">${[1, 2, 3, 4].map((n) => `<option ${Number(s.parallelTickets) === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
         <div class="row"><span class="grow">Faster Claude model for small tickets</span><input id="s-fast" value="${esc(s.fastModel || '')}" size="10" placeholder="sonnet" /></div>
+        <div class="row"><span class="grow">Claude model for normal tickets</span><input id="s-normal-model" value="${esc(s.normalModel || '')}" size="10" placeholder="sonnet" /></div>
+        <div class="row"><span class="grow">Claude model for read-only complex planning</span><input id="s-planner-model" value="${esc(s.plannerModel || '')}" size="10" placeholder="opus" /></div>
+        <div class="row"><span class="grow">Codex reasoning effort</span><select id="s-codex-effort">${['low', 'medium', 'high', 'xhigh'].map((v) => `<option value="${v}" ${s.codexEffort === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="row"><span class="grow">Per-ticket output budget (tokens)</span><input id="s-budget" value="${esc(s.ticketOutputBudget || 20000)}" size="8" /></div>
+        <div class="row"><span class="grow">Maximum attempts per ticket</span><input id="s-attempts" value="${esc(s.ticketAttemptLimit || 5)}" size="4" /></div>
+        <div class="row"><span class="grow">Subscription reserve (%)</span><input id="s-reserve" value="${esc(s.usageReservePercent || 15)}" size="4" /></div>
+        <div class="muted">Manual remaining capacity is optional. Leave blank when Factory has no provider signal; unknown capacity is allowed and stays visible.</div>
+        ${engineList.map((e) => `<div class="row"><span class="grow">${esc(e.name)} remaining capacity (%)</span><input data-engine-capacity="${esc(e.id)}" value="${esc(s.engineRemainingPercent?.[e.id] ?? '')}" size="4" placeholder="unknown" /></div>`).join('')}
+        ${sw('allowAlternateEngine', 'Allow alternate engine', 'Off by default. Factory never changes an explicit ticket or app engine choice; unknown capacity remains visible rather than guessed.', s.allowAlternateEngine)}
+        ${sw('requireDiffReview', 'Require matching diff review before auto-merge', 'Meaningful changes wait for a review of the exact PR head. High-risk paths also need a human approval.', s.requireDiffReview)}
         <label class="row muted" style="flex-wrap:nowrap;align-items:flex-start"><input type="checkbox" data-key="fullLocalChecks" ${s.fullLocalChecks ? 'checked' : ''}/><span>Run slow checks (builds and screen tests) on this Mac too. Off: GitHub runs them, and Factory fixes any failure once by itself.</span></label>
       </div>
       <div class="card">
@@ -94,6 +104,17 @@
     root.querySelector('#perm-restart')?.addEventListener('click', () => factory.invoke('feedback:relaunch'));
     root.querySelector('#s-parallel').addEventListener('change', (e) => factory.setSetting('parallelTickets', Number(e.target.value)));
     root.querySelector('#s-fast').addEventListener('change', (e) => factory.setSetting('fastModel', e.target.value.trim()));
+    root.querySelector('#s-budget').addEventListener('change', (e) => factory.setSetting('ticketOutputBudget', Number(e.target.value)));
+    root.querySelector('#s-normal-model').addEventListener('change', (e) => factory.setSetting('normalModel', e.target.value.trim()));
+    root.querySelector('#s-planner-model').addEventListener('change', (e) => factory.setSetting('plannerModel', e.target.value.trim()));
+    root.querySelector('#s-codex-effort').addEventListener('change', (e) => factory.setSetting('codexEffort', e.target.value));
+    root.querySelector('#s-attempts').addEventListener('change', (e) => factory.setSetting('ticketAttemptLimit', Number(e.target.value)));
+    root.querySelector('#s-reserve').addEventListener('change', (e) => factory.setSetting('usageReservePercent', Number(e.target.value)));
+    root.querySelectorAll('[data-engine-capacity]').forEach((el) => el.addEventListener('change', () => {
+      const next = { ...(s.engineRemainingPercent || {}) };
+      next[el.dataset.engineCapacity] = el.value.trim() === '' ? '' : Number(el.value);
+      factory.setSetting('engineRemainingPercent', next);
+    }));
     root.querySelector('#s-engine').addEventListener('change', (e) => factory.setSetting('defaultEngine', e.target.value));
     root.querySelector('#s-engines-refresh').addEventListener('click', loadEngines);
     root.querySelectorAll('[data-app-engine]').forEach((el) => el.addEventListener('change', () => factory.updateApp(el.dataset.appEngine, { engine: el.value || null })));

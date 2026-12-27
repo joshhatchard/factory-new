@@ -33,7 +33,7 @@
   }
 
   function ticketRow(t) {
-    const [label, cls] = STATE_LABEL[t.state] || [t.state, ''];
+    const [label, cls] = t.closed ? ['Merged', 'ok'] : (STATE_LABEL[t.state] || [t.state, '']);
     const engineOptions = ['<option value="">Default engine</option>']
       .concat(engineList.map((e) => `<option value="${e.id}" ${t.engine === e.id ? 'selected' : ''}>${esc(e.name)}</option>`))
       .join('');
@@ -47,15 +47,21 @@
       </div>`;
     }
     const actions = [];
-    if (t.state === 'draft' || t.state === 'new') actions.push('<button class="btn primary" data-act="approve">Approve</button>');
-    if (t.state === 'needsHelp') actions.push('<button class="btn" data-act="retry">Try again</button>');
-    if (['draft', 'new', 'needsHelp', 'approved'].includes(t.state)) actions.push('<button class="btn" data-act="edit">Edit</button>');
-    if (!['drafting', 'working'].includes(t.state)) actions.push('<button class="btn" data-act="tidy" title="Rewrite the title and description">Tidy</button>');
+    if (!t.closed && (t.state === 'draft' || t.state === 'new')) actions.push('<button class="btn primary" data-act="approve">Approve</button>');
+    if (!t.closed && t.state === 'needsHelp') actions.push('<button class="btn" data-act="retry">Try again</button>');
+    if (!t.closed && ['draft', 'new', 'needsHelp', 'approved'].includes(t.state)) actions.push('<button class="btn" data-act="edit">Edit</button>');
+    if (!t.closed && !['drafting', 'working'].includes(t.state)) actions.push('<button class="btn" data-act="tidy" title="Rewrite the title and description">Tidy</button>');
     actions.push('<button class="btn" data-act="open">GitHub</button>');
-    actions.push('<button class="btn danger" data-act="close" title="Close without fixing">Close</button>');
+    if (!t.closed) actions.push('<button class="btn danger" data-act="close" title="Close without fixing">Close</button>');
+    const evidence = factoryUI.getState().fixer?.usage?.[`${(factoryUI.getState().apps || []).find((a) => a.id === appId)?.repo}#${t.number}`];
+    const mem = factoryUI.getState().fixer?.memory?.[`${(factoryUI.getState().apps || []).find((a) => a.id === appId)?.repo}#${t.number}`];
+    const totals = evidence?.totals || {};
+    const merged = evidence?.runs?.some((run) => run.stage === 'outcome' && run.outcome === 'merged');
+    const usage = evidence ? `<div class="muted">${merged ? 'Merged outcome · ' : ''}Usage: ${totals.inputTokens ?? 'unknown'} in · ${totals.outputTokens ?? 'unknown'} out · ${totals.cacheReadTokens ?? 'unknown'} cached · ${evidence.paidAttempts ?? 'unknown'} paid calls · ${evidence.retries ?? 'unknown'} repair retries${mem?.brainRefreshDeferred ? ' · project map refresh deferred' : ''}${mem?.blockedReason ? ` · ${esc(mem.blockedReason)}` : ''}</div>` : (mem?.blockedReason ? `<div class="muted">${esc(mem.blockedReason)}</div>` : '');
     return `<div class="card" data-n="${t.number}">
       <div class="row"><span class="muted">#${t.number}</span><b class="grow">${esc(t.title)}</b>${size(t)}<span class="pill ${cls}">${label}</span></div>
       ${t.state === 'needsHelp' && t.reason ? `<div class="help"><b>Why it stopped</b><div>${formatReason(t.reason)}</div></div>` : ''}
+      ${usage}
       <div class="row"><select data-act="engine">${engineOptions}</select><span class="grow"></span>${actions.join('')}</div>
     </div>`;
   }

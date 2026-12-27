@@ -14,13 +14,24 @@ test('built-in engines are listed with draft support', () => {
   assert.equal(l.find((e) => e.id === 'aider').canDraft, false);
 });
 
-test('claude draft is read-only, fix accepts edits', () => {
-  const d = engines.invocation('claude', 'draft', opts).command;
-  assert.match(d, /^claude -p --allowedTools Read,Glob,Grep --add-dir \/s < \/tmp\/p\.md$/);
+test('claude draft is read-only, honors its model, and fix accepts edits', () => {
+  const d = engines.invocation('claude', 'draft', { ...opts, model: 'sonnet' }).command;
+  assert.match(d, /^claude -p --output-format json --model sonnet --allowedTools Read,Glob,Grep --add-dir \/s < \/tmp\/p\.md$/);
+  assert.match(d, /--model sonnet/);
   const f = engines.invocation('claude', 'fix', opts).command;
   assert.match(f, /--permission-mode acceptEdits/);
   assert.match(f, /Edit/);
   assert.doesNotMatch(f, /dangerously/);
+});
+
+test('built-in agents request structured output and resume only an owned worker session', () => {
+  const session = '11111111-1111-4111-8111-111111111111';
+  const claude = engines.invocation('claude', 'fix', { ...opts, sessionId: session }).command;
+  assert.match(claude, /--output-format json/);
+  assert.match(claude, new RegExp(`--resume ${session}`));
+  const codex = engines.invocation('codex', 'fix', { ...opts, sessionId: session }).command;
+  assert.match(codex, new RegExp(`^codex exec --sandbox workspace-write resume ${session} --json`));
+  assert.doesNotMatch(engines.invocation('codex', 'fix', { ...opts, sessionId: 'review-2' }).command, /resume review-2/);
 });
 
 test('codex uses a read-only sandbox to draft and reads the output file', () => {
@@ -28,7 +39,41 @@ test('codex uses a read-only sandbox to draft and reads the output file', () => 
   assert.match(inv.command, /--sandbox read-only/);
   assert.match(inv.command, /--image=\/s\/shot\.png - < \/tmp\/p\.md$/);
   assert.equal(inv.outputFile, '/tmp/o.txt');
-  assert.match(engines.invocation('codex', 'fix', opts).command, /^codex exec --full-auto/);
+  const fix = engines.invocation('codex', 'fix', { ...opts, model: 'sonnet' }).command;
+  assert.match(fix, /^codex exec --sandbox workspace-write --json/);
+  assert.doesNotMatch(fix, /--full-auto/);
+  assert.doesNotMatch(fix, /(?:-m|--model) sonnet/);
+});
+
+test('codex resume uses workspace-write before the session id', () => {
+  const session = '11111111-1111-4111-8111-111111111111';
+  const command = engines.invocation('codex', 'fix', { ...opts, sessionId: session }).command;
+  assert.match(command, new RegExp(`^codex exec --sandbox workspace-write resume ${session} --json`));
+});
+
+test('runEngine carries high Codex effort into the actual final command', async () => {
+  let command = '';
+  await runEngine({ engineId: 'codex', mode: 'fix', prompt: 'private prompt', cwd: tmpdir(), effort: 'high', runner: async (value) => {
+    command = value;
+    return { code: 0, stdout: '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}', stderr: '' };
+  } });
+  assert.match(command, /model_reasoning_effort=high/);
+});
+
+test('runEngine uses private unique files, removes them, and does not forward JSON events', async () => {
+  const dir = tmpdir(); const lines = []; let promptFile = ''; let replyFile = '';
+  await runEngine({ engineId: 'echoer', mode: 'draft', prompt: 'private prompt', cwd: dir,
+    customEngines: [{ id: 'echoer', command: 'true' }], workDir: dir,
+    onLine: (line) => lines.push(line), runner: async (command, opts) => {
+      promptFile = opts.env.FACTORY_PROMPT_FILE; replyFile = opts.env.FACTORY_OUTPUT_FILE;
+      opts.onLine('{"type":"tool.call","input":"private prompt"}');
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.notEqual(path.dirname(promptFile), dir);
+  assert.equal(fs.existsSync(promptFile), false);
+  assert.equal(fs.existsSync(replyFile), false);
+  assert.equal(lines.some((line) => line.includes('private prompt') || line.includes('tool.call')), false);
 });
 
 test('aider cannot draft', () => {
@@ -66,7 +111,7 @@ test('runEngine falls back to stdout and passes the prompt on stdin', async () =
   const custom = [{ id: 'cat', command: 'cat' }];
   const res = await runEngine({ engineId: 'cat', mode: 'fix', prompt: 'the prompt', cwd: dir, customEngines: custom, workDir: dir });
   assert.equal(res.text.trim(), 'the prompt');
-  assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('prompt-')));
+  assert.ok(!fs.readdirSync(dir).some((f) => f.startsWith('factory-engine-')));
 });
 
 test('runEngine reports an engine that cannot do the mode', async () => {

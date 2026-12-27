@@ -20,10 +20,10 @@ function quote(text) {
   return String(text).trim().split('\n').map((l) => `> ${l}`).join('\n');
 }
 
-function draftPrompt({ appName, comment, screenshotPath }) {
+function draftPrompt({ appName, comment, screenshotPath, economical = false }) {
   return [
     `You are writing a GitHub issue for the app "${appName}" from the owner's quick feedback.`,
-    'The current folder is the app\'s code. Read it to find where the problem lives, but do not change any files.',
+    economical ? 'This is a simple intake. Do not read the code; preserve the owner\'s words and leave "where" empty if it is not explicit.' : 'The current folder is the app\'s code. Read only the likely relevant files to find where the problem lives, but do not change any files.',
     screenshotPath ? `A screenshot of what the owner pointed at is at: ${screenshotPath} (open it).` : '',
     '',
     'Owner\'s comment:',

@@ -8,6 +8,7 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "check": "node scripts/check.js",
+    "trial:local": "node scripts/trial-local.js",
     "dist": "electron-builder --mac dir",
     "install-app": "bash scripts/install-mac.sh"
   },
