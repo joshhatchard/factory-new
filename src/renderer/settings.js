@@ -58,6 +58,13 @@
         <div class="muted">You can always use <b>Give feedback…</b> in the menu bar instead.</div>
       </div>
       <div class="card">
+        <b>Speed</b>
+        <div class="row"><span class="grow">Tickets worked on at the same time</span>
+          <select id="s-parallel">${[1, 2, 3, 4].map((n) => `<option ${Number(s.parallelTickets) === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+        <div class="row"><span class="grow">Faster Claude model for small tickets</span><input id="s-fast" value="${esc(s.fastModel || '')}" size="10" placeholder="sonnet" /></div>
+        <label class="row muted" style="flex-wrap:nowrap;align-items:flex-start"><input type="checkbox" data-key="fullLocalChecks" ${s.fullLocalChecks ? 'checked' : ''}/><span>Run slow checks (builds and screen tests) on this Mac too. Off: GitHub runs them, and Factory fixes any failure once by itself.</span></label>
+      </div>
+      <div class="card">
         <b>Engine</b>
         <div class="muted">Runs on this Mac with your own login. Each app can pick its own, and each ticket can override it.</div>
         <div class="row"><select id="s-engine">${engineList.map((e) => `<option value="${e.id}" ${s.defaultEngine === e.id ? 'selected' : ''}>${esc(e.name)}${e.installed ? '' : ' (not found)'}</option>`).join('')}</select>
@@ -85,6 +92,8 @@
     root.querySelectorAll('input[data-key]').forEach((el) => el.addEventListener('change', () => factory.setSetting(el.dataset.key, el.checked)));
     root.querySelector('#perm-open')?.addEventListener('click', () => factory.invoke('feedback:screen-settings'));
     root.querySelector('#perm-restart')?.addEventListener('click', () => factory.invoke('feedback:relaunch'));
+    root.querySelector('#s-parallel').addEventListener('change', (e) => factory.setSetting('parallelTickets', Number(e.target.value)));
+    root.querySelector('#s-fast').addEventListener('change', (e) => factory.setSetting('fastModel', e.target.value.trim()));
     root.querySelector('#s-engine').addEventListener('change', (e) => factory.setSetting('defaultEngine', e.target.value));
     root.querySelector('#s-engines-refresh').addEventListener('click', loadEngines);
     root.querySelectorAll('[data-app-engine]').forEach((el) => el.addEventListener('change', () => factory.updateApp(el.dataset.appEngine, { engine: el.value || null })));

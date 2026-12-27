@@ -32,7 +32,7 @@ function draftPrompt({ appName, comment, screenshotPath }) {
     'The comment is often dictated speech, so it may ramble or contain filler words. Turn it into a clean, professional GitHub issue.',
     '',
     'Reply with ONLY a JSON object, no other text, in this shape:',
-    '{"title": "...", "problem": "...", "expected": "...", "where": "...", "acceptance": ["...", "..."]}',
+    '{"title": "...", "problem": "...", "expected": "...", "where": "...", "acceptance": ["...", "..."], "size": "small|medium|large", "parts": []}',
     '',
     'Title rules: imperative mood, 4 to 9 words, at most 60 characters, sentence case, no trailing full stop,',
     'no "Let me", "I want", "Please" or first person, no issue numbers. Name the feature or bug plainly.',
@@ -41,6 +41,9 @@ function draftPrompt({ appName, comment, screenshotPath }) {
     'expected: 1 to 2 sentences on the behaviour after the fix.',
     'where: likely files or components you found, or "" if unsure.',
     'acceptance: 2 to 5 short, checkable criteria.',
+    'size: "small" for a quick, contained fix (copy, styling, one component); "medium" for a normal change; "large" for several features or areas at once.',
+    'parts: only when size is "large" and the work splits cleanly into 2 to 4 independent tickets, each shippable alone:',
+    '[{"title": "...", "problem": "...", "acceptance": ["..."]}]. Otherwise [].',
     'Keep the owner\'s intent. Do not invent requirements they did not ask for.',
   ].filter((l) => l !== null).join('\n');
 }
@@ -60,6 +63,19 @@ function parseDraft(text) {
       expected: String(d.expected || '').trim(),
       where: String(d.where || '').trim(),
       acceptance: Array.isArray(d.acceptance) ? d.acceptance.map((a) => String(a).trim()).filter(Boolean) : [],
+      size: ['small', 'medium', 'large'].includes(d.size) ? d.size : null,
+      parts: Array.isArray(d.parts)
+        ? d.parts
+            .filter((p) => p && typeof p.title === 'string' && p.title.trim())
+            .slice(0, 4)
+            .map((p) => ({
+              title: p.title.trim().slice(0, 120),
+              problem: String(p.problem || '').trim(),
+              expected: '',
+              where: '',
+              acceptance: Array.isArray(p.acceptance) ? p.acceptance.map((a) => String(a).trim()).filter(Boolean) : [],
+            }))
+        : [],
     };
   } catch {
     return null;

@@ -26,8 +26,8 @@ const BUILT_IN = {
     bin: 'claude',
     draft: ({ promptFile, addDirs }) =>
       `claude -p --allowedTools Read,Glob,Grep ${addDirs.map((d) => `--add-dir ${q(d)}`).join(' ')} < ${q(promptFile)}`,
-    fix: ({ promptFile, addDirs }) =>
-      `claude -p --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
+    fix: ({ promptFile, addDirs, model }) =>
+      `claude -p${model ? ` --model ${q(model)}` : ''} --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
         .map((d) => `--add-dir ${q(d)}`)
         .join(' ')} < ${q(promptFile)}`,
   },
@@ -38,8 +38,8 @@ const BUILT_IN = {
       `codex exec --skip-git-repo-check --sandbox read-only --output-last-message ${q(outputFile)}${
         screenshot ? ` --image=${q(screenshot)}` : ''
       } - < ${q(promptFile)}`,
-    fix: ({ promptFile, screenshot }) =>
-      `codex exec --full-auto${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
+    fix: ({ promptFile, screenshot, model }) =>
+      `codex exec --full-auto${model ? ` -m ${q(model)}` : ''}${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
     readsOutputFile: true,
   },
   gemini: {

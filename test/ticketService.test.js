@@ -17,6 +17,7 @@ function fakeGh() {
     createIssue: async (repo, f) => { n++; issues[n] = { number: n, ...f, labels: f.labels.map((name) => ({ name })) }; calls.push(['create', f]); return issues[n]; },
     updateIssue: async (repo, num, f) => { Object.assign(issues[num], f); calls.push(['update', f]); return issues[num]; },
     getIssue: async (repo, num) => issues[num],
+    comment: async (repo, num, body) => calls.push(['comment', num, body]),
     setIssueLabels: async (repo, num, labels) => { issues[num].labels = labels.map((name) => ({ name })); calls.push(['labels', labels]); },
     listIssues: async () => Object.values(issues).map((i) => ({ updated_at: new Date().toISOString(), ...i, html_url: 'u' })),
     updatePull: async (repo, n, f) => calls.push(['updatePull', n, f]),
@@ -119,4 +120,21 @@ test('tidy rewrites title and body from the original words and renames the PR', 
   assert.match(gh.issues[issue.number].body, /> um so the export thing is cut off/);
   assert.match(runs[runs.length - 1].prompt, /um so the export thing is cut off/);
   assert.deepEqual(gh.calls.find((c) => c[0] === 'updatePull'), ['updatePull', 55, { title: 'Fix export button cut off' }]);
+});
+
+test('a large ticket is split into smaller approved tickets', async () => {
+  const { svc, gh } = setup({ autoApprove: true, draftText: JSON.stringify({ title: 'Add canvas editing tools', problem: 'p', size: 'large', parts: [{ title: 'Add copy and paste', problem: 'a' }, { title: 'Add shape tool', problem: 'b' }] }) });
+  const parent = await svc.file({ appId: 'a', comment: 'copy paste and shapes and text' });
+  assert.deepEqual(parent.labels.sort(), ['factory', 'factory:split', 'size:large'].sort());
+  const kids = Object.values(gh.issues).filter((i) => i.number !== parent.number);
+  assert.deepEqual(kids.map((k) => k.title), ['Add copy and paste', 'Add shape tool']);
+  assert.ok(kids.every((k) => k.labels.map((l) => l.name).includes('factory:approved')));
+  assert.match(kids[0].body, new RegExp(`^Part of #${parent.number}`));
+  assert.match(gh.calls.find((c) => c[0] === 'comment')[2], /split this into smaller tickets/);
+});
+
+test('ticket size is labelled', async () => {
+  const { svc } = setup({ draftText: '{"title":"Fix typo in header","size":"small"}' });
+  const issue = await svc.file({ appId: 'a', comment: 'typo' });
+  assert.ok(issue.labels.includes('size:small'));
 });

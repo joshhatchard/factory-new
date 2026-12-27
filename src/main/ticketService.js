@@ -97,12 +97,28 @@ class TicketService extends EventEmitter {
       const draft = await this.writeUp(app, comment, localShot);
 
       const state = settings.autoApprove ? 'approved' : 'draft';
-      const fields = { labels: labels.withState(issue.labels, state) };
+      const split = draft && draft.size === 'large' && draft.parts.length >= 2;
+      let issueLabels = labels.withState(issue.labels, split ? 'split' : state);
+      if (draft?.size) issueLabels = labels.withSize(issueLabels, draft.size);
+      const fields = { labels: issueLabels };
       if (draft) {
         fields.title = draft.title;
         fields.body = tickets.formatBody({ comment, draft, screenshotUrl, appName: app.name, screenshotName });
       }
       const updated = await this.gh.updateIssue(app.repo, issue.number, fields);
+      if (split) {
+        step('Splitting into smaller tickets');
+        const children = [];
+        for (const part of draft.parts) {
+          const child = await this.gh.createIssue(app.repo, {
+            title: part.title,
+            body: `Part of #${issue.number}.\n\n${tickets.formatBody({ comment, draft: part, screenshotUrl, appName: app.name, screenshotName })}`,
+            labels: labels.withSize(labels.withState([], state), 'medium'),
+          });
+          children.push(child.number);
+        }
+        await this.gh.comment(app.repo, issue.number, `Factory split this into smaller tickets: ${children.map((n) => `#${n}`).join(', ')}.`);
+      }
       await this.refresh(appId);
       return updated;
     } finally {

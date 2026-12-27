@@ -8,6 +8,7 @@ const STATES = {
   working: 'factory:working',
   prOpen: 'factory:pr-open',
   needsHelp: 'factory:needs-help',
+  split: 'factory:split',
 };
 
 const DEFINITIONS = [
@@ -18,7 +19,22 @@ const DEFINITIONS = [
   { name: STATES.working, color: '1d76db', description: 'An engine is working on it' },
   { name: STATES.prOpen, color: '5319e7', description: 'A pull request is open' },
   { name: STATES.needsHelp, color: 'd93f0b', description: 'Needs a person to look' },
+  { name: STATES.split, color: 'bfd4f2', description: 'Split into smaller tickets' },
+  { name: 'size:small', color: 'c2e0c6', description: 'Quick fix' },
+  { name: 'size:medium', color: 'fef2c0', description: 'A normal change' },
+  { name: 'size:large', color: 'f9d0c4', description: 'A big change' },
 ];
+
+function sizeOf(labels) {
+  const l = names(labels).find((n) => n.startsWith('size:'));
+  return l ? l.slice(5) : null;
+}
+
+function withSize(labels, size) {
+  const kept = names(labels).filter((n) => !n.startsWith('size:'));
+  if (['small', 'medium', 'large'].includes(size)) kept.push(`size:${size}`);
+  return kept;
+}
 
 const STATE_LABELS = new Set(Object.values(STATES));
 
@@ -49,4 +65,4 @@ function withEngine(labels, engineId) {
   return kept;
 }
 
-module.exports = { BASE, STATES, DEFINITIONS, stateOf, withState, engineOf, withEngine, names };
+module.exports = { sizeOf, withSize, BASE, STATES, DEFINITIONS, stateOf, withState, engineOf, withEngine, names };
