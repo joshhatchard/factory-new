@@ -29,7 +29,7 @@ export function TicketRow({ view, engine, hint, selected, onOpen }: {
           <span className="max-w-[55%] min-w-0 truncate font-medium">{view.title}</span>
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{view.reason}</span>
           {view.size && <Badge variant="outline" className="text-muted-foreground">{view.size}</Badge>}
-          <span className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">{engine}</span>
+          <span className="w-20 shrink-0 truncate text-xs text-muted-foreground">{engine}</span>
         </Button>
       </TooltipTrigger>
       <TooltipContent side="bottom" align="end">{hint}</TooltipContent>

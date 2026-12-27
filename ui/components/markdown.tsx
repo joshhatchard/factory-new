@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 
 function Spans({ spans }: { spans: Span[] }) {
   return spans.map((span, i) => {
-    if (span.type === 'bold') return <strong key={i} className="font-semibold text-foreground">{span.text}</strong>;
+    if (span.type === 'bold') return <strong key={i} className="font-semibold text-foreground"><Spans spans={span.spans} /></strong>;
     if (span.type === 'code') return <code key={i} className="rounded-sm bg-accent px-1 font-mono text-xs">{span.text}</code>;
     if (span.type === 'link') {
       return (
@@ -29,7 +29,7 @@ export function Markdown({ text }: { text: string }) {
         }
         if (block.type === 'list') {
           return (
-            <ul key={i} className="list-disc pl-4 marker:text-subtle">
+            <ul key={i} className="flex list-disc flex-col gap-1 pl-4 marker:text-subtle">
               {block.items.map((item, j) => <li key={j}><Spans spans={item} /></li>)}
             </ul>
           );

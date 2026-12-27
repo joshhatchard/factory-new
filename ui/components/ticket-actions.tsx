@@ -58,7 +58,7 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
       case 'run-again':
         return <Button key={id} {...common} disabled={fixing} onClick={() => fix('fixer:run-again')}>{fixing && <Spinner />}{label}</Button>;
       case 'fix-again':
-        return <Button key={id} {...common} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
+        return <Button key={id} {...common} variant={noteOpen ? 'outline' : variant} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
       case 'merge-anyway':
         return (
           <AlertDialog key={id} open={!!merging} onOpenChange={(open) => setMerging(open ? { head: checkpointHead, notes: view.notes || view.detail } : null)}>

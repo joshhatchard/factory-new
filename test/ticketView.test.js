@@ -204,6 +204,14 @@ test('markdown-lite keeps markup as text and reads blocks', () => {
   assert.equal(blocks[3].text, '<b>');
 });
 
+test('markdown-lite reads code inside bold', () => {
+  const [block] = parseMarkdown('**Bug (`a.ts:1`)**: text');
+  assert.deepEqual(block.lines[0], [
+    { type: 'bold', spans: [{ type: 'text', text: 'Bug (' }, { type: 'code', text: 'a.ts:1' }, { type: 'text', text: ')' }] },
+    { type: 'text', text: ': text' },
+  ]);
+});
+
 test('markdown-lite reads links and images as links', () => {
   const [block] = parseMarkdown('![Screenshot](https://github.com/me/app/x.png)');
   assert.deepEqual(block.lines[0][0], { type: 'link', text: 'Screenshot', url: 'https://github.com/me/app/x.png' });

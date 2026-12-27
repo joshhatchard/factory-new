@@ -102,11 +102,11 @@
     @apply border-border outline-ring/50;
   }
   html {
-    @apply font-sans text-base;
+    @apply font-sans;
     font-feature-settings: "cv01", "ss03";
   }
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-base text-foreground antialiased;
     overflow: hidden;
   }
   ::selection {

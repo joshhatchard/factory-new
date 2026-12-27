@@ -49,7 +49,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
     <nav aria-label="Factory" className="flex w-[220px] shrink-0 flex-col gap-2 border-r bg-sidebar px-2 pb-2 text-sidebar-foreground">
       {/* Room for the macOS traffic lights. */}
       <div className={cn('drag shrink-0', state.isMac ? 'h-10' : 'h-0')} />
-      <div className="flex min-h-9 flex-1 flex-col gap-px overflow-y-auto">
+      <div className="flex min-h-9 flex-col gap-px overflow-y-auto">
         {state.apps.map((app) => {
           const count = needsYouCount(state, app.id);
           return (
@@ -74,7 +74,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         </CallButton>
       </div>
       <Separator />
-      <div className="flex flex-col gap-px">
+      <div className="flex shrink-0 flex-col gap-px">
         {TABS.map(({ id, label, icon: Icon }) => (
           <Button
             key={id}
@@ -88,6 +88,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
           </Button>
         ))}
       </div>
+      <div className="flex-1" />
       <Separator />
       <ul aria-label="Engines" className="flex max-h-24 flex-col overflow-y-auto px-2 text-xs">
         {engines.filter((e) => e.installed).map((e) => {

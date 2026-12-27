@@ -1,7 +1,8 @@
 // Markdown-lite for tickets and reviewer notes. It only produces data: the
 // component renders it as React text, so markup in a ticket stays text.
 export type Span =
-  | { type: 'text' | 'bold' | 'code'; text: string }
+  | { type: 'text' | 'code'; text: string }
+  | { type: 'bold'; spans: Span[] }
   | { type: 'link'; text: string; url: string };
 
 export type Block =
@@ -17,7 +18,7 @@ function inline(line: string): Span[] {
   let from = 0;
   for (const m of line.matchAll(INLINE)) {
     if (m.index > from) spans.push({ type: 'text', text: line.slice(from, m.index) });
-    if (m[1] !== undefined) spans.push({ type: 'bold', text: m[1] });
+    if (m[1] !== undefined) spans.push({ type: 'bold', spans: inline(m[1]) });
     else if (m[2] !== undefined) spans.push({ type: 'code', text: m[2] });
     else spans.push({ type: 'link', text: m[3] || m[4], url: m[4] });
     from = m.index + m[0].length;

@@ -136,7 +136,7 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
         ...found, reason: 'Notes going back to the worker', actions: settings.fixerPaused ? ['resume', 'open-pr'] : ['open-pr'],
       });
     }
-    const why = blocked && !LIMIT.test(blocked) ? `${plain(blocked)}. ` : LIMIT.test(blocked) ? 'Fixing the notes would pass this ticket\'s limit. ' : '';
+    const why = /still has concerns/.test(blocked) ? 'Factory already tried to fix it once. ' : blocked && !LIMIT.test(blocked) ? `${plain(blocked)}. ` : LIMIT.test(blocked) ? 'Fixing the notes would pass this ticket\'s limit. ' : '';
     return held(concerns ? 'The reviewer has concerns about this change.' : 'This change needs you before it can merge.', `${why.replace(/\.\. $/, '. ')}Fix it again or merge it anyway.`, concerns ? 'Review concerns' : 'Needs a manual review');
   }
   const ready = mem.reviewVerdict === 'clean' && mem.reviewedSha === mem.checkpointHead;
