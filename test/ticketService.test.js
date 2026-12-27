@@ -19,7 +19,8 @@ function fakeGh() {
     getIssue: async (repo, num) => issues[num],
     setIssueLabels: async (repo, num, labels) => { issues[num].labels = labels.map((name) => ({ name })); calls.push(['labels', labels]); },
     listIssues: async () => Object.values(issues).map((i) => ({ updated_at: new Date().toISOString(), ...i, html_url: 'u' })),
-    api: async (p) => (p.includes('/comments') ? [{ body: 'Factory: Claude Code is working' }, { body: 'GitHub checks still fail on PR #3.\n\nWhat you can do: click **Try again**' }] : []),
+    updatePull: async (repo, n, f) => calls.push(['updatePull', n, f]),
+    api: async (p) => p.includes('/pulls?') ? [{ number: 55 }] : (p.includes('/comments') ? [{ body: 'Factory: Claude Code is working' }, { body: 'GitHub checks still fail on PR #3.\n\nWhat you can do: click **Try again**' }] : []),
   };
 }
 
@@ -64,7 +65,7 @@ test('auto-approve sends the ticket straight to the queue', async () => {
 test('keeps the raw comment when drafting fails', async () => {
   const { svc } = setup({ ok: false });
   const issue = await svc.file({ appId: 'a', comment: 'make it blue' });
-  assert.equal(issue.title, 'make it blue');
+  assert.equal(issue.title, 'Make it blue');
   assert.deepEqual(issue.labels, ['factory', 'factory:draft']);
 });
 
@@ -106,4 +107,16 @@ test('a ticket stuck writing up for a while becomes a draft', async () => {
   await svc.refresh('a');
   assert.equal(svc.issues.a.items[0].state, 'draft');
   assert.deepEqual(gh.issues[issue.number].labels.map((l) => l.name), ['factory', 'factory:draft']);
+});
+
+test('tidy rewrites title and body from the original words and renames the PR', async () => {
+  const { svc, gh, runs } = setup({ ok: false });
+  const issue = await svc.file({ appId: 'a', comment: 'um so the export thing is cut off' });
+  assert.equal(issue.title, 'The export thing is cut off'); // tidy fallback when drafting fails
+  svc.runEngine = async (o) => { runs.push(o); return { ok: true, text: '{"title":"Fix export button cut off","problem":"Cut off","acceptance":["Visible"]}' }; };
+  await svc.tidy('a', issue.number);
+  assert.equal(gh.issues[issue.number].title, 'Fix export button cut off');
+  assert.match(gh.issues[issue.number].body, /> um so the export thing is cut off/);
+  assert.match(runs[runs.length - 1].prompt, /um so the export thing is cut off/);
+  assert.deepEqual(gh.calls.find((c) => c[0] === 'updatePull'), ['updatePull', 55, { title: 'Fix export button cut off' }]);
 });

@@ -117,6 +117,8 @@ function setup(ctx) {
   ipcMain.handle('tickets:retry', (_e, appId, n) => service.retry(appId, n));
   ipcMain.handle('tickets:edit', (_e, appId, n, fields) => service.edit(appId, n, fields));
   ipcMain.handle('tickets:engine', (_e, appId, n, engineId) => service.setEngine(appId, n, engineId));
+  ipcMain.handle('tickets:tidy', (_e, appId, n) => service.tidy(appId, n));
+  ipcMain.handle('tickets:tidy-all', (_e, appId) => service.tidyAll(appId));
   ipcMain.handle('tickets:close', (_e, appId, n) => service.close(appId, n));
   ipcMain.handle('engines:list', async () => {
     const custom = getConfig().settings.customEngines;

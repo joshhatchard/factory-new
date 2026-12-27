@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { runFile } = require('../src/main/shell');
-const { Fixer, detectChecks, fixPrompt } = require('../src/main/fixer');
+const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright } = require('../src/main/fixer');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 
@@ -67,7 +67,7 @@ test('fixPrompt tells the engine not to commit and which checks must pass', () =
 test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async () => {
   const { repos, fixer, gh, issues, engineRuns } = setup({
     checkCommand: 'test -f blue.txt',
-    engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue'); return { ok: true, text: 'Made it blue.' }; },
+    engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue'); return { ok: true, text: 'Done.\nPR_TITLE: Make the header blue\nSUMMARY:\n- Made it blue.\n- Kept contrast' }; },
   });
   await fixer.tick();
   assert.equal(engineRuns.length, 1);
@@ -78,8 +78,9 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
   const pr = gh.calls.find((c) => c[0] === 'pr')[1];
   assert.equal(pr.head, 'factory/issue-7');
   assert.equal(pr.base, 'main');
-  assert.match(pr.body, /^Fixes #7/);
-  assert.match(pr.body, /Made it blue/);
+  assert.equal(pr.title, 'Make the header blue');
+  assert.match(pr.body, /^## Summary\n\n- Made it blue\.\n- Kept contrast/);
+  assert.match(pr.body, /Fixes #7/);
   assert.equal(labels.stateOf(issues[7].labels), 'prOpen');
   assert.equal(fixer.memory['josh/app#7'].pr, 101);
   assert.equal(fixer.current, null);
@@ -170,7 +171,7 @@ test('conflicts go to needs help once with a plain reason', async () => {
 });
 
 test('without auto-merge a passing PR waits for the user', async () => {
-  const s = setup();
+  const s = setup({ autoMerge: false });
   s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'x' } };
   s.gh.pulls.checks = 'success';
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'ready');
@@ -216,4 +217,41 @@ test('stale claims from a previous run go back to approved', async () => {
   await s.fixer.releaseStaleClaims();
   assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
   assert.equal(s.fixer.memory['josh/app#7'].claimed, false);
+});
+
+test('parseFixSummary reads the title and bullets, or falls back', () => {
+  assert.deepEqual(parseFixSummary('blah\nPR_TITLE: "Add copy and paste."\nSUMMARY:\n- One\n* Two\nnot a bullet'), { title: 'Add copy and paste', bullets: ['- One', '- Two'] });
+  assert.deepEqual(parseFixSummary('just words'), { title: null, bullets: [] });
+});
+
+test('a PR without a summary block uses the ticket title', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'q.txt'), '1'); return { ok: true, text: 'changed things' }; } });
+  await s.fixer.tick();
+  const pr = s.gh.calls.find((c) => c[0] === 'pr')[1];
+  assert.equal(pr.title, 'Make it blue');
+  assert.match(pr.body, /changed things/);
+});
+
+test('checks come from the repo CI workflow when there is one', () => {
+  const dir = tmpdir();
+  fs.mkdirSync(path.join(dir, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.github', 'workflows', 'ci.yml'), [
+    'jobs:', '  check:', '    steps:',
+    '      - run: npm ci', '      - run: npm run typecheck', '      - run: npm run lint', '      - run: npm run format:check',
+    '      - run: npm test', '      - run: npm run build', '      - run: npx playwright install --with-deps chromium',
+    '      - run: npm run test:e2e', '      - run: npm run dev', '      - run: |', '          echo multi-line',
+    '  screens:', '    continue-on-error: true', '    steps:', '      - run: npx playwright test tests/e2e/screens.spec.ts',
+    '  smoke:', '    steps:', '      - run: npx playwright test tests/smoke', '      - run: npm test',
+  ].join('\n'));
+  assert.deepEqual(checksFromWorkflows(dir), [
+    'npm run typecheck', 'npm run lint', 'npm run format:check', 'npm test', 'npm run build', 'npm run test:e2e',
+    'npx playwright test tests/smoke',
+  ]);
+  assert.deepEqual(checksFromWorkflows(tmpdir()), []);
+});
+
+test('needsPlaywright spots e2e scripts', () => {
+  assert.equal(needsPlaywright(['npm run test:e2e'], { scripts: { 'test:e2e': 'playwright test' } }), true);
+  assert.equal(needsPlaywright(['npm test'], { scripts: { test: 'vitest' } }), false);
+  assert.equal(needsPlaywright(['npx playwright test x'], null), true);
 });

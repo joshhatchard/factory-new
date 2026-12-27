@@ -4,7 +4,8 @@ const tickets = require('../src/main/tickets');
 
 test('rawTitle uses the first line and shortens long ones', () => {
   assert.equal(tickets.rawTitle('Button is cut off\nmore detail'), 'Button is cut off');
-  assert.equal(tickets.rawTitle('x'.repeat(100)).length, 72);
+  assert.ok(tickets.rawTitle('word '.repeat(30)).length <= 60);
+  assert.equal(tickets.rawTitle('Okay, um, so the export button is cut off. Also other stuff'), 'The export button is cut off');
   assert.equal(tickets.rawTitle('   '), 'Feedback');
 });
 

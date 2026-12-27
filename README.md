@@ -64,7 +64,7 @@ Both are in the menu bar and on the Settings tab.
 | | On | Off |
 | --- | --- | --- |
 | **Auto-approve tickets** | Your comment becomes an approved ticket and an engine starts on it. | The ticket waits on the Tickets tab for you to edit and approve. |
-| **Auto-merge fixes** | The PR merges once local checks and any GitHub checks pass, and your app restarts on it. | The PR waits for you on GitHub. Merging it yourself still restarts the app. |
+| **Auto-merge fixes** (on by default) | The PR merges once local checks and any GitHub checks pass, and your app restarts on it. | The PR waits for you on GitHub. Merging it yourself still restarts the app. |
 
 **Pause fixing** stops engines picking up new tickets without stopping filing.
 
@@ -80,7 +80,7 @@ Pick the default engine on the Settings tab, override it per app, or per ticket 
 
 Each engine runs with your own login and plan. The factory never sees or stores your credentials; it just starts the CLI, the same as typing it in Terminal.
 
-Engines work in their own copy of the repo (in the factory's data folder), never in your app folder. For each ticket: new branch `factory/issue-<n>`, run the engine, run `npm test` / `npm run lint` / `npm run typecheck` if the repo has them, one retry if they fail, then push and open a PR that says `Fixes #<n>`. If something goes wrong the ticket gets a `factory:needs-help` label and a comment saying why; **Try again** on the Tickets tab re-queues it.
+Engines work in their own copy of the repo (in the factory's data folder), never in your app folder. For each ticket: new branch `factory/issue-<n>`, run the engine, then run the same checks the repo's GitHub Actions run (read from `.github/workflows`, skipping jobs marked `continue-on-error`; otherwise `npm test` / `npm run lint` / `npm run typecheck`). It runs `npm run format` first when CI checks formatting, and installs Playwright's browser once when there are e2e tests. One retry if checks fail, then push and open a PR with a short title and summary that says `Fixes #<n>`. If something goes wrong the ticket gets a `factory:needs-help` label and a comment saying why; **Try again** on the Tickets tab re-queues it.
 
 ### Tickets any tool can pick up
 
@@ -98,7 +98,7 @@ Screenshots are stored on a `factory-screenshots` branch of the same repo (never
 
 1. **Start your app** from the menu bar (click the diamond, then the app, then **Start**). Leave it running. When a fix merges into `main`, Factory pulls it and restarts the app, so you never run `npm run dev` again.
 2. **Use the app as normal.** When something's off, press **⌃⌥F**, drag over it, write what should change, press **Cmd+Return**.
-3. **Approve tickets** (when Auto-approve is off): open Factory > **Tickets**. Each ticket shows its state. Click **Edit** to tweak the write-up, **Approve** to queue it, or change the engine in the dropdown.
+3. **Approve tickets** (when Auto-approve is off): open Factory > **Tickets**. Each ticket shows its state. Click **Edit** to tweak the write-up, **Approve** to queue it, or change the engine in the dropdown. **Tidy** (or **Tidy all**) rewrites a ticket's title and description from your original words, and renames its PR to match.
 4. **Let it work.** The engine picks up approved tickets one at a time. The Tickets tab shows what it's doing; click **Engine log** to watch.
 5. **Merge** (when Auto-merge is off): you get a notification when a PR is ready. Review and merge it on GitHub, and your app restarts on it.
 6. **When something needs you**, the ticket says **Needs help** and shows why right on the Tickets tab, with what you can do (usually edit the ticket and click **Try again**). If GitHub's checks fail on a fix, Factory first asks the engine to fix them once by itself.
