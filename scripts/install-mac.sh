@@ -54,14 +54,22 @@ echo "$COMMIT" > "$DEST/Contents/Resources/$STAMP_NAME"
 # updates: use a fixed signing certificate if there is one, otherwise a local
 # signature that identifies the app by its bundle id.
 IDENTITY="${FACTORY_SIGN_IDENTITY:-}"
-if [[ -z "$IDENTITY" ]]; then
-  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Factory Local Signing|Apple Development[^"]*)"' | sed -E 's/.*"(.*)"/\1/' || true)"
+if [[ -z "$IDENTITY" && -z "${FACTORY_NO_CERT:-}" ]]; then
+  bash scripts/signing-cert.sh || echo "  (Could not create the signing certificate; using a local signature instead.)"
+  # Self-made certificates aren't "trusted" by Apple, so don't filter with -v.
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"Factory Local Signing"'; then
+    IDENTITY="Factory Local Signing"
+  fi
 fi
 APP_ID="com.joshhatchard.factory"
 if [[ -n "$IDENTITY" ]]; then
   echo "→ Signing with \"$IDENTITY\""
-  codesign --force --deep --sign "$IDENTITY" "$DEST"
-else
+  if ! codesign --force --deep --sign "$IDENTITY" "$DEST"; then
+    echo "  Signing with the certificate failed; using a local signature instead."
+    IDENTITY=""
+  fi
+fi
+if [[ -z "$IDENTITY" ]]; then
   echo "→ Signing locally (bundle id $APP_ID)"
   codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
   # Re-sign the outer app so its identity is the bundle id, not this build's hash.

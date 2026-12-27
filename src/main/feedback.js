@@ -21,6 +21,7 @@ function setup(ctx) {
   let capturing = false;
   let shortcutError = null;
   let needsPermission = false;
+  let trustScreenAccess = false; // set when the user says it's on; macOS can report it late
 
   function notify(title, body) {
     if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
@@ -32,7 +33,7 @@ function setup(ctx) {
     try {
       const permission = screenPermission(systemPreferences);
       console.log(`Feedback started (screen recording: ${permission})`);
-      if (!canCapture(permission)) {
+      if (!canCapture(permission) && !trustScreenAccess) {
         // Asking again would only bring back the macOS prompt; offer the fix instead.
         needsPermission = true;
         openPopup(null);
@@ -127,6 +128,11 @@ function setup(ctx) {
     return engines.list(custom).map((e) => ({ ...e, installed: !!have[e.id] }));
   });
   ipcMain.handle('feedback:screen-settings', () => shell.openExternal(SCREEN_SETTINGS_URL));
+  ipcMain.handle('feedback:try-anyway', async () => {
+    trustScreenAccess = true;
+    popup?.close();
+    await startFeedback();
+  });
   ipcMain.handle('feedback:relaunch', () => {
     app.relaunch();
     app.quit(); // stops running apps first
