@@ -46,6 +46,23 @@ test('checksState combines check runs and statuses', async () => {
   assert.equal(await make([{ status: 'completed', conclusion: 'skipped' }], [{ state: 'success' }]).checksState('o/r', 's'), 'success');
 });
 
+test('checksState fails closed unless a real successful check is present', async () => {
+  const make = (runs, statuses) => ghWith((p) => (p.includes('check-runs') ? JSON.stringify({ check_runs: runs }) : JSON.stringify({ statuses }))).gh;
+  assert.equal(await make([{ status: 'completed', conclusion: 'neutral' }], []).checksState('o/r', 's'), 'pending');
+  assert.equal(await make([{ status: 'completed', conclusion: 'skipped' }], []).checksState('o/r', 's'), 'pending');
+  const { gh } = ghWith((p) => (p.includes('check-runs') ? '{}' : JSON.stringify({ statuses: [{ state: 'success' }] })));
+  assert.equal(await gh.checksState('o/r', 's'), 'pending');
+  const paged = ghWith((p) => (p.includes('check-runs') ? JSON.stringify({ total_count: 101, check_runs: [{ status: 'completed', conclusion: 'success' }] }) : JSON.stringify({ statuses: [] }))).gh;
+  assert.equal(await paged.checksState('o/r', 's'), 'pending');
+});
+
+test('listIssues follows pages so an old full page cannot hide open work', async () => {
+  const first = Array.from({ length: 100 }, (_, n) => ({ number: n + 1 }));
+  const { gh, seen } = ghWith((p) => (p.includes('page=2') ? JSON.stringify([{ number: 101 }]) : JSON.stringify(first)));
+  assert.deepEqual((await gh.listIssues('o/r')).map((i) => i.number), Array.from({ length: 101 }, (_, n) => n + 1));
+  assert.ok(seen.some((call) => call.args[5].includes('page=2')));
+});
+
 test('uploadScreenshot creates the side branch when missing', async () => {
   const fs = require('node:fs');
   const os = require('node:os');

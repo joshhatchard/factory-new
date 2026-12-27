@@ -1,8 +1,6 @@
 // Wires the fix loop into the app: tray switches, IPC and state.
 const { ipcMain, Notification } = require('electron');
 const { Fixer } = require('./fixer');
-const { Briefs } = require('./brief');
-const { runEngine } = require('./engineRunner');
 
 function setup(ctx) {
   const { getConfig, saveConfig, broadcast, dataDir } = ctx;
@@ -12,8 +10,11 @@ function setup(ctx) {
     gh: ctx.gh,
     dataDir,
     tickets: ctx.tickets,
+    ledger: ctx.tickets.ledger,
     installed: () => ctx.tickets.engineInstalled(),
-    briefs: new Briefs({ dataDir, runEngine }),
+    // ProjectBrain in Fixer is updated from changed files; do not spend an
+    // agent run on periodic whole-repository summaries.
+    briefs: null,
   });
   fixer.on('change', broadcast);
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));
@@ -22,10 +23,6 @@ function setup(ctx) {
   fixer.on('merged', ({ app, issue }) => {
     notify(`Merged fix for #${issue.number}`, `${app.name} will restart on the new code`);
     setTimeout(() => ctx.manager.check(app.id), 5000);
-    // Keep the project brief current with what just merged (at most hourly).
-    const s = getConfig().settings;
-    const engineId = app.engine || s.defaultEngine;
-    setTimeout(() => fixer.briefs.generate(app, { engineId, customEngines: s.customEngines }).catch(() => {}), 60000);
   });
 
   ipcMain.handle('fixer:log', () => fixer.log);

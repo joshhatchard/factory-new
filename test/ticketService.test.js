@@ -63,11 +63,29 @@ test('auto-approve sends the ticket straight to the queue', async () => {
   assert.deepEqual(issue.labels, ['factory', 'factory:approved']);
 });
 
+test('identical concurrent intake creates one issue', async () => {
+  const { svc, gh } = setup();
+  const [first, second] = await Promise.all([
+    svc.file({ appId: 'a', comment: 'same feedback' }),
+    svc.file({ appId: 'a', comment: ' same   feedback ' }),
+  ]);
+  assert.equal(first.number, second.number);
+  assert.equal(gh.calls.filter((call) => call[0] === 'create').length, 1);
+});
+
 test('keeps the raw comment when drafting fails', async () => {
   const { svc } = setup({ ok: false });
   const issue = await svc.file({ appId: 'a', comment: 'make it blue' });
   assert.equal(issue.title, 'Make it blue');
   assert.deepEqual(issue.labels, ['factory', 'factory:draft']);
+});
+
+test('persisted intake spend blocks another paid drafting invocation', async () => {
+  const { svc, cfg, runs } = setup();
+  cfg.settings.ticketOutputBudget = 10;
+  svc.ledger.record({ repo: 'josh/variant', issue: 99, stage: 'review', attempt: 1, engine: 'claude', usage: { outputTokens: 10 } });
+  assert.equal(await svc.writeUp(cfg.apps[0], 'make it blue', null, 99), null);
+  assert.equal(runs.length, 0);
 });
 
 test('refuses without a repo or comment', async () => {
@@ -86,10 +104,22 @@ test('approve and engine choice change labels only', async () => {
   assert.deepEqual(names, ['engine:codex', 'factory', 'factory:approved']);
 });
 
-test('draft engine falls back when the app engine cannot draft', async () => {
+test('an explicit app engine never falls back for intake', async () => {
   const { svc, cfg } = setup();
   cfg.apps[0].engine = 'aider';
-  assert.equal(await svc.draftEngine(cfg.apps[0]), 'claude');
+  assert.equal(await svc.draftEngine(cfg.apps[0]), null);
+});
+
+test('intake alternate is opt-in and never replaces a usable explicit engine', async () => {
+  const { svc, cfg } = setup();
+  svc.installedFn = async () => ({ claude: false, codex: true, gemini: false, aider: false });
+  svc.installedCache = null;
+  cfg.settings.defaultEngine = 'claude';
+  assert.equal(await svc.draftEngine(cfg.apps[0]), null);
+  cfg.settings.allowAlternateEngine = true;
+  assert.equal(await svc.draftEngine(cfg.apps[0]), 'codex');
+  cfg.apps[0].engine = 'claude';
+  assert.equal(await svc.draftEngine(cfg.apps[0]), null);
 });
 
 test('needs-help tickets carry the latest Factory reason', async () => {

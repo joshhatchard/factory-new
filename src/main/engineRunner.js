@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { run } = require('./shell');
 const engines = require('./engines');
+const { parseUsage } = require('./efficiency');
 
 function tempFile(dir, name, content) {
   fs.mkdirSync(dir, { recursive: true });
@@ -15,31 +16,82 @@ function tempFile(dir, name, content) {
 // opts: {engineId, mode, prompt, cwd, screenshot, addDirs, customEngines, issue, repo,
 //        onLine, timeoutMs, workDir, runner}
 async function runEngine(opts) {
-  const workDir = opts.workDir || fs.mkdtempSync(path.join(os.tmpdir(), 'factory-engine-'));
-  const stamp = Date.now();
-  const promptFile = tempFile(workDir, `prompt-${stamp}.md`, opts.prompt);
-  const outputFile = tempFile(workDir, `reply-${stamp}.txt`, null);
+  const startedAt = Date.now();
+  const observed = [];
+  const parent = opts.workDir || os.tmpdir();
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  // A private run directory prevents same-millisecond collisions and keeps
+  // both prompts and replies out of the durable Factory data directory.
+  const workDir = fs.mkdtempSync(path.join(parent, 'factory-engine-'));
+  const promptFile = tempFile(workDir, 'prompt.md', opts.prompt);
+  const outputFile = tempFile(workDir, 'reply.txt', null);
+  fs.chmodSync(promptFile, 0o600);
   const inv = engines.invocation(
     opts.engineId,
     opts.mode,
-    { promptFile, outputFile, screenshot: opts.screenshot, addDirs: opts.addDirs || [], issue: opts.issue, repo: opts.repo, model: opts.model },
+    { promptFile, outputFile, screenshot: opts.screenshot, addDirs: opts.addDirs || [], issue: opts.issue, repo: opts.repo, model: opts.model, effort: opts.effort, sessionId: opts.sessionId },
     opts.customEngines,
   );
-  if (!inv) return { ok: false, code: -1, text: '', error: `Engine "${opts.engineId}" can't ${opts.mode}` };
-  opts.onLine?.(`$ ${inv.command}`);
-  const exec = opts.runner || run;
-  const res = await exec(inv.command, {
-    cwd: opts.cwd,
-    env: inv.env,
-    onLine: opts.onLine,
-    timeoutMs: opts.timeoutMs || 30 * 60 * 1000,
-  });
-  let text = res.stdout || '';
-  if (inv.outputFile && fs.existsSync(inv.outputFile)) {
-    const fileText = fs.readFileSync(inv.outputFile, 'utf8');
-    if (fileText.trim()) text = fileText;
+  if (!inv) { fs.rmSync(workDir, { recursive: true, force: true }); return { ok: false, code: -1, text: '', error: `Engine "${opts.engineId}" can't ${opts.mode}` }; }
+  opts.onLine?.('$ engine command started');
+  try {
+    const exec = opts.runner || run;
+    const res = await exec(inv.command, {
+      cwd: opts.cwd,
+      env: inv.env,
+      // CLI JSONL commonly includes prompts and tool inputs. Keep it only in
+      // process memory for parsing; never mirror it to the UI log.
+      onLine: (line) => { observed.push(String(line)); },
+      timeoutMs: opts.timeoutMs || 30 * 60 * 1000,
+    });
+    const raw = `${observed.join('\n')}\n${res.stdout || ''}\n${res.stderr || ''}`;
+    const decoded = parseEngineOutput(opts.engineId, raw);
+    let text = decoded.text || res.stdout || '';
+    if (inv.outputFile && fs.existsSync(inv.outputFile)) {
+      const fileText = fs.readFileSync(inv.outputFile, 'utf8');
+      if (fileText.trim()) text = fileText;
+    }
+    // Include stdout/stderr because some CLI versions emit the final JSON there
+    // rather than through the line callback. This is parsed, never persisted raw.
+    return { ok: res.code === 0, code: res.code, text, stderr: res.stderr || '', command: inv.command, usage: decoded.usage, durationMs: Date.now() - startedAt };
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
-  return { ok: res.code === 0, code: res.code, text, stderr: res.stderr || '', command: inv.command };
+}
+
+function parseEngineOutput(engineId, raw) {
+  const usage = parseUsage(raw);
+  let text = '';
+  for (const line of String(raw || '').split('\n')) {
+    let event; try { event = JSON.parse(line); } catch { continue; }
+    if (engineId === 'claude') {
+      text ||= event.result || contentText(event.message?.content) || '';
+      const models = event.modelUsage || {};
+      for (const value of Object.values(models)) {
+        usage.inputTokens ??= value.inputTokens ?? value.input_tokens ?? null;
+        usage.outputTokens ??= value.outputTokens ?? value.output_tokens ?? null;
+        usage.cacheReadTokens ??= value.cacheReadInputTokens ?? value.cache_read_input_tokens ?? null;
+        usage.cacheWriteTokens ??= value.cacheCreationInputTokens ?? value.cache_creation_input_tokens ?? null;
+      }
+    }
+    if (engineId === 'codex') {
+      if (event.type === 'thread.started') usage.sessionId ||= event.thread_id || null;
+      if (event.type === 'item.completed' && event.item?.type === 'agent_message') text ||= event.item?.text || contentText(event.item?.content) || '';
+      if (event.type === 'turn.completed') {
+        const u = event.usage || {};
+        usage.inputTokens ??= u.input_tokens ?? null;
+        usage.outputTokens ??= u.output_tokens ?? null;
+        usage.cacheReadTokens ??= u.cached_input_tokens ?? null;
+      }
+    }
+  }
+  return { text, usage };
+}
+
+function contentText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((part) => part?.text || '').filter(Boolean).join('\n');
+  return '';
 }
 
 // Which engines are installed: checks `command -v` in the login shell.
@@ -53,4 +105,4 @@ async function installed(customEngines = [], exec = run) {
   return result;
 }
 
-module.exports = { runEngine, installed };
+module.exports = { runEngine, installed, parseEngineOutput };

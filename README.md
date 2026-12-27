@@ -1,5 +1,17 @@
 # Factory
 
+## Disposable local Codex trial
+
+The repeatable offline integration simulation is included in `npm test`; it uses a fake local `codex` executable, a temporary bare Git origin, and an in-memory ticket/PR transport. It does not use GitHub or a model.
+
+To deliberately run the installed real Codex CLI against the same tiny, disposable fixture, use:
+
+```sh
+npm run trial:local -- --live-codex
+```
+
+The flag is mandatory. The trial creates a preserved `mkdtemp` workspace under `TMPDIR`, uses only a local bare origin, leaves `main` unchanged, keeps auto-approve and auto-merge off, and prints an evidence summary. It cannot prove behavior of a model beyond that one isolated run; review the resulting local branch before relying on it.
+
 A small macOS menu-bar app that:
 
 1. **Runs the app you're testing** and restarts it whenever `main` gets new commits (pull, `npm install` only if needed, restart).
@@ -73,7 +85,7 @@ Both are in the menu bar and on the Settings tab.
 Pick the default engine on the Settings tab, override it per app, or per ticket on the Tickets tab (this adds an `engine:<id>` label).
 
 - **Claude Code** (`claude`): drafts tickets with read-only tools; fixes with `--permission-mode acceptEdits` and only file tools plus `npm`, `npx`, `node` and read-only git.
-- **Codex** (`codex exec`): drafts in a read-only sandbox; fixes with `--full-auto`.
+- **Codex** (`codex exec`): drafts in a read-only sandbox; fixes in its workspace-write sandbox. Its configured reasoning effort is passed through without changing an explicit engine choice.
 - **Gemini CLI** (`gemini`): fixes with `--yolo`.
 - **Aider** (`aider`): fixes only; tickets are written by another engine.
 - **Custom**: any command. It gets the prompt on stdin and these variables: `FACTORY_MODE` (`draft` or `fix`), `FACTORY_PROMPT_FILE`, `FACTORY_SCREENSHOT`, `FACTORY_OUTPUT_FILE`, `FACTORY_ISSUE`, `FACTORY_REPO`.
@@ -84,9 +96,12 @@ Engines work in their own copy of the repo (in the factory's data folder), never
 
 ### Speed
 
-- **Project brief:** the first time an engine works on an app, Factory has it write a short map of the codebase (stack, commands, where things live). Every later ticket starts with that map, and it's refreshed after merges (at most hourly). Briefs live in Factory's data folder under `briefs/`.
-- **Planner:** when a ticket is written up it gets a size (`size:small`, `size:medium`, `size:large`). Large tickets that split cleanly become 2 to 4 smaller tickets (the original is labelled `factory:split`). Small tickets use a faster Claude model (Settings > Speed, default `sonnet`).
-- **Parallel:** up to 2 tickets are worked on at once by default (Settings > Speed), each in its own copy of the repo. If two fixes clash, the second is redone on top of the first automatically.
+- **Project brain:** Factory keeps a bounded, revision-keyed structural map, conventions and verified reusable lessons. After a confirmed merge it resolves the actual merge SHA in Factory’s own clone (fetching only that SHA from its configured `origin` when absent), reads the verified Git tree rather than an engine worktree, and prunes deletions. It excludes sensitive-looking paths, symlinks and binary files, stores no source snippets, and sends only map entries selected for explicit ticket paths. If that tree is unavailable (for example offline or shallow history), the merge is still recorded and map refresh is deferred.
+- **Planner:** a large or complex ticket gets at most one tracked, budgeted, read-only planning turn using its resolved engine (Claude uses the planner model; Codex uses high reasoning; unsupported engines skip planning). Factory validates ordered dependencies, non-overlapping file ownership and acceptance criteria, invalidates cached plans when the issue or base SHA changes, and runs every validated scope sequentially in the ticket workspace with isolated worker sessions and restart checkpoints. If the remaining budget cannot support separate workers, it sends the whole validated plan in one bounded worker prompt. Small intake skips code reading; normal Claude work defaults to Sonnet and fast work defaults to Haiku. Large tickets that already split cleanly at intake still become 2 to 4 smaller tickets (the original is labelled `factory:split`).
+- **Adaptive routing and evidence:** every paid engine call is recorded locally by repo/issue/stage with observed CLI token/cache usage, actual model, session id and duration. Outcomes are observations, not paid calls. Only explicit repair turns count as retries: multiple successful planned workers plus a merge are zero retries, while a failed worker followed by a successful repair counts once. After at least six completed tickets in the same repository, engine and task class, retry-free cohorts may lower effort and troubled cohorts may raise it. High effort selects the configured complex model (or planner model fallback) for Claude and high reasoning for Codex; an explicit engine selection is never replaced. Prompts, screenshots, credentials and raw output are not recorded. Unknown CLI usage stays “unknown”, never zero. The Tickets view shows paid-call, retry and merged-outcome accounting.
+- **Parallel:** up to 2 tickets are worked on at once by default (Settings > Speed), each in an isolated per-ticket workspace. Explicit file paths in tickets allow independent work; unknown or overlapping scope waits conservatively. Interrupted workspaces and session identifiers are retained for a narrow resume.
+- **Budgets and limits:** the default per-ticket output budget is 20k tokens with five attempts per ticket, shared across intake, planning, fixes, retries and reviews. A CLI rate-limit response pauses that ticket for five minutes. Subscription availability is not guessed; Factory does not switch engines unless you opt in.
+- **Review gate:** meaningful code changes require a review for the current PR head before auto-merge; security/auth/payment/workflow paths additionally require human approval. Pending, failed, absent or stale checks never auto-merge.
 - **No needless installs:** `npm install` only runs when `package.json` or the lockfile changed.
 - **Fast local checks:** builds and screen (e2e) tests are left to GitHub by default. If they fail there, Factory has the engine fix it once. Turn on "Run slow checks" in Settings > Speed to run everything locally first.
 
@@ -121,3 +136,5 @@ npm run check   # syntax check
 ```
 
 Code is plain JavaScript with no bundler. `src/main/` is the Electron main process (`runner.js`, `git.js`, `appManager.js` for running apps; `github.js`, `ticketService.js`, `engines.js` for tickets; `fixer.js` for the fix loop). `src/renderer/` is the window UI.
+
+To exercise the efficiency behavior without external services, run `node --test test/efficiency.test.js`. Those fixtures cover JSON/JSONL usage accounting, planner validation, conservative adaptive routing, scoped revision-cached project context, and stale/high-risk review gates. The normal suite uses local fake Git/GitHub/CLI fixtures; it does not call a live model or GitHub. Review diffs are never persisted; binary or truncated diffs and high-risk paths require manual review. Strictly documentation-only diffs can skip the paid review only when matching checks pass and diff review is enabled; disabling that setting leaves merges manual rather than bypassing the gate.

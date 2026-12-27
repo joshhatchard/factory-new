@@ -24,22 +24,22 @@ const BUILT_IN = {
   claude: {
     name: 'Claude Code',
     bin: 'claude',
-    draft: ({ promptFile, addDirs }) =>
-      `claude -p --allowedTools Read,Glob,Grep ${addDirs.map((d) => `--add-dir ${q(d)}`).join(' ')} < ${q(promptFile)}`,
-    fix: ({ promptFile, addDirs, model }) =>
-      `claude -p${model ? ` --model ${q(model)}` : ''} --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
+    draft: ({ promptFile, addDirs, model, sessionId }) =>
+      `claude -p --output-format json${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --allowedTools Read,Glob,Grep ${addDirs.map((d) => `--add-dir ${q(d)}`).join(' ')} < ${q(promptFile)}`,
+    fix: ({ promptFile, addDirs, model, sessionId }) =>
+      `claude -p --output-format json${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
         .map((d) => `--add-dir ${q(d)}`)
         .join(' ')} < ${q(promptFile)}`,
   },
   codex: {
     name: 'Codex',
     bin: 'codex',
-    draft: ({ promptFile, screenshot, outputFile }) =>
-      `codex exec --skip-git-repo-check --sandbox read-only --output-last-message ${q(outputFile)}${
+    draft: ({ promptFile, screenshot, outputFile, sessionId, effort }) =>
+      `codex exec${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json --skip-git-repo-check --sandbox read-only${codexEffort(effort)} --output-last-message ${q(outputFile)}${
         screenshot ? ` --image=${q(screenshot)}` : ''
       } - < ${q(promptFile)}`,
-    fix: ({ promptFile, screenshot, model }) =>
-      `codex exec --full-auto${model ? ` -m ${q(model)}` : ''}${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
+    fix: ({ promptFile, screenshot, sessionId, effort }) =>
+      `codex exec --sandbox workspace-write${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json${codexEffort(effort)}${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
     readsOutputFile: true,
   },
   gemini: {
@@ -57,6 +57,11 @@ const BUILT_IN = {
       `aider --yes-always --no-auto-commits --no-gitignore${screenshot ? ` --read ${q(screenshot)}` : ''} --message-file ${q(promptFile)}`,
   },
 };
+
+// Factory creates and owns only worker sessions. Never resume an intake or
+// reviewer conversation merely because its id happens to be in persisted data.
+function workerSession(id) { return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(id); }
+function codexEffort(effort) { return ['low', 'medium', 'high', 'xhigh'].includes(effort) ? ` -c ${q(`model_reasoning_effort=${effort}`)}` : ''; }
 
 function list(customEngines = []) {
   const engines = Object.entries(BUILT_IN).map(([id, e]) => ({ id, name: e.name, bin: e.bin, builtIn: true, canDraft: !!e.draft }));
@@ -104,4 +109,4 @@ function screenshotRef(engineId, path) {
   return e && e.screenshotInPrompt ? e.screenshotInPrompt(path) : path;
 }
 
-module.exports = { BUILT_IN, list, find, invocation, screenshotRef, CLAUDE_FIX_TOOLS };
+module.exports = { BUILT_IN, list, find, invocation, screenshotRef, CLAUDE_FIX_TOOLS, workerSession };

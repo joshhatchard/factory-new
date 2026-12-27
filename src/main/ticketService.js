@@ -6,6 +6,7 @@ const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
 const { runEngine, installed } = require('./engineRunner');
+const { UsageLedger, spendGate, capacityGate, providerCooldown, setProviderCooldown } = require('./efficiency');
 
 class TicketService extends EventEmitter {
   constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed }) {
@@ -15,8 +16,10 @@ class TicketService extends EventEmitter {
     this.dataDir = dataDir;
     this.runEngine = runEngineFn;
     this.installedFn = installedFn;
+    this.ledger = new UsageLedger(dataDir);
     this.issues = {}; // appId -> {items, error, at}
     this.pending = []; // tickets being filed: {id, appId, title, step}
+    this.intakes = new Map(); // repo + normalized owner words -> one in-flight filing
     this.labelsReady = new Set();
     this.installedCache = null;
   }
@@ -42,11 +45,18 @@ class TicketService extends EventEmitter {
     const settings = this.getConfig().settings;
     const custom = settings.customEngines;
     const have = await this.engineInstalled();
-    const preferred = [app.engine, settings.defaultEngine, 'claude', 'codex', 'gemini'].filter(Boolean);
+    const explicit = app.engine || null;
+    const preferred = [explicit || settings.defaultEngine].filter(Boolean);
     for (const id of preferred) {
       const e = engines.find(id, custom);
-      if (e && e.canDraft && have[id]) return id;
+      if (e && e.canDraft && have[id] && capacityGate(id, settings).ok && providerCooldown(this.dataDir, id).ok) return id;
+      // An app selection is explicit even when that CLI cannot draft. Never
+      // silently send owner text to another provider.
+      if (explicit) return null;
     }
+    if (explicit) return null;
+    if (!settings.allowAlternateEngine && !explicit) return null;
+    for (const e of engines.list(custom)) if (e.canDraft && have[e.id] && capacityGate(e.id, settings).ok && providerCooldown(this.dataDir, e.id).ok) return e.id;
     return null;
   }
 
@@ -58,7 +68,17 @@ class TicketService extends EventEmitter {
 
   // Comment + screenshot -> issue. Files a raw issue first so nothing is lost,
   // then writes it up properly and moves it to draft or approved.
-  async file({ appId, comment, screenshotPath }) {
+  async file(input) {
+    const app = this.app(input.appId);
+    const key = app?.repo && `${app.repo}\n${String(input.comment || '').trim().replace(/\s+/g, ' ').toLowerCase()}`;
+    if (key && this.intakes.has(key)) return this.intakes.get(key);
+    const filing = this.fileInner(input);
+    if (!key) return filing;
+    this.intakes.set(key, filing);
+    try { return await filing; } finally { this.intakes.delete(key); }
+  }
+
+  async fileInner({ appId, comment, screenshotPath }) {
     const app = this.app(appId);
     if (!app) throw new Error('Pick an app first');
     if (!app.repo) throw new Error(`${app.name} has no GitHub repo set`);
@@ -71,6 +91,17 @@ class TicketService extends EventEmitter {
 
     try {
       await this.ensureLabels(app.repo);
+      // Avoid creating an indistinguishable second ticket when a client
+      // retries after losing its response. The in-flight map above closes the
+      // concurrent race before this read reaches GitHub.
+      const normalized = String(comment).trim().replace(/\s+/g, ' ').toLowerCase();
+      const existing = (await this.gh.listIssues(app.repo, labels.BASE)).find((item) =>
+        String(tickets.originalComment(item.body) || '').trim().replace(/\s+/g, ' ').toLowerCase() === normalized,
+      );
+      if (existing) {
+        await this.refresh(appId);
+        return existing;
+      }
       let screenshotName = null;
       let localShot = null;
       let screenshotUrl = null;
@@ -94,7 +125,7 @@ class TicketService extends EventEmitter {
       });
 
       step('Writing up the ticket');
-      const draft = await this.writeUp(app, comment, localShot);
+      const draft = await this.writeUp(app, comment, localShot, issue.number);
 
       const state = settings.autoApprove ? 'approved' : 'draft';
       const split = draft && draft.size === 'large' && draft.parts.length >= 2;
@@ -128,11 +159,16 @@ class TicketService extends EventEmitter {
   }
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.
-  async writeUp(app, comment, localShot) {
+  async writeUp(app, comment, localShot, issueNumber = 0) {
     const settings = this.getConfig().settings;
     const engineId = await this.draftEngine(app);
     if (!engineId) return null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const gate = spendGate(this.ledger.ticket(app.repo, issueNumber), settings);
+      const capacity = capacityGate(engineId, settings);
+      const cooldown = providerCooldown(this.dataDir, engineId);
+      if (!gate.ok || !capacity.ok || !cooldown.ok) return null;
+      const simple = String(comment || '').trim().length < 500;
       const res = await this.runEngine({
         engineId,
         mode: 'draft',
@@ -140,6 +176,7 @@ class TicketService extends EventEmitter {
           appName: app.name,
           comment,
           screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
+          economical: simple,
         }),
         cwd: app.path,
         screenshot: localShot,
@@ -147,7 +184,14 @@ class TicketService extends EventEmitter {
         customEngines: settings.customEngines,
         workDir: path.join(this.dataDir, 'runs'),
         timeoutMs: 5 * 60 * 1000,
+        model: engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null)) : null,
       });
+      const prior = this.ledger.ticket(app.repo, issueNumber);
+      this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : 'intake-failed', durationMs: res.durationMs });
+      if (!res.ok && /rate limit|too many requests|quota/i.test(res.stderr || res.error || res.text || '')) {
+        setProviderCooldown(this.dataDir, engineId, Date.now() + 5 * 60 * 1000);
+        return null;
+      }
       const draft = res.ok ? tickets.parseDraft(res.text) : null;
       if (draft) return draft;
     }
@@ -163,7 +207,7 @@ class TicketService extends EventEmitter {
     const meta = tickets.readMeta(issue.body) || {};
     const screenshotUrl = (String(issue.body || '').match(/!\[Screenshot\]\((\S+?)\)/) || [])[1] || null;
     const localShot = this.localScreenshot(issue);
-    const draft = await this.writeUp(app, comment, localShot);
+    const draft = await this.writeUp(app, comment, localShot, number);
     if (!draft) throw new Error('The engine could not write this ticket up. Try again in a moment.');
     await this.gh.updateIssue(app.repo, number, {
       title: draft.title,
@@ -202,7 +246,9 @@ class TicketService extends EventEmitter {
     const app = this.app(appId);
     if (!app || !app.repo) return;
     try {
-      const items = (await this.gh.listIssues(app.repo, labels.BASE)).map(summarize);
+      // Keep closed Factory tickets visible as completed evidence: their
+      // merged usage is useful after GitHub closes a Fixes-linked issue.
+      const items = (await this.gh.listIssues(app.repo, labels.BASE, 'all')).map(summarize);
       for (const t of items) {
         // A ticket left half-written (Factory quit while writing it up) becomes a draft.
         const pendingHere = this.pending.some((p) => p.appId === appId);
@@ -279,6 +325,7 @@ function summarize(i) {
     engine: labels.engineOf(i.labels),
     labels: labels.names(i.labels),
     updatedAt: i.updated_at,
+    closed: i.state === 'closed',
   };
 }
 

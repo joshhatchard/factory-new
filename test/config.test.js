@@ -30,6 +30,13 @@ test('pollSeconds has a floor', () => {
   assert.equal(config.normalize({ settings: { pollSeconds: 'x' } }).settings.pollSeconds, 60);
 });
 
+test('manual engine capacity persists per engine and accepts unknown', () => {
+  const settings = config.normalize({ settings: { engineRemainingPercent: { claude: 23, codex: '', bad: 'nope' } } }).settings;
+  assert.equal(settings.engineRemainingPercent.claude, 23);
+  assert.equal(settings.engineRemainingPercent.codex, '');
+  assert.equal(settings.engineRemainingPercent.bad, '');
+});
+
 test('guessRunCommand prefers local, then dev, then start', () => {
   assert.equal(config.guessRunCommand({ scripts: { dev: 'x', local: 'y' } }), 'npm run local');
   assert.equal(config.guessRunCommand({ scripts: { dev: 'x', start: 'y' } }), 'npm run dev');
