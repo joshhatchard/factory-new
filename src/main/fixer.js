@@ -105,7 +105,7 @@ class Fixer extends EventEmitter {
     return r.stdout.trim();
   }
 
-  async prepareWorkspace(app, branch) {
+  async prepareWorkspace(app, branch, { fromBranch = null } = {}) {
     const dir = this.workspace(app);
     if (!fs.existsSync(path.join(dir, '.git'))) {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -113,9 +113,13 @@ class Fixer extends EventEmitter {
       if (r.code !== 0) throw new Error(`Could not clone ${app.repo}: ${(r.stderr || r.stdout).trim()}`);
     }
     const base = app.branch || 'main';
-    await this.git(['fetch', '--quiet', 'origin', base], dir);
-    await this.git(['checkout', '--quiet', '-B', branch, `origin/${base}`], dir);
-    await this.git(['reset', '--quiet', '--hard', `origin/${base}`], dir);
+    const start = fromBranch ? `origin/${fromBranch}` : `origin/${base}`;
+    // Throw away anything a previous, interrupted run left behind.
+    await this.git(['reset', '--quiet', '--hard'], dir);
+    await this.git(['clean', '-fdq', '-e', 'node_modules'], dir);
+    await this.git(['fetch', '--quiet', 'origin', fromBranch || base], dir);
+    await this.git(['checkout', '--quiet', '-f', '-B', branch, start], dir);
+    await this.git(['reset', '--quiet', '--hard', start], dir);
     await this.git(['clean', '-fdq', '-e', 'node_modules'], dir);
     return dir;
   }
@@ -166,7 +170,10 @@ class Fixer extends EventEmitter {
     return null;
   }
 
-  async work(app, issue) {
+  // opts.ciFailure: text of failed GitHub checks on this ticket's open PR;
+  // the engine then fixes that on the existing branch.
+  async work(app, issue, opts = {}) {
+    const ciFailure = opts.ciFailure || null;
     const settings = this.getConfig().settings;
     const engineId = this.engineFor(app, issue);
     const engine = engines.find(engineId, settings.customEngines);
@@ -176,15 +183,22 @@ class Fixer extends EventEmitter {
     this.remember(app.repo, issue.number, { claimed: true, branch });
 
     try {
-      if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in the factory.`);
+      if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in Factory.\n\nWhat you can do: pick another engine for this ticket in Factory, then click **Try again**.`);
       if (this.installed) {
         const have = await this.installed();
-        if (!have[engineId]) throw new UserFacing(`${engine.name} is not installed on this Mac, so nothing was changed.`);
+        if (!have[engineId]) throw new UserFacing(`${engine.name} isn't installed on this Mac (or Factory can't find it), so nothing was changed.\n\nWhat you can do: install it, or pick another engine in Factory's Settings, then click **Try again**.`);
       }
-      await this.setState(app, issue.number, 'working', `Factory: ${engine.name} is working on this on branch \`${branch}\`.`);
+      await this.setState(
+        app,
+        issue.number,
+        'working',
+        ciFailure
+          ? `Factory: GitHub checks failed on the PR, so ${engine.name} is fixing them on \`${branch}\`.`
+          : `Factory: ${engine.name} is working on this on branch \`${branch}\`.`,
+      );
 
       this.step('Preparing a clean copy of the repo');
-      const dir = await this.prepareWorkspace(app, branch);
+      const dir = await this.prepareWorkspace(app, branch, { fromBranch: ciFailure ? branch : null });
       if (fs.existsSync(path.join(dir, 'package.json'))) {
         this.step('Installing dependencies');
         const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, timeoutMs: 20 * 60 * 1000 });
@@ -200,13 +214,16 @@ class Fixer extends EventEmitter {
         workDir: path.join(this.dataDir, 'runs'), onLine: (l) => this.note(l),
       };
 
-      this.step(`${engine.name} is fixing it`);
-      let res = await this.runEngineFn({ ...engineOpts, prompt: fixPrompt({ issue, screenshot: shotRef, checks }) });
+      const basePrompt = ciFailure
+        ? `${fixPrompt({ issue, screenshot: shotRef, checks })}\n\nYour earlier change for this issue is already on this branch, but GitHub's checks failed on the pull request:\n\n${ciFailure}\n\nFix what makes these checks fail. Keep the change for the issue.`
+        : fixPrompt({ issue, screenshot: shotRef, checks });
+      this.step(ciFailure ? `${engine.name} is fixing the failed GitHub checks` : `${engine.name} is fixing it`);
+      let res = await this.runEngineFn({ ...engineOpts, prompt: basePrompt });
       if (!res.ok) throw new UserFacing(`${engine.name} stopped with an error:\n\n\`\`\`\n${tail(res.stderr || res.text || res.error, 30)}\n\`\`\``);
       let summary = tail(res.text, 25);
 
       const changed = await this.git(['status', '--porcelain'], dir);
-      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${summary}`);
+      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${summary}\n\nWhat you can do: edit the ticket to say more exactly what should change, then click **Try again**.`);
 
       let checkResult = { ok: true };
       if (checks.length) {
@@ -216,7 +233,7 @@ class Fixer extends EventEmitter {
           this.step(`Checks failed, asking ${engine.name} to fix them`);
           res = await this.runEngineFn({
             ...engineOpts,
-            prompt: `${fixPrompt({ issue, screenshot: shotRef, checks })}\n\nYour first attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`,
+            prompt: `${basePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`,
           });
           if (res.ok) summary = tail(res.text, 25);
           this.step('Running checks again');
@@ -226,13 +243,20 @@ class Fixer extends EventEmitter {
 
       this.step('Committing and pushing');
       await this.git(['add', '-A'], dir);
-      await this.git(['commit', '--quiet', '-m', `Fix #${issue.number}: ${issue.title}\n\nMade by ${engine.name} via Factory.`], dir);
+      const subject = ciFailure ? `Fix failing checks for #${issue.number}` : `Fix #${issue.number}: ${issue.title}`;
+      await this.git(['commit', '--quiet', '-m', `${subject}\n\nMade by ${engine.name} via Factory.`], dir);
       await this.git(['push', '--quiet', '--force', '-u', 'origin', branch], dir);
 
       if (!checkResult.ok) {
         throw new UserFacing(
-          `The change is on branch \`${branch}\`, but \`${checkResult.command}\` still fails, so no PR was opened:\n\n\`\`\`\n${tail(checkResult.output, 30)}\n\`\`\``,
+          `The change is on branch \`${branch}\`, but \`${checkResult.command}\` still fails after one retry, so no PR was opened:\n\n\`\`\`\n${tail(checkResult.output, 30)}\n\`\`\`\n\nWhat you can do: click **Try again** in Factory, or edit the ticket to give the engine more detail first.`,
         );
+      }
+
+      if (ciFailure) {
+        await this.setState(app, issue.number, 'prOpen', `Factory pushed a fix for the failed checks to PR #${opts.prNumber}. GitHub is running the checks again.`);
+        this.note(`Pushed a fix for the failed checks on PR #${opts.prNumber}`);
+        return { number: opts.prNumber };
       }
 
       this.step('Opening a pull request');
@@ -243,7 +267,9 @@ class Fixer extends EventEmitter {
       this.emit('pr', { app, issue, pr });
       return pr;
     } catch (err) {
-      const msg = err instanceof UserFacing ? err.message : `Factory hit an error: ${err.message}`;
+      const msg = err instanceof UserFacing
+        ? err.message
+        : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Try again** in Factory. If it keeps happening, send this message to Claude.`;
       this.lastError = msg;
       this.note(msg);
       this.remember(app.repo, issue.number, { claimed: false });
@@ -276,8 +302,7 @@ class Fixer extends EventEmitter {
 
   // For tickets with an open PR: merge when Auto-merge is on and checks pass.
   async mergeTick() {
-    const { apps, settings } = this.getConfig();
-    if (!settings.autoMerge) return;
+    const { apps } = this.getConfig();
     for (const app of apps) {
       if (!app.repo) continue;
       let items;
@@ -294,25 +319,71 @@ class Fixer extends EventEmitter {
     }
   }
 
+  // Looks after one open factory PR: fixes failed GitHub checks once, flags
+  // conflicts, and merges when Auto-merge is on and everything passes.
   async tryMerge(app, issue, prNumber) {
+    const { settings } = this.getConfig();
+    const key = `${app.repo}#${issue.number}`;
+    const mem = this.memory[key] || {};
     const pr = await this.gh.getPull(app.repo, prNumber);
     if (pr.merged) return 'merged';
     if (pr.state !== 'open') return 'closed';
-    if (pr.mergeable === null) return 'waiting'; // GitHub is still working it out
-    if (pr.mergeable === false) {
-      await this.setState(app, issue.number, 'needsHelp', `PR #${prNumber} has merge conflicts, so Factory did not merge it.`);
-      return 'conflict';
-    }
-    const checks = await this.gh.checksState(app.repo, pr.head.sha);
+    const sha = pr.head.sha;
+
+    const checks = await this.gh.checksState(app.repo, sha);
     if (checks === 'pending') return 'waiting';
     if (checks === 'failure') {
-      await this.setState(app, issue.number, 'needsHelp', `GitHub checks failed on PR #${prNumber}, so Factory did not merge it.`);
+      if (mem.handledSha === sha) return 'failed';
+      const retries = mem.ciRetries || 0;
+      if (retries < 1 && !settings.fixerPaused && !this.current) {
+        const failure = await this.describeFailures(app, sha);
+        this.remember(app.repo, issue.number, { ciRetries: retries + 1, handledSha: sha });
+        this.note(`GitHub checks failed on PR #${prNumber}; asking the engine to fix them`);
+        await this.work(app, issue, { ciFailure: failure, prNumber });
+        return 'retrying';
+      }
+      if (retries < 1) return 'waiting'; // engine busy or paused; try on a later round
+      this.remember(app.repo, issue.number, { handledSha: sha });
+      const failure = await this.describeFailures(app, sha);
+      await this.setState(
+        app,
+        issue.number,
+        'needsHelp',
+        `GitHub checks still fail on PR #${prNumber} after Factory tried to fix them once, so it stopped here.\n\n${failure}\n\nWhat you can do: click **Try again** in Factory to start this ticket over, or edit the ticket to give the engine more detail first.`,
+      );
       return 'failed';
     }
+
+    if (pr.mergeable === null) return 'waiting'; // GitHub is still working it out
+    if (pr.mergeable === false) {
+      if (mem.handledSha === sha) return 'conflict';
+      this.remember(app.repo, issue.number, { handledSha: sha });
+      await this.setState(
+        app,
+        issue.number,
+        'needsHelp',
+        `PR #${prNumber} clashes with newer changes on main, so it can't merge.\n\nWhat you can do: click **Try again** in Factory. The engine will redo the fix on top of the latest main.`,
+      );
+      return 'conflict';
+    }
+    if (!settings.autoMerge) return 'ready';
     await this.gh.mergePull(app.repo, prNumber);
     this.note(`Merged PR #${prNumber} (fixes #${issue.number})`);
     this.emit('merged', { app, issue, prNumber });
     return 'merged';
+  }
+
+  // Short text about which GitHub checks failed and why, for the engine and the ticket.
+  async describeFailures(app, sha) {
+    try {
+      const failed = await this.gh.failedChecks(app.repo, sha);
+      if (!failed.length) return 'GitHub reported failed checks.';
+      return failed
+        .map((f) => `Check **${f.name}** failed.${f.log ? `\n\n\`\`\`\n${f.log}\n\`\`\`` : f.summary ? `\n\n${f.summary}` : ''}`)
+        .join('\n\n');
+    } catch (err) {
+      return `GitHub reported failed checks (details unavailable: ${err.message}).`;
+    }
   }
 
   // Tickets this Mac claimed before a crash or quit go back in the queue.

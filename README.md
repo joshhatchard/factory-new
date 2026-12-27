@@ -101,7 +101,7 @@ Screenshots are stored on a `factory-screenshots` branch of the same repo (never
 3. **Approve tickets** (when Auto-approve is off): open Factory > **Tickets**. Each ticket shows its state. Click **Edit** to tweak the write-up, **Approve** to queue it, or change the engine in the dropdown.
 4. **Let it work.** The engine picks up approved tickets one at a time. The Tickets tab shows what it's doing; click **Engine log** to watch.
 5. **Merge** (when Auto-merge is off): you get a notification when a PR is ready. Review and merge it on GitHub, and your app restarts on it.
-6. **When something needs you**, the ticket says **Needs help** with the reason in a GitHub comment. Fix the cause, then click **Try again**.
+6. **When something needs you**, the ticket says **Needs help** and shows why right on the Tickets tab, with what you can do (usually edit the ticket and click **Try again**). If GitHub's checks fail on a fix, Factory first asks the engine to fix them once by itself.
 
 Going out? Turn on **Auto-approve tickets** and **Auto-merge fixes** in the menu bar and leave your Mac on. Want more control? Turn them off, and everything waits for you.
 

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { makeGh } = require('../src/main/github');
+const { makeGh, logTail } = require('../src/main/github');
 
 function ghWith(responses) {
   const seen = [];
@@ -63,4 +63,12 @@ test('uploadScreenshot creates the side branch when missing', async () => {
   const put = seen.find((s) => s.args[5] === 'repos/o/r/contents/.factory/screens/s.png');
   assert.equal(JSON.parse(put.input).content, Buffer.from('PNG').toString('base64'));
   assert.ok(seen.some((s) => s.args[5] === 'repos/o/r/git/refs'));
+});
+
+test('logTail keeps failure lines and the end, without timestamps', () => {
+  const log = ['2026-12-27T01:31:17.9Z setup', '2026-12-27T01:31:53.1Z     Error: expect(received).toBeLessThanOrEqual(expected)', ...Array(30).fill('2026-12-27T01:31:53.1Z noise'), '2026-12-27T01:31:53.2Z   1 failed'].join('\n');
+  const t = logTail(log);
+  assert.match(t, /^\s+Error: expect/m);
+  assert.match(t, /1 failed/);
+  assert.doesNotMatch(t, /2026-12-27T/);
 });
