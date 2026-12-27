@@ -43,6 +43,13 @@
       ${state.isMac ? sw('showInDock', 'Show in Dock', 'Adds Factory to the Dock as well as the menu bar, so you can always click it open.', s.showInDock) : ''}
       ${state.canOpenAtLogin ? sw('openAtLogin', 'Open at login', 'Starts Factory in the menu bar when you log in to your Mac.', s.openAtLogin) : ''}
       ${sw('fixerPaused', 'Pause fixing', 'Stops engines picking up new tickets. Tickets still get filed.', s.fixerPaused)}
+      ${state.isMac ? `<div class="card">
+        <b>Screen recording</b>
+        <div>${state.screenPermission === 'granted' ? '<span class="pill ok">Allowed</span> Screenshots work.'
+          : state.screenPermission === 'not-determined' ? '<span class="pill">Not asked yet</span> macOS asks the first time you give feedback.'
+          : '<span class="pill bad">Not allowed</span> Feedback works without screenshots until you turn Factory on in System Settings, then restart Factory.'}</div>
+        ${state.screenPermission === 'granted' ? '' : '<div class="row"><button class="btn" id="perm-open">Open System Settings</button><button class="btn" id="perm-restart">Restart Factory</button></div>'}
+      </div>` : ''}
       <div class="card">
         <b>Feedback shortcut</b>
         <div class="row"><input id="s-shortcut" readonly value="${esc(s.shortcut)}" title="Click, then press the keys you want" />
@@ -76,6 +83,8 @@
       </div>`;
 
     root.querySelectorAll('input[data-key]').forEach((el) => el.addEventListener('change', () => factory.setSetting(el.dataset.key, el.checked)));
+    root.querySelector('#perm-open')?.addEventListener('click', () => factory.invoke('feedback:screen-settings'));
+    root.querySelector('#perm-restart')?.addEventListener('click', () => factory.invoke('feedback:relaunch'));
     root.querySelector('#s-engine').addEventListener('change', (e) => factory.setSetting('defaultEngine', e.target.value));
     root.querySelector('#s-engines-refresh').addEventListener('click', loadEngines);
     root.querySelectorAll('[data-app-engine]').forEach((el) => el.addEventListener('change', () => factory.updateApp(el.dataset.appEngine, { engine: el.value || null })));

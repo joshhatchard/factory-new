@@ -5,6 +5,7 @@ factory.invoke('feedback:init').then((init) => {
   $('#app').innerHTML = init.apps
     .map((a) => `<option value="${a.id}" ${a.id === init.defaultAppId ? 'selected' : ''}>${a.name.replace(/</g, '&lt;')}</option>`)
     .join('');
+  if (init.needsPermission) $('#perm').style.display = 'flex';
   if (init.screenshot) {
     $('#shot').style.backgroundImage = `url("file://${encodeURI(init.screenshot)}")`;
   } else {
@@ -38,3 +39,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send();
   if (e.key === 'Escape') factory.invoke('feedback:cancel');
 });
+
+$('#perm-open').addEventListener('click', () => factory.invoke('feedback:screen-settings'));
+$('#perm-restart').addEventListener('click', () => factory.invoke('feedback:relaunch'));

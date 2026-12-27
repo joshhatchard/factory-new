@@ -17,4 +17,23 @@ async function captureRegion(dir, exec = runFile, platform = process.platform) {
   return fs.existsSync(file) && fs.statSync(file).size > 0 ? file : null;
 }
 
-module.exports = { captureRegion };
+// macOS Screen Recording permission for Factory:
+// 'granted' | 'not-determined' | 'denied' | 'restricted' | 'unknown'.
+function screenPermission(systemPreferences, platform = process.platform) {
+  if (platform !== 'darwin' || !systemPreferences?.getMediaAccessStatus) return 'unknown';
+  try {
+    return systemPreferences.getMediaAccessStatus('screen');
+  } catch {
+    return 'unknown';
+  }
+}
+
+// Only start a capture when it won't just trigger the macOS prompt again.
+// 'not-determined' is the first time: macOS asks once, then remembers.
+function canCapture(status) {
+  return status === 'granted' || status === 'not-determined' || status === 'unknown';
+}
+
+const SCREEN_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+
+module.exports = { captureRegion, screenPermission, canCapture, SCREEN_SETTINGS_URL };

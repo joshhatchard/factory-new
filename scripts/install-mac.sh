@@ -12,6 +12,20 @@ if [[ "$(uname)" != "Darwin" ]]; then
 fi
 command -v npm >/dev/null || { echo "npm not found. Install Node from https://nodejs.org first." >&2; exit 1; }
 
+DEST="/Applications/Factory.app"
+STAMP_NAME="factory-build-commit"
+COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+DIRTY="$(git status --porcelain --untracked-files=no -- . ':!package-lock.json' 2>/dev/null)"
+
+# Rebuilding makes macOS see a "new" app, so skip it when nothing changed.
+if [[ "${1:-}" != "--force" && -z "$DIRTY" && -f "$DEST/Contents/Resources/$STAMP_NAME" ]] \
+   && [[ "$(cat "$DEST/Contents/Resources/$STAMP_NAME")" == "$COMMIT" ]]; then
+  echo "Factory is already up to date ($COMMIT). Opening it."
+  echo "(Run 'npm run install-app -- --force' to rebuild anyway.)"
+  open "$DEST"
+  exit 0
+fi
+
 echo "→ Installing dependencies"
 npm install --no-audit --no-fund
 
@@ -30,14 +44,29 @@ osascript -e 'tell application "Factory" to quit' >/dev/null 2>&1 || true
 pkill -f "Factory.app/Contents/MacOS/Factory" >/dev/null 2>&1 || true
 sleep 1
 
-DEST="/Applications/Factory.app"
 echo "→ Copying to $DEST"
 rm -rf "$DEST"
 cp -R "$APP_SRC" "$DEST"
+echo "$COMMIT" > "$DEST/Contents/Resources/$STAMP_NAME"
 
-# The app is built on this Mac and not signed by Apple, so give it a local
-# signature and clear the quarantine flag; otherwise macOS may refuse to open it.
-codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
+# Sign the app on this Mac. macOS remembers permissions such as Screen
+# Recording by the app's signature, so keep that signature the same across
+# updates: use a fixed signing certificate if there is one, otherwise a local
+# signature that identifies the app by its bundle id.
+IDENTITY="${FACTORY_SIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Factory Local Signing|Apple Development[^"]*)"' | sed -E 's/.*"(.*)"/\1/' || true)"
+fi
+APP_ID="com.joshhatchard.factory"
+if [[ -n "$IDENTITY" ]]; then
+  echo "→ Signing with \"$IDENTITY\""
+  codesign --force --deep --sign "$IDENTITY" "$DEST"
+else
+  echo "→ Signing locally (bundle id $APP_ID)"
+  codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
+  # Re-sign the outer app so its identity is the bundle id, not this build's hash.
+  codesign --force --sign - -r="=designated => identifier \"$APP_ID\"" "$DEST" >/dev/null 2>&1 || true
+fi
 xattr -cr "$DEST" || true
 
 echo "→ Opening Factory"

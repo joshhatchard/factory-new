@@ -1,7 +1,7 @@
 // Feedback shortcut, the comment window, and the tickets IPC.
-const { BrowserWindow, globalShortcut, ipcMain, Notification } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, Notification, systemPreferences, shell } = require('electron');
 const path = require('node:path');
-const { captureRegion } = require('./capture');
+const { captureRegion, screenPermission, canCapture, SCREEN_SETTINGS_URL } = require('./capture');
 const { makeGh } = require('./github');
 const { TicketService } = require('./ticketService');
 const engines = require('./engines');
@@ -20,6 +20,7 @@ function setup(ctx) {
   let pendingShot = null;
   let capturing = false;
   let shortcutError = null;
+  let needsPermission = false;
 
   function notify(title, body) {
     if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
@@ -29,6 +30,15 @@ function setup(ctx) {
     if (capturing) return;
     capturing = true;
     try {
+      const permission = screenPermission(systemPreferences);
+      console.log(`Feedback started (screen recording: ${permission})`);
+      if (!canCapture(permission)) {
+        // Asking again would only bring back the macOS prompt; offer the fix instead.
+        needsPermission = true;
+        openPopup(null);
+        return;
+      }
+      needsPermission = false;
       for (const w of BrowserWindow.getAllWindows()) if (w.isVisible()) w.hide();
       const shot = await captureRegion(path.join(dataDir, 'captures'));
       openPopup(shot);
@@ -42,7 +52,7 @@ function setup(ctx) {
     if (popup && !popup.isDestroyed()) popup.close();
     popup = new BrowserWindow({
       width: 520,
-      height: shot ? 620 : 360,
+      height: shot ? 620 : needsPermission ? 460 : 360,
       title: 'Give feedback',
       alwaysOnTop: true,
       resizable: true,
@@ -82,6 +92,7 @@ function setup(ctx) {
       apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, repo: a.repo })),
       defaultAppId: running?.id || cfg.selectedAppId,
       autoApprove: cfg.settings.autoApprove,
+      needsPermission,
     };
   });
   ipcMain.handle('feedback:submit', async (_e, { appId, comment, includeScreenshot }) => {
@@ -113,6 +124,11 @@ function setup(ctx) {
     const have = await service.engineInstalled();
     return engines.list(custom).map((e) => ({ ...e, installed: !!have[e.id] }));
   });
+  ipcMain.handle('feedback:screen-settings', () => shell.openExternal(SCREEN_SETTINGS_URL));
+  ipcMain.handle('feedback:relaunch', () => {
+    app.relaunch();
+    app.quit(); // stops running apps first
+  });
   ipcMain.handle('feedback:pretty', (_e, accel) => prettyShortcut(accel));
   ipcMain.handle('engines:gh', async () => ({ login: await gh.login() }));
 
@@ -130,7 +146,7 @@ function setup(ctx) {
       { label: `Give feedback…  ${shortcutError ? '' : prettyShortcut(getConfig().settings.shortcut)}`.trim(), click: startFeedback },
       ...(shortcutError ? [{ label: `⚠ Shortcut not working: open Settings`, click: () => ctx.showWindow('settings') }] : []),
     ],
-    state: () => ({ ...service.state(), shortcutError }),
+    state: () => ({ ...service.state(), shortcutError, screenPermission: screenPermission(systemPreferences) }),
     onSettings: (key) => {
       if (key === 'shortcut') registerShortcut();
       if (key === 'customEngines') service.installedCache = null;
