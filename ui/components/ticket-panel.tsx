@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { EngineSelect } from '@/components/engine-select';
 import { Markdown } from '@/components/markdown';
@@ -32,6 +33,13 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
   onOpenSettings: () => void;
 }) {
   const [settingEngine, setEngine] = useCall(`engine:${appId}#${view.number}`);
+  // A button that disappears or disables after use must not drop focus.
+  const panel = useRef<HTMLElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const last = focused.current;
+    if (last && document.activeElement === document.body && (!last.isConnected || last.matches(':disabled'))) panel.current?.focus();
+  });
   const note = [
     memory?.outcome === 'merged' && 'This fix was merged.',
     memory?.brainRefreshDeferred && 'The project map update is waiting.',
@@ -39,6 +47,10 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
 
   return (
     <aside
+      ref={panel}
+      data-panel
+      tabIndex={-1}
+      onFocus={(e) => { focused.current = e.target; }}
       aria-label={`Ticket #${view.number}`}
       className="flex w-[420px] shrink-0 flex-col border-l bg-card max-[1099px]:absolute max-[1099px]:inset-y-0 max-[1099px]:right-0 max-[1099px]:z-10 max-[1099px]:shadow-2xl"
     >

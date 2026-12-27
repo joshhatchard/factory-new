@@ -116,6 +116,14 @@ export interface PendingTicket {
   step: string;
 }
 
+export interface FeedbackInit {
+  screenshot: string | null;
+  apps: { id: string; name: string; repo: string | null }[];
+  defaultAppId: string | null;
+  autoApprove: boolean;
+  needsPermission: boolean;
+}
+
 export interface FactoryState {
   apps: AppInfo[];
   selectedAppId: string | null;

@@ -1,10 +1,12 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert');
 
-let ticketView, buildList, needsYouCount, usageSummary, parseMarkdown;
+let ticketView, buildList, needsYouCount, usageSummary, parseMarkdown, toAccelerator, wholeNumber, optionalPercent;
 before(async () => {
   ({ ticketView, buildList, needsYouCount, usageSummary } = await import('../ui/lib/ticket-view.ts'));
   ({ parseMarkdown } = await import('../ui/lib/markdown.ts'));
+  ({ toAccelerator } = await import('../ui/lib/accelerator.ts'));
+  ({ wholeNumber, optionalPercent } = await import('../ui/lib/parse.ts'));
 });
 
 const repo = 'me/app';
@@ -205,4 +207,23 @@ test('markdown-lite keeps markup as text and reads blocks', () => {
 test('markdown-lite reads links and images as links', () => {
   const [block] = parseMarkdown('![Screenshot](https://github.com/me/app/x.png)');
   assert.deepEqual(block.lines[0][0], { type: 'link', text: 'Screenshot', url: 'https://github.com/me/app/x.png' });
+});
+
+test('a typed number that is not valid is refused, never saved as NaN', () => {
+  for (const raw of ['', ' ', 'abc', '14', '15.5', 'Infinity']) assert.ok(wholeNumber(15)(raw).error, raw);
+  assert.deepEqual(wholeNumber(15)(' 60 '), { value: 60 });
+  assert.ok(wholeNumber(0, 100)('101').error);
+  assert.deepEqual(optionalPercent(''), { value: '' });
+  assert.deepEqual(optionalPercent('0'), { value: 0 });
+  assert.ok(optionalPercent('lots').error);
+});
+
+test('a shortcut needs a real modifier unless it is a function key', () => {
+  const press = (code, mods = {}) => toAccelerator({ code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
+  assert.equal(press('KeyF', { ctrlKey: true, altKey: true }), 'Control+Alt+F');
+  assert.equal(press('Period', { metaKey: true, shiftKey: true }), 'Command+Shift+.');
+  assert.equal(press('F5'), 'F5');
+  assert.equal(press('KeyF'), null);
+  assert.equal(press('KeyF', { shiftKey: true }), null);
+  assert.equal(press('Enter', { metaKey: true }), null);
 });

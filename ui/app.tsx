@@ -17,13 +17,16 @@ function tabFrom(name: string): Tab {
 
 export function App() {
   const state = useFactoryState();
-  const engines = useEngines(state?.settings.customEngines);
+  const [engines, checkEngines] = useEngines(state?.settings.customEngines);
   const [tab, setTab] = useState<Tab>(() => tabFrom(location.hash));
   const [picked, setPicked] = useState<string | null>(null);
   useEffect(() => factory().on<string>('tab', (name) => setTab(tabFrom(name))), []);
 
   if (!state) return null;
   const app = state.apps.find((a) => a.id === picked) || state.apps.find((a) => a.id === state.selectedAppId) || state.apps[0];
+  // Hold on to the app on screen, so starting another one from the menu bar
+  // does not switch away from something half typed.
+  if (app && app.id !== picked) setPicked(app.id);
   const addApp = async () => {
     const added = await factory().addApp();
     if (added) setPicked(added.id);
@@ -34,8 +37,8 @@ export function App() {
       <div className="flex h-screen overflow-hidden select-none">
         <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={addApp} onTab={setTab} />
         <main className="flex min-w-0 flex-1">
-          {tab === 'settings' && <SettingsView />}
-          {tab === 'app' && app && <AppView app={app} />}
+          {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} />}
+          {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} />}
           {/* Stays mounted so scroll, selection and typed text survive a visit elsewhere. */}
           {app && (
             <div className={tab === 'tickets' ? 'flex min-w-0 flex-1' : 'hidden'}>

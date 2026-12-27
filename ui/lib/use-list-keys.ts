@@ -19,14 +19,7 @@ export function useListKeys(list: RefObject<HTMLElement | null>, active: boolean
     };
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      // Radix marks Escape as handled when it closes a dialog, menu or select.
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || target.closest(TYPING)) return;
-      if (e.key === 'Escape' && selected !== null) {
-        e.preventDefault();
-        close();
-        list.current?.querySelector<HTMLElement>(`[data-row="${selected}"]`)?.focus();
-        return;
-      }
       const step = ['ArrowDown', 'j', 'J'].includes(e.key) ? 1 : ['ArrowUp', 'k', 'K'].includes(e.key) ? -1 : 0;
       const inList = list.current?.contains(target);
       if (!step || (!inList && target !== document.body)) return;
@@ -37,13 +30,22 @@ export function useListKeys(list: RefObject<HTMLElement | null>, active: boolean
       const from = at >= 0 ? at : rows.findIndex((r) => r.dataset.row === String(selected));
       rows[Math.max(0, Math.min(rows.length - 1, from < 0 ? 0 : from + step))].focus();
     };
+    // Runs before Radix, so an open row tooltip does not swallow the first
+    // Escape. Dialogs, menus and selects hold focus and are left alone.
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || selected === null || (e.target as HTMLElement).closest(TYPING)) return;
+      e.preventDefault();
+      close();
+    };
     document.addEventListener('focusin', remember);
     document.addEventListener('pointerdown', remember);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onEscape, true);
     return () => {
       document.removeEventListener('focusin', remember);
       document.removeEventListener('pointerdown', remember);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onEscape, true);
     };
   }, [active, selected, close, list]);
 }

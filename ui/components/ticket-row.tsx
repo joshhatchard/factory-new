@@ -26,7 +26,7 @@ export function TicketRow({ view, engine, hint, selected, onOpen }: {
         >
           <StatusIcon icon={view.icon} tone={view.tone} label={view.status} />
           <span className="w-9 shrink-0 font-mono text-xs text-muted-foreground">#{view.number}</span>
-          <span className="max-w-[65%] shrink-0 truncate font-medium">{view.title}</span>
+          <span className="max-w-[55%] min-w-0 truncate font-medium">{view.title}</span>
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{view.reason}</span>
           {view.size && <Badge variant="outline" className="text-muted-foreground">{view.size}</Badge>}
           <span className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">{engine}</span>
@@ -42,7 +42,7 @@ export function PendingRow({ title, step }: { title: string; step: string }) {
     <div className={ROW}>
       <StatusIcon icon="pending" tone="working" label="Filing" />
       <span className="w-9 shrink-0 font-mono text-xs text-muted-foreground">New</span>
-      <span className="max-w-[65%] shrink-0 truncate font-medium">{title}</span>
+      <span className="max-w-[55%] min-w-0 truncate font-medium">{title}</span>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{step}</span>
     </div>
   );

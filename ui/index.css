@@ -52,6 +52,7 @@
   --color-done: var(--status-done);
   --color-failed: var(--status-failed);
   --color-working: var(--status-working);
+  --color-link: var(--link);
 
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
@@ -78,6 +79,8 @@
   --accent: rgb(255 255 255 / 0.07);
   --accent-foreground: #f7f8f8;
   --destructive: #eb5757;
+  /* The primary indigo is too dim for link text on dark panels. */
+  --link: #8f99f3;
   --border: rgb(255 255 255 / 0.06);
   --input: rgb(255 255 255 / 0.09);
   --ring: #7170ff;

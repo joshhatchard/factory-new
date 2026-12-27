@@ -1,5 +1,7 @@
 // Typed access to window.factory (see src/preload.js) and the live state.
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import { errorText } from './calls';
 import type { AppInfo, Engine, FactoryState, LogEntry, Settings } from './types';
 
 export interface FactoryApi {
@@ -42,11 +44,21 @@ export function useFactoryState(): FactoryState | null {
   return state;
 }
 
-export function useEngines(customEngines: Settings['customEngines'] | undefined): Engine[] {
+export function useEngines(customEngines: Settings['customEngines'] | undefined) {
   const [engines, setEngines] = useState<Engine[]>([]);
   const custom = JSON.stringify(customEngines || []);
+  // Each call also looks for newly installed engines.
+  const reload = useCallback(() => factory().invoke<Engine[]>('engines:list').then(setEngines), []);
   useEffect(() => {
-    factory().invoke<Engine[]>('engines:list').then(setEngines, () => setEngines([]));
-  }, [custom]);
-  return engines;
+    reload().catch((err) => toast.error(`Could not list engines. ${errorText(err)}`));
+  }, [reload, custom]);
+  return [engines, reload] as const;
+}
+
+export function usePrettyShortcut(accelerator: string): string {
+  const [pretty, setPretty] = useState('');
+  useEffect(() => {
+    factory().invoke<string>('feedback:pretty', accelerator).then(setPretty, () => setPretty(''));
+  }, [accelerator]);
+  return pretty;
 }

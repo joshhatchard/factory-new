@@ -669,10 +669,10 @@ class Fixer extends EventEmitter {
     try {
       this.remember(app.repo, issue.number, { claimed: true, branch, blockedReason: null, ...(ciFailure ? {} : { reviewRepairStatus: null }), taskClass: taskClass({ ...issue, size: labels.sizeOf(issue.labels) }), engine: engineId, attempts: (this.memory[key]?.attempts || 0) + 1 });
 
-      if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in Factory.\n\nWhat you can do: pick another engine for this ticket in Factory, then click **Try again**.`);
+      if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in Factory.\n\nWhat you can do: pick another engine for this ticket in Factory, then click **Run again**.`);
       if (this.installed) {
         const have = await this.installed();
-        if (!have[engineId]) throw new UserFacing(`${engine.name} isn't installed on this Mac (or Factory can't find it), so nothing was changed.\n\nWhat you can do: install it, or pick another engine in Factory's Settings, then click **Try again**.`);
+        if (!have[engineId]) throw new UserFacing(`${engine.name} isn't installed on this Mac (or Factory can't find it), so nothing was changed.\n\nWhat you can do: install it, or pick another engine in Factory's Settings, then click **Run again**.`);
       }
       await this.setState(
         app,
@@ -748,7 +748,7 @@ class Fixer extends EventEmitter {
       if (plan) this.remember(app.repo, issue.number, { planProgress: { baseSha, issueKey: plan.issueKey, nextTask: tasks.length, taskId: tasks[tasks.length - 1]?.id || null } });
 
       const changed = await this.git(['status', '--porcelain'], dir);
-      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${tail(summary, 25)}\n\nWhat you can do: edit the ticket to say more exactly what should change, then click **Try again**.`);
+      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${tail(summary, 25)}\n\nWhat you can do: edit the ticket to say more exactly what should change, then click **Run again**.`);
 
       let checkResult = { ok: true };
       if (checks.length) {
@@ -782,7 +782,7 @@ class Fixer extends EventEmitter {
 
       if (!checkResult.ok) {
         throw new UserFacing(
-          `The change is on branch \`${branch}\`, but \`${checkResult.command}\` still fails after one retry, so no PR was opened:\n\n\`\`\`\n${tail(checkResult.output, 30)}\n\`\`\`\n\nWhat you can do: click **Try again** in Factory, or edit the ticket to give the engine more detail first.`,
+          `The change is on branch \`${branch}\`, but \`${checkResult.command}\` still fails after one retry, so no PR was opened:\n\n\`\`\`\n${tail(checkResult.output, 30)}\n\`\`\`\n\nWhat you can do: click **Run again** in Factory, or edit the ticket to give the engine more detail first.`,
         );
       }
 
@@ -824,7 +824,7 @@ class Fixer extends EventEmitter {
       }
       const msg = err instanceof UserFacing
         ? err.message
-        : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Try again** in Factory. If it keeps happening, send this message to Claude.`;
+        : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Run again** in Factory. If it keeps happening, send this message to Claude.`;
       this.lastError = msg;
       this.note(msg);
       this.remember(app.repo, issue.number, { claimed: false, blockedReason: msg });
@@ -1041,7 +1041,7 @@ class Fixer extends EventEmitter {
         app,
         issue.number,
         'needsHelp',
-        `GitHub checks still fail on PR #${prNumber} after Factory tried to fix them once, so it stopped here.\n\n${failure}\n\nWhat you can do: click **Try again** in Factory to start this ticket over, or edit the ticket to give the engine more detail first.`,
+        `GitHub checks still fail on PR #${prNumber} after Factory tried to fix them once, so it stopped here.\n\n${failure}\n\nWhat you can do: click **Run again** in Factory to start this ticket over, or edit the ticket to give the engine more detail first.`,
       );
       return 'failed';
     }

@@ -25,6 +25,6 @@ export default defineConfig({
     emptyOutDir: true,
     // Inlined data: fonts would be blocked by the CSP.
     assetsInlineLimit: 0,
-    rollupOptions: { input: { index: path.join(here, 'ui/index.html') } },
+    rollupOptions: { input: { index: path.join(here, 'ui/index.html'), feedback: path.join(here, 'ui/feedback.html') } },
   },
 });

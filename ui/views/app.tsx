@@ -1,15 +1,51 @@
+import { useId } from 'react';
+import { AppLog } from '@/components/app-log';
 import { CallButton } from '@/components/call-button';
+import { EngineSelect } from '@/components/engine-select';
+import { SavedField } from '@/components/saved-field';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Switch } from '@/components/ui/switch';
+import { useCall } from '@/lib/calls';
 import { factory } from '@/lib/factory';
-import type { AppInfo } from '@/lib/types';
+import { clockTime } from '@/lib/ticket-view';
+import type { AppInfo, Engine } from '@/lib/types';
+import { cn } from '@/lib/utils';
 
-export function AppView({ app }: { app: AppInfo }) {
+const STATUS: Record<AppInfo['status'], { label: string; dot: string }> = {
+  running: { label: 'Running', dot: 'bg-done' },
+  crashed: { label: 'Crashed', dot: 'bg-failed' },
+  stopped: { label: 'Stopped', dot: 'bg-subtle' },
+};
+
+function checkResult(check: AppInfo['check']): { text: string; tone: string } {
+  if (!check) return { text: 'Not checked for updates yet.', tone: 'text-muted-foreground' };
+  if (check.status === 'up-to-date') return { text: `Up to date at ${clockTime(check.at)}.`, tone: 'text-muted-foreground' };
+  if (check.status === 'updated') return { text: `Updated at ${clockTime(check.at)}.`, tone: 'text-muted-foreground' };
+  return { text: check.reason || check.status, tone: check.status === 'error' ? 'text-failed' : 'text-attention' };
+}
+
+export function AppView({ app, engines }: { app: AppInfo; engines: Engine[] }) {
+  const pullId = useId();
+  const [updating, update] = useCall(`app:${app.id}`);
+  const [removing, remove] = useCall(`remove:${app.id}`);
   const running = app.status === 'running';
-  const call = (name: 'startApp' | 'stopApp' | 'restartApp') => () => factory()[name](app.id);
+  const status = STATUS[app.status];
+  const check = checkResult(app.check);
+  const save = (patch: Partial<AppInfo>) => factory().updateApp(app.id, patch);
+  const call = (name: 'startApp' | 'stopApp' | 'restartApp' | 'checkApp' | 'revealApp') => () => factory()[name](app.id);
+
   return (
-    <div className="flex min-w-0 flex-1 flex-col">
-      <header className="drag flex items-center gap-2 border-b px-4 py-2">
-        <h1 className="min-w-0 truncate font-semibold">{app.name}</h1>
-        <span className="flex-1 text-xs text-muted-foreground">{app.status}</span>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+      <header className="drag flex flex-wrap items-center gap-2 border-b px-4 py-2">
+        <h1 className="min-w-0 truncate text-lg font-semibold">{app.name}</h1>
+        <span className="flex flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className={cn('size-2 rounded-full', status.dot)} />{status.label}
+        </span>
         {running ? (
           <>
             <CallButton variant="outline" callKey={`stop:${app.id}`} call={call('stopApp')}>Stop</CallButton>
@@ -18,8 +54,46 @@ export function AppView({ app }: { app: AppInfo }) {
         ) : (
           <CallButton callKey={`start:${app.id}`} call={call('startApp')}>Start</CallButton>
         )}
+        <CallButton variant="outline" callKey={`check:${app.id}`} call={call('checkApp')}>Check now</CallButton>
+        <CallButton variant="ghost" callKey={`reveal:${app.id}`} call={call('revealApp')}>Open folder</CallButton>
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button variant="ghost" size="sm" disabled={removing} className="text-failed">Remove</Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Remove {app.name}?</AlertDialogTitle>
+              <AlertDialogDescription>Factory stops it and forgets it. The folder is not touched.</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Keep it</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={() => remove(() => factory().removeApp(app.id))}>
+                Remove app
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </header>
-      <p className="p-4 font-mono text-xs break-all text-muted-foreground select-text">{app.path}</p>
+      <div className="flex flex-col gap-3 p-4">
+        <div className="text-xs break-words select-text">
+          <p className={check.tone}>{check.text}</p>
+          <p className="font-mono break-all text-muted-foreground">{app.path}</p>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <SavedField className="col-span-2" label="Run command" value={app.runCommand} inputClassName="font-mono" onSave={(runCommand) => save({ runCommand })} />
+          <SavedField label="Branch" value={app.branch} inputClassName="font-mono" onSave={(branch) => save({ branch: branch || 'main' })} />
+          <SavedField label="GitHub repo" value={app.repo || ''} placeholder="owner/name" inputClassName="font-mono" onSave={(repo) => save({ repo: repo || null })} />
+          <Field className="gap-1">
+            <FieldLabel className="text-xs text-muted-foreground">Engine for this app</FieldLabel>
+            <EngineSelect label="Engine for this app" value={app.engine} engines={engines} disabled={updating} onChange={(engine) => update(() => save({ engine: engine || null }))} />
+          </Field>
+          <Field orientation="horizontal" className="self-end pb-1">
+            <Switch id={pullId} checked={app.autoPull} disabled={updating} onCheckedChange={(autoPull) => update(() => save({ autoPull }))} />
+            <FieldLabel htmlFor={pullId} className="font-normal">Pull and restart when {app.branch} changes</FieldLabel>
+          </Field>
+        </div>
+      </div>
+      <AppLog appId={app.id} />
     </div>
   );
 }

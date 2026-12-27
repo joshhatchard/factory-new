@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import { Box, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
 import { Button } from '@/components/ui/button';
@@ -8,7 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
 import { useCall } from '@/lib/calls';
-import { factory } from '@/lib/factory';
+import { factory, usePrettyShortcut } from '@/lib/factory';
 import { clockTime, needsYouCount } from '@/lib/ticket-view';
 import type { AppInfo, Engine, FactoryState } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -32,14 +31,6 @@ function SettingSwitch({ name, label, checked }: { name: 'autoApprove' | 'autoMe
       <Switch size="sm" checked={checked} disabled={busy} onCheckedChange={(next) => run(() => factory().setSetting(name, next))} />
     </Label>
   );
-}
-
-function usePrettyShortcut(accelerator: string) {
-  const [pretty, setPretty] = useState('');
-  useEffect(() => {
-    factory().invoke<string>('feedback:pretty', accelerator).then(setPretty, () => setPretty(''));
-  }, [accelerator]);
-  return pretty;
 }
 
 export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onTab }: {
@@ -117,7 +108,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
       <div className="flex gap-1">
         <CallButton callKey="feedback" call={() => factory().invoke('feedback:start')} className="min-w-0 flex-1">
           Give feedback
-          {shortcut && !state.shortcutError && <Kbd className="bg-primary-foreground/15 text-primary-foreground">{shortcut}</Kbd>}
+          {shortcut && !state.shortcutError && <Kbd className="bg-black/20 text-primary-foreground">{shortcut}</Kbd>}
         </CallButton>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>

@@ -24,6 +24,8 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
   const [error, setError] = useState('');
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
+  // What the merge dialog showed when it opened. A newer commit must be refused.
+  const [merging, setMerging] = useState<{ head?: string; notes: string } | null>(null);
   // Shared by the three fixes, so only one can run for a ticket at a time.
   const [fixing] = useCall(`fix:${key}`);
 
@@ -59,7 +61,7 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
         return <Button key={id} {...common} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
       case 'merge-anyway':
         return (
-          <AlertDialog key={id}>
+          <AlertDialog key={id} open={!!merging} onOpenChange={(open) => setMerging(open ? { head: checkpointHead, notes: view.notes || view.detail } : null)}>
             <AlertDialogTrigger asChild>
               <Button variant={variant} size="sm" disabled={fixing}>{label}</Button>
             </AlertDialogTrigger>
@@ -68,12 +70,12 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
                 <AlertDialogTitle>Merge #{view.number} anyway?</AlertDialogTitle>
                 <AlertDialogDescription>GitHub checks must still pass. You are accepting these concerns.</AlertDialogDescription>
               </AlertDialogHeader>
-              <div className="max-h-64 overflow-auto">
-                <Markdown text={view.notes || view.detail} />
+              <div className="max-h-64 min-w-0 overflow-auto">
+                <Markdown text={merging?.notes || ''} />
               </div>
               <AlertDialogFooter>
                 <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-                <AlertDialogAction size="sm" onClick={() => fix('fixer:merge-anyway', checkpointHead)}>Merge anyway</AlertDialogAction>
+                <AlertDialogAction size="sm" onClick={() => fix('fixer:merge-anyway', merging?.head)}>Merge anyway</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
@@ -81,14 +83,16 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
     }
   }
 
-  if (!view.actions.length) return null;
+  if (!view.actions.length && !error) return null;
   const canFix = view.actions.some((a) => a.id === 'fix-again');
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-2">
         {view.actions.map((a, i) => button(a.id, a.label, i === 0))}
       </div>
-      {canFix && noteOpen && (
+      {error && <p role="alert" className="text-xs text-failed">{error}</p>}
+      {/* A refusal can change the buttons; the note stays in view. */}
+      {(canFix || error) && noteOpen && (
         <div className="flex flex-col gap-2">
           <Textarea autoFocus aria-label="Note for the worker" placeholder="Anything to add? Optional" value={note} onChange={(e) => setNote(e.target.value)} />
           <Button size="sm" className="self-start" disabled={fixing} onClick={() => fix('fixer:fix-again', note)}>
@@ -96,7 +100,6 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
           </Button>
         </div>
       )}
-      {error && <p role="alert" className="text-xs text-failed">{error}</p>}
     </div>
   );
 }

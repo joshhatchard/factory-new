@@ -82,6 +82,11 @@ const engines: Engine[] = [
 
 export function install() {
   const log: LogEntry[] = ['· #10: Preparing a clean copy of the repo', '$ npm test', '· #10: Claude Code is fixing it'].map((line) => ({ t: now, line }));
+  const appLog: LogEntry[] = [
+    { t: now, kind: 'factory', line: 'Starting: npm run dev' },
+    { t: now, kind: 'install', line: 'added 412 packages in 9s' },
+    { t: now, kind: 'app', line: 'Local: http://localhost:5173/' },
+  ];
   let state: FactoryState = {
     apps: [appInfo('notes', 'Notes', REPO, 'running'), appInfo('timer', 'Focus Timer', 'demo/timer', 'stopped')],
     selectedAppId: 'notes',
@@ -118,7 +123,13 @@ export function install() {
     update((s) => { s.apps.find((a) => a.id === appId)!.status = status; });
 
   const channels: Record<string, (...args: any[]) => unknown> = {
-    'engines:list': () => engines,
+    'engines:list': () => [...engines, ...state.settings.customEngines.map((c) => ({ id: c.id, name: c.name || c.id, builtIn: false, canDraft: true, installed: true }))],
+    'engines:gh': () => ({ login: 'demo' }),
+    // Open feedback.html#permission to review the notice.
+    'feedback:init': () => ({
+      screenshot: null, apps: state.apps, defaultAppId: state.selectedAppId,
+      autoApprove: state.settings.autoApprove, needsPermission: location.hash === '#permission',
+    }),
     'feedback:pretty': () => '⌃⌥F',
     'tickets:approve': (appId, n) => editTicket(appId, n, { state: 'approved' }),
     'tickets:edit': (appId, n, fields) => editTicket(appId, n, fields),
@@ -140,7 +151,7 @@ export function install() {
 
   const api: FactoryApi = {
     state: async () => state,
-    logs: async () => log,
+    logs: async (id) => (id === 'notes' ? appLog : []),
     addApp: async () => null,
     updateApp: async (id, patch) => update((s) => { Object.assign(s.apps.find((a) => a.id === id)!, patch); }),
     removeApp: async (id) => update((s) => { s.apps = s.apps.filter((a) => a.id !== id); }),
@@ -161,7 +172,11 @@ export function install() {
       listeners.add(callback);
       return () => void listeners.delete(callback);
     },
-    onLog: () => () => {},
+    onLog: (callback) => {
+      let n = 0;
+      const timer = setInterval(() => callback({ id: 'notes', entry: { t: Date.now(), kind: 'app', line: `GET /notes 200 (${++n})` } }), 3000);
+      return () => clearInterval(timer);
+    },
     on: () => () => {},
   };
   window.factory = api;

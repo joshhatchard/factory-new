@@ -60,11 +60,13 @@ function setup(ctx) {
       minimizable: false,
       fullscreenable: false,
       autoHideMenuBar: true,
-      backgroundColor: '#111113',
+      backgroundColor: '#08090a',
       webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false },
     });
-    popup.loadFile(path.join(__dirname, '..', 'renderer', 'feedback.html'));
-    popup.on('closed', () => (popup = null));
+    popup.loadFile(path.join(__dirname, '..', 'ui-dist', 'feedback.html'));
+    // The window being replaced closes late and must not forget this one.
+    const opened = popup;
+    opened.on('closed', () => { if (popup === opened) popup = null; });
   }
 
   function registerShortcut() {

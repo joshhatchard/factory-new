@@ -35,7 +35,13 @@ export function TicketsView({ state, app, engines, active, onOpenSettings }: {
   const appId = app.id;
   const selected = selection[appId] ?? null;
   const select = useCallback((number: number | null) => setSelection((all) => ({ ...all, [appId]: number })), [appId]);
-  const close = useCallback(() => select(null), [select]);
+  // Closing hands the keyboard back to the row it came from.
+  const close = useCallback(() => {
+    list.current?.querySelector<HTMLElement>(`[data-row="${selected}"]`)?.focus();
+    select(null);
+  }, [select, selected]);
+  // Enter on the open ticket's row moves into its panel.
+  const open = (number: number) => (number === selected ? document.querySelector<HTMLElement>('[data-panel]')?.focus() : select(number));
   useListKeys(list, active, selected, close);
 
   const data = state.tickets?.[appId];
@@ -76,7 +82,7 @@ export function TicketsView({ state, app, engines, active, onOpenSettings }: {
         ))}
         <div ref={list} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
           {groups.length ? (
-            <TicketList groups={groups} collapsed={collapsed} selected={selected} onToggle={toggle} onOpen={select} engineName={engineName} hintFor={hintFor} />
+            <TicketList groups={groups} collapsed={collapsed} selected={selected} onToggle={toggle} onOpen={open} engineName={engineName} hintFor={hintFor} />
           ) : (
             <Empty>
               <EmptyHeader>

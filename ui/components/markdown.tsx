@@ -8,7 +8,7 @@ function Spans({ spans }: { spans: Span[] }) {
     if (span.type === 'code') return <code key={i} className="rounded-sm bg-accent px-1 font-mono text-xs">{span.text}</code>;
     if (span.type === 'link') {
       return (
-        <Button key={i} variant="link" className="h-auto p-0 whitespace-normal" onClick={() => factory().openUrl(span.url)}>
+        <Button key={i} variant="link" className="h-auto p-0 whitespace-normal text-link" onClick={() => factory().openUrl(span.url)}>
           {span.text}
         </Button>
       );
