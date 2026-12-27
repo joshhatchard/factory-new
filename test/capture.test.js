@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
-const { captureRegion } = require('../src/main/capture');
+const { captureRegion, screenPermission, canCapture } = require('../src/main/capture');
 const { tmpdir } = require('./helpers');
 
 test('uses screencapture -i on macOS and returns the file', async () => {
@@ -15,4 +15,15 @@ test('uses screencapture -i on macOS and returns the file', async () => {
 test('returns null when the user presses Esc', async () => {
   const file = await captureRegion(tmpdir(), async () => ({ code: 1 }), 'darwin');
   assert.equal(file, null);
+});
+
+test('permission status decides whether to capture', () => {
+  assert.equal(canCapture('granted'), true);
+  assert.equal(canCapture('not-determined'), true);
+  assert.equal(canCapture('denied'), false);
+  assert.equal(canCapture('restricted'), false);
+  assert.equal(canCapture('unknown'), true);
+  assert.equal(screenPermission({ getMediaAccessStatus: () => 'denied' }, 'darwin'), 'denied');
+  assert.equal(screenPermission({ getMediaAccessStatus: () => 'denied' }, 'linux'), 'unknown');
+  assert.equal(screenPermission({ getMediaAccessStatus: () => { throw new Error('x'); } }, 'darwin'), 'unknown');
 });

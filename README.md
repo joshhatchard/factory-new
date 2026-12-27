@@ -51,7 +51,9 @@ The app you had running starts again by itself next time you open the factory.
 - Drag over the part of the screen you mean (or press Space and click a window). Esc cancels.
 - Type what should change and press **Cmd+Return**.
 
-The first time, macOS asks to allow screen recording. Turn it on for **Factory** in System Settings > Privacy & Security > Screen & System Audio Recording, then quit Factory from the menu bar and open it again. After reinstalling Factory, macOS may ask again; if screenshots come out blank, turn Factory off and on in that list.
+The first time, macOS asks to allow screen recording. Turn it on for **Factory** in System Settings > Privacy & Security > Screen & System Audio Recording, then restart Factory (the feedback window and Settings have a **Restart Factory** button). Until then, feedback still works without a screenshot, and Factory won't keep bringing the prompt back. Settings shows whether screenshots are allowed.
+
+`npm run install-app` only rebuilds when the code has changed, and keeps the app's signature tied to its bundle id, so the permission should survive updates. If macOS still asks again after an update, turn Factory off and on in that list once.
 
 The factory files the issue on that app's repo right away, then has your engine read the code and write it up properly (problem, expected result, where to look, acceptance criteria). If that shortcut clashes with another app, click the shortcut box in Settings and press the keys you want instead.
 
