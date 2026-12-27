@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 
 const DEFAULT_SETTINGS = {
   autoApprove: false,
-  autoMerge: false,
+  autoMerge: true,
   pollSeconds: 60,
   shortcut: 'Control+Alt+F',
   defaultEngine: 'claude',

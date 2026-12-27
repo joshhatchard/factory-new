@@ -2,9 +2,18 @@
 
 const MARKER = 'factory-meta';
 
+const FILLERS = /^(?:(?:okay|ok|so|um+|uh+|yeah|well|like|alright|all right|hey|hmm+|right)\b[\s,.!-]*)+/i;
+
+// A tidy fallback title when no engine could write one: drop spoken filler,
+// keep the first sentence, cut at a word boundary, start with a capital.
 function rawTitle(comment) {
-  const first = String(comment).trim().split('\n')[0].trim() || 'Feedback';
-  return first.length > 72 ? `${first.slice(0, 69).trimEnd()}...` : first;
+  let t = String(comment).trim().split('\n')[0].replace(/\s+/g, ' ').trim();
+  t = t.replace(FILLERS, '').replace(/\b(um+|uh+)\b[,]?\s*/gi, '').trim();
+  const sentence = t.split(/(?<=[.!?])\s/)[0] || t;
+  t = sentence.replace(/[.!?,;:]+$/, '');
+  if (t.length > 60) t = t.slice(0, 60).replace(/\s+\S*$/, '');
+  if (!t) return 'Feedback';
+  return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
 function quote(text) {
@@ -20,10 +29,18 @@ function draftPrompt({ appName, comment, screenshotPath }) {
     'Owner\'s comment:',
     quote(comment),
     '',
+    'The comment is often dictated speech, so it may ramble or contain filler words. Turn it into a clean, professional GitHub issue.',
+    '',
     'Reply with ONLY a JSON object, no other text, in this shape:',
-    '{"title": "short imperative title", "problem": "what is wrong or what to change, plainly", ' +
-      '"expected": "what should happen instead", "where": "likely files or components, if you found them", ' +
-      '"acceptance": ["checkable criterion", "..."]}',
+    '{"title": "...", "problem": "...", "expected": "...", "where": "...", "acceptance": ["...", "..."]}',
+    '',
+    'Title rules: imperative mood, 4 to 9 words, at most 60 characters, sentence case, no trailing full stop,',
+    'no "Let me", "I want", "Please" or first person, no issue numbers. Name the feature or bug plainly.',
+    'Good titles: "Add copy and paste for canvas elements", "Fix export button cut off in small windows", "Show saved variant sets on the home screen".',
+    'problem: 1 to 3 clear sentences on what is wrong or missing, in third person ("Users can\'t...").',
+    'expected: 1 to 2 sentences on the behaviour after the fix.',
+    'where: likely files or components you found, or "" if unsure.',
+    'acceptance: 2 to 5 short, checkable criteria.',
     'Keep the owner\'s intent. Do not invent requirements they did not ask for.',
   ].filter((l) => l !== null).join('\n');
 }
@@ -49,6 +66,13 @@ function parseDraft(text) {
   }
 }
 
+// The owner's original words, from a body made by formatBody.
+function originalComment(body) {
+  const m = String(body || '').match(/## Original comment\n\n([\s\S]*?)(?:\n\n<!-- |\n\n## |$)/);
+  if (!m) return null;
+  return m[1].split('\n').map((l) => l.replace(/^> ?/, '')).join('\n').trim() || null;
+}
+
 function formatBody({ comment, draft, screenshotUrl, appName, screenshotName }) {
   const parts = [];
   if (draft) {
@@ -72,4 +96,4 @@ function readMeta(body) {
   try { return JSON.parse(m[1]); } catch { return null; }
 }
 
-module.exports = { rawTitle, draftPrompt, parseDraft, formatBody, readMeta, quote };
+module.exports = { originalComment, rawTitle, draftPrompt, parseDraft, formatBody, readMeta, quote };

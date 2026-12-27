@@ -87,8 +87,21 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   const getPull = (repo, number) => api(`repos/${repo}/pulls/${number}`);
 
-  const mergePull = (repo, number) =>
-    api(`repos/${repo}/pulls/${number}/merge`, { method: 'PUT', body: { merge_method: 'squash' } });
+  // Squash if the repo allows it, otherwise fall back to the methods it does allow.
+  async function mergePull(repo, number) {
+    let lastErr;
+    for (const method of ['squash', 'merge', 'rebase']) {
+      try {
+        return await api(`repos/${repo}/pulls/${number}/merge`, { method: 'PUT', body: { merge_method: method } });
+      } catch (err) {
+        lastErr = err;
+        if (err.status !== 405 || !/merge method|not allowed/i.test(err.message)) throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  const updatePull = (repo, number, fields) => api(`repos/${repo}/pulls/${number}`, { method: 'PATCH', body: fields });
 
   // Combined result of GitHub checks on a commit: 'success' | 'pending' | 'failure' | 'none'
   async function checksState(repo, sha) {
@@ -121,7 +134,7 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   return {
     failedChecks, api, login, ensureLabels, createIssue, updateIssue, getIssue, setIssueLabels, comment, listIssues,
-    uploadScreenshot, createPull, getPull, mergePull, checksState,
+    uploadScreenshot, createPull, getPull, mergePull, updatePull, checksState,
   };
 }
 

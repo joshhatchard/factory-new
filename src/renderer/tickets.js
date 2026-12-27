@@ -45,6 +45,7 @@
     if (t.state === 'draft' || t.state === 'new') actions.push('<button class="btn primary" data-act="approve">Approve</button>');
     if (t.state === 'needsHelp') actions.push('<button class="btn" data-act="retry">Try again</button>');
     if (['draft', 'new', 'needsHelp', 'approved'].includes(t.state)) actions.push('<button class="btn" data-act="edit">Edit</button>');
+    if (!['drafting', 'working'].includes(t.state)) actions.push('<button class="btn" data-act="tidy" title="Rewrite the title and description">Tidy</button>');
     actions.push('<button class="btn" data-act="open">GitHub</button>');
     actions.push('<button class="btn danger" data-act="close" title="Close without fixing">Close</button>');
     return `<div class="card" data-n="${t.number}">
@@ -82,6 +83,7 @@
       <div class="detail">
         <div class="row"><b>Tickets</b><span class="muted">${esc(app?.repo || '')}</span><span class="grow"></span>
           ${state.shortcutError ? `<span class="pill bad">${esc(state.shortcutError)}</span>` : ''}
+          <button class="btn" id="t-tidy" title="Rewrite titles and descriptions of open tickets">Tidy all</button>
           <button class="btn" id="t-refresh">Refresh</button>
           <button class="btn primary" id="t-new">Give feedback</button></div>
         ${fixerCard(state.fixer, appId)}
@@ -93,6 +95,14 @@
 
     root.querySelectorAll('[data-app]').forEach((el) => el.addEventListener('click', () => { appId = el.dataset.app; editing = null; render(factoryUI.getState()); }));
     root.querySelector('#t-refresh').addEventListener('click', act(() => factory.invoke('tickets:refresh', appId)));
+    root.querySelector('#t-tidy').addEventListener('click', act(async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = 'Tidying…';
+      const res = await factory.invoke('tickets:tidy-all', appId);
+      const failed = res.filter((r) => !r.ok);
+      if (failed.length) alert(`Tidied ${res.length - failed.length} of ${res.length}. ${failed.map((f) => `#${f.number}: ${f.error}`).join(' ')}`);
+    }));
     root.querySelector('#t-new').addEventListener('click', () => factory.invoke('feedback:start'));
     root.querySelectorAll('.card[data-n]').forEach((card) => {
       const n = Number(card.dataset.n);
@@ -102,6 +112,7 @@
           const a = b.dataset.act;
           if (a === 'approve') await factory.invoke('tickets:approve', appId, n);
           if (a === 'retry') await factory.invoke('tickets:retry', appId, n);
+          if (a === 'tidy') { b.disabled = true; b.textContent = 'Tidying…'; await factory.invoke('tickets:tidy', appId, n); }
           if (a === 'open') factory.openUrl(t.url);
           if (a === 'close' && confirm(`Close #${n} without fixing?`)) await factory.invoke('tickets:close', appId, n);
           if (a === 'edit') { editing = n; render(factoryUI.getState()); }

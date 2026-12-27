@@ -72,3 +72,15 @@ test('logTail keeps failure lines and the end, without timestamps', () => {
   assert.match(t, /1 failed/);
   assert.doesNotMatch(t, /2026-12-27T/);
 });
+
+test('mergePull falls back when squash merges are turned off', async () => {
+  const methods = [];
+  const { gh } = ghWith((p, args, opts) => {
+    const m = JSON.parse(opts.input).merge_method;
+    methods.push(m);
+    return m === 'squash' ? { code: 1, stdout: '', stderr: 'gh: Squash merges are not allowed on this repository. (HTTP 405)' } : '{"merged":true}';
+  });
+  const res = await gh.mergePull('o/r', 3);
+  assert.equal(res.merged, true);
+  assert.deepEqual(methods, ['squash', 'merge']);
+});

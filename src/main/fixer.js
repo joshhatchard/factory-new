@@ -20,6 +20,46 @@ function detectChecks(pkg) {
   return cmds;
 }
 
+// The npm checks a repo's GitHub Actions run, so fixes are tested locally the
+// same way before a PR is opened. Single-line `run:` steps only.
+const CI_CHECK = /^(npm test|npm run [\w:.-]+|npx playwright test( [\w./:-]+)*)$/;
+const NOT_CHECKS = /^npm run (dev|start|local|preview|release|publish|deploy|dist|package)\b/;
+
+function checksFromWorkflows(dir) {
+  const wfDir = path.join(dir, '.github', 'workflows');
+  let files = [];
+  try { files = fs.readdirSync(wfDir).filter((f) => /\.ya?ml$/.test(f)); } catch { return []; }
+  const cmds = [];
+  for (const f of files) {
+    // Group run steps by job, and skip jobs marked continue-on-error (they can't fail CI).
+    const jobs = [];
+    let job = null;
+    let inJobs = false;
+    for (const line of fs.readFileSync(path.join(wfDir, f), 'utf8').split('\n')) {
+      if (/^jobs:\s*$/.test(line)) { inJobs = true; continue; }
+      if (/^\S/.test(line)) inJobs = false;
+      if (!inJobs) continue;
+      const jobName = line.match(/^  ([\w-]+):\s*$/);
+      if (jobName) { job = { optional: false, cmds: [] }; jobs.push(job); continue; }
+      if (!job) continue;
+      if (/^    continue-on-error:\s*true\b/.test(line)) job.optional = true;
+      const run = line.match(/^\s*(?:-\s*)?run:\s*(.+?)\s*$/);
+      if (run) job.cmds.push(run[1].replace(/^['"]|['"]$/g, '').trim());
+    }
+    for (const j of jobs) {
+      if (j.optional) continue;
+      for (const cmd of j.cmds) if (CI_CHECK.test(cmd) && !NOT_CHECKS.test(cmd) && !cmds.includes(cmd)) cmds.push(cmd);
+    }
+  }
+  return cmds;
+}
+
+// Playwright needs its browser downloaded once before e2e tests can run.
+function needsPlaywright(checks, pkg) {
+  const scripts = (pkg && pkg.scripts) || {};
+  return checks.some((c) => /playwright/.test(c) || /playwright/.test(scripts[(c.match(/^npm run ([\w:.-]+)/) || [])[1]] || ''));
+}
+
 function branchFor(number) {
   return `factory/issue-${number}`;
 }
@@ -43,8 +83,25 @@ function fixPrompt({ issue, screenshot, checks }) {
     '- Do not commit, push, or create branches; the factory does that.',
     '- Do not change unrelated files, CI config, or lockfiles unless the issue needs it.',
     checks.length ? `- When done, these checks must pass: ${checks.join(', ')}. Run them and fix any failures.` : '',
-    '- Finish with a short plain-English summary of what you changed.',
+    '- Finish your reply with exactly this block, for the pull request:',
+    'PR_TITLE: <imperative title for the change, 4 to 9 words, at most 60 characters, no issue number>',
+    'SUMMARY:',
+    '- <one bullet per notable change, plain English>',
   ].filter((l) => l !== null).join('\n');
+}
+
+// Read the PR_TITLE / SUMMARY block an engine was asked to end with.
+function parseFixSummary(text) {
+  const t = String(text || '');
+  const title = (t.match(/PR_TITLE:\s*(.+)/) || [])[1];
+  const sumIdx = t.lastIndexOf('SUMMARY:');
+  const bullets = sumIdx >= 0
+    ? t.slice(sumIdx + 8).split('\n').map((l) => l.trim()).filter((l) => /^[-*•]\s+/.test(l)).map((l) => `- ${l.replace(/^[-*•]\s+/, '')}`)
+    : [];
+  return {
+    title: title ? title.trim().replace(/^["'`]+|["'`.]+$/g, '').slice(0, 72) : null,
+    bullets: bullets.slice(0, 12),
+  };
 }
 
 class Fixer extends EventEmitter {
@@ -124,12 +181,28 @@ class Fixer extends EventEmitter {
     return dir;
   }
 
+  readPkg(dir) {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { return null; }
+  }
+
+  // Same checks as the repo's CI when it has any, else test/lint/typecheck.
   checksFor(app, dir) {
     if (app.checkCommand) return [app.checkCommand];
-    try {
-      return detectChecks(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')));
-    } catch {
-      return [];
+    const fromCi = checksFromWorkflows(dir);
+    return fromCi.length ? fromCi : detectChecks(this.readPkg(dir));
+  }
+
+  // Runs the formatter and browser setup the checks depend on.
+  async prepareChecks(checks, dir) {
+    const pkg = this.readPkg(dir);
+    const scripts = (pkg && pkg.scripts) || {};
+    if (scripts.format && checks.some((c) => /format/.test(c))) {
+      this.note('$ npm run format');
+      await this.shell('npm run format', { cwd: dir, timeoutMs: 5 * 60 * 1000 });
+    }
+    if (needsPlaywright(checks, pkg)) {
+      this.note('$ npx playwright install chromium');
+      await this.shell('npx playwright install chromium', { cwd: dir, timeoutMs: 15 * 60 * 1000 });
     }
   }
 
@@ -220,14 +293,15 @@ class Fixer extends EventEmitter {
       this.step(ciFailure ? `${engine.name} is fixing the failed GitHub checks` : `${engine.name} is fixing it`);
       let res = await this.runEngineFn({ ...engineOpts, prompt: basePrompt });
       if (!res.ok) throw new UserFacing(`${engine.name} stopped with an error:\n\n\`\`\`\n${tail(res.stderr || res.text || res.error, 30)}\n\`\`\``);
-      let summary = tail(res.text, 25);
+      let summary = res.text;
 
       const changed = await this.git(['status', '--porcelain'], dir);
-      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${summary}\n\nWhat you can do: edit the ticket to say more exactly what should change, then click **Try again**.`);
+      if (!changed) throw new UserFacing(`${engine.name} finished without changing any files.\n\n${tail(summary, 25)}\n\nWhat you can do: edit the ticket to say more exactly what should change, then click **Try again**.`);
 
       let checkResult = { ok: true };
       if (checks.length) {
-        this.step('Running checks');
+        this.step('Running the same checks as GitHub');
+        await this.prepareChecks(checks, dir);
         checkResult = await this.runChecks(checks, dir);
         if (!checkResult.ok) {
           this.step(`Checks failed, asking ${engine.name} to fix them`);
@@ -235,8 +309,9 @@ class Fixer extends EventEmitter {
             ...engineOpts,
             prompt: `${basePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`,
           });
-          if (res.ok) summary = tail(res.text, 25);
+          if (res.ok) summary = res.text;
           this.step('Running checks again');
+          await this.prepareChecks(checks, dir);
           checkResult = await this.runChecks(checks, dir);
         }
       }
@@ -286,18 +361,22 @@ class Fixer extends EventEmitter {
     const owner = app.repo.split('/')[0];
     const existing = await this.gh.api(`repos/${app.repo}/pulls?state=open&head=${owner}:${encodeURIComponent(branch)}`);
     if (existing && existing.length) return existing[0];
+    const parsed = parseFixSummary(summary);
     const body = [
-      `Fixes #${issue.number}`,
-      '',
-      `Made by ${engine} via Factory.`,
-      '',
       '## Summary',
       '',
-      summary || '(no summary)',
+      parsed.bullets.length ? parsed.bullets.join('\n') : tail(summary, 15) || 'See the linked issue.',
       '',
-      checks.length ? `Checks passed locally: ${checks.map((c) => `\`${c}\``).join(', ')}` : 'No local checks found in package.json.',
+      `Fixes #${issue.number}`,
+      '',
+      '## Checks',
+      '',
+      checks.length ? checks.map((c) => `- \`${c}\` passed locally`).join('\n') : '- No local checks found in package.json',
+      '',
+      `<sub>Made by ${engine} via Factory.</sub>`,
     ].join('\n');
-    return this.gh.createPull(app.repo, { title: `Fix #${issue.number}: ${issue.title}`, body, head: branch, base: app.branch || 'main' });
+    const title = parsed.title || issue.title;
+    return this.gh.createPull(app.repo, { title, body, head: branch, base: app.branch || 'main' });
   }
 
   // For tickets with an open PR: merge when Auto-merge is on and checks pass.
@@ -437,4 +516,4 @@ class Fixer extends EventEmitter {
 
 class UserFacing extends Error {}
 
-module.exports = { Fixer, detectChecks, branchFor, fixPrompt, UserFacing };
+module.exports = { checksFromWorkflows, needsPlaywright, parseFixSummary, Fixer, detectChecks, branchFor, fixPrompt, UserFacing };

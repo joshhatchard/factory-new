@@ -8,7 +8,7 @@ test('load returns defaults when the file is missing or broken', () => {
   const cfg = config.load('/nope/config.json');
   assert.deepEqual(cfg.apps, []);
   assert.equal(cfg.settings.autoApprove, false);
-  assert.equal(cfg.settings.autoMerge, false);
+  assert.equal(cfg.settings.autoMerge, true);
 });
 
 test('save then load round-trips and fills app defaults', () => {

@@ -94,26 +94,7 @@ class TicketService extends EventEmitter {
       });
 
       step('Writing up the ticket');
-      let draft = null;
-      const engineId = await this.draftEngine(app);
-      if (engineId) {
-        const res = await this.runEngine({
-          engineId,
-          mode: 'draft',
-          prompt: tickets.draftPrompt({
-            appName: app.name,
-            comment,
-            screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
-          }),
-          cwd: app.path,
-          screenshot: localShot,
-          addDirs: localShot ? [this.screensDir()] : [],
-          customEngines: settings.customEngines,
-          workDir: path.join(this.dataDir, 'runs'),
-          timeoutMs: 5 * 60 * 1000,
-        });
-        draft = res.ok ? tickets.parseDraft(res.text) : null;
-      }
+      const draft = await this.writeUp(app, comment, localShot);
 
       const state = settings.autoApprove ? 'approved' : 'draft';
       const fields = { labels: labels.withState(issue.labels, state) };
@@ -128,6 +109,70 @@ class TicketService extends EventEmitter {
       this.pending = this.pending.filter((p) => p !== pendingItem);
       this.emit('change');
     }
+  }
+
+  // Has an engine turn the owner's words into a polished ticket. Tries twice.
+  async writeUp(app, comment, localShot) {
+    const settings = this.getConfig().settings;
+    const engineId = await this.draftEngine(app);
+    if (!engineId) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await this.runEngine({
+        engineId,
+        mode: 'draft',
+        prompt: tickets.draftPrompt({
+          appName: app.name,
+          comment,
+          screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
+        }),
+        cwd: app.path,
+        screenshot: localShot,
+        addDirs: localShot ? [this.screensDir()] : [],
+        customEngines: settings.customEngines,
+        workDir: path.join(this.dataDir, 'runs'),
+        timeoutMs: 5 * 60 * 1000,
+      });
+      const draft = res.ok ? tickets.parseDraft(res.text) : null;
+      if (draft) return draft;
+    }
+    return null;
+  }
+
+  // Rewrites an existing ticket's title and body (and its open PR's title)
+  // from the owner's original words, keeping labels and the screenshot.
+  async tidy(appId, number) {
+    const app = this.app(appId);
+    const issue = await this.gh.getIssue(app.repo, number);
+    const comment = tickets.originalComment(issue.body) || `${issue.title}\n\n${issue.body || ''}`;
+    const meta = tickets.readMeta(issue.body) || {};
+    const screenshotUrl = (String(issue.body || '').match(/!\[Screenshot\]\((\S+?)\)/) || [])[1] || null;
+    const localShot = this.localScreenshot(issue);
+    const draft = await this.writeUp(app, comment, localShot);
+    if (!draft) throw new Error('The engine could not write this ticket up. Try again in a moment.');
+    await this.gh.updateIssue(app.repo, number, {
+      title: draft.title,
+      body: tickets.formatBody({ comment, draft, screenshotUrl, appName: meta.app || app.name, screenshotName: meta.screenshot || null }),
+    });
+    const owner = app.repo.split('/')[0];
+    const prs = (await this.gh.api(`repos/${app.repo}/pulls?state=open&head=${owner}:${encodeURIComponent(`factory/issue-${number}`)}`)) || [];
+    for (const pr of prs) await this.gh.updatePull(app.repo, pr.number, { title: draft.title });
+    await this.refresh(appId);
+    return draft;
+  }
+
+  async tidyAll(appId) {
+    const items = this.issues[appId]?.items || [];
+    const results = [];
+    for (const t of items) {
+      if (t.state === 'drafting' || t.state === 'working') continue;
+      try {
+        await this.tidy(appId, t.number);
+        results.push({ number: t.number, ok: true });
+      } catch (err) {
+        results.push({ number: t.number, ok: false, error: err.message });
+      }
+    }
+    return results;
   }
 
   localScreenshot(issue) {
