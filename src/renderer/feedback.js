@@ -42,3 +42,4 @@ document.addEventListener('keydown', (e) => {
 
 $('#perm-open').addEventListener('click', () => factory.invoke('feedback:screen-settings'));
 $('#perm-restart').addEventListener('click', () => factory.invoke('feedback:relaunch'));
+$('#perm-try').addEventListener('click', () => factory.invoke('feedback:try-anyway'));
