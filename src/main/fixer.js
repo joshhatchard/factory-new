@@ -83,7 +83,7 @@ function safeEngineTail(text, lines = 30) {
 
 function failureKind(text) {
   const value = String(text || '').toLowerCase();
-  if (/rate limit|too many requests|quota/.test(value)) return 'rate-limited';
+  if (/rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/.test(value)) return 'rate-limited';
   if (/timeout|network|econn|enotfound|spawn/.test(value)) return 'environment';
   if (/model|context length|invalid request/.test(value)) return 'model';
   return value ? 'engine-failed' : null;
@@ -599,7 +599,12 @@ class Fixer extends EventEmitter {
       );
 
       this.step('Preparing a clean copy of the repo');
-      const dir = await this.prepareWorkspace(app, branch, { fromBranch: ciFailure ? branch : null, slot: job.slot });
+      const checkpointCandidate = !ciFailure && !!this.memory[key]?.checkpointHead && !this.memory[key]?.pr;
+      const dir = await this.prepareWorkspace(app, branch, { fromBranch: (ciFailure || checkpointCandidate) ? branch : null, slot: job.slot });
+      if (checkpointCandidate) {
+        const resumed = await this.resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key });
+        if (resumed) return resumed;
+      }
       await this.installIfNeeded(dir);
 
       // Seed stable, bounded context from tracked names only. Content is read
@@ -747,6 +752,53 @@ class Fixer extends EventEmitter {
     }
   }
 
+  // A pushed checkpoint can only be resumed when it is still exactly the
+  // isolated branch Factory verified. Any uncertainty leaves it for a human
+  // instead of asking an engine to recreate or overwrite the implementation.
+  async resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key }) {
+    const memory = this.memory[key] || {};
+    const session = memory.workerSession;
+    const unchangedTicket = session && session.repo === app.repo && session.issue === issue.number && session.ticket === ticketFingerprint(issue);
+    if (!unchangedTicket || memory.pr || memory.ciFailure) throw new UserFacing('Factory found a checkpoint that cannot be safely resumed because its ticket, PR, or repair state changed. No implementation was regenerated.');
+    const [localHead, remoteHead, currentBranch, dirty] = await Promise.all([
+      this.git(['rev-parse', 'HEAD'], dir),
+      this.git(['rev-parse', `origin/${branch}`], dir),
+      this.git(['rev-parse', '--abbrev-ref', 'HEAD'], dir),
+      this.git(['status', '--porcelain'], dir),
+    ]);
+    if (currentBranch !== branch || dirty || localHead !== memory.checkpointHead || remoteHead !== memory.checkpointHead) {
+      throw new UserFacing('Factory found a changed checkpoint branch, so it did not reuse or regenerate the implementation. Inspect the branch before retrying.');
+    }
+
+    const checks = this.checksFor(app, dir);
+    if (checks.length) {
+      this.step('Running the same checks as GitHub');
+      await this.prepareChecks(checks, dir);
+      const checkResult = await this.runChecks(checks, dir);
+      if (!checkResult.ok) throw new UserFacing(`The verified checkpoint still fails \`${checkResult.command}\`; Factory did not start a CI repair or regenerate implementation.`);
+    }
+    const base = app.branch || 'main';
+    const mergeBase = await this.git(['merge-base', `origin/${base}`, 'HEAD'], dir);
+    const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
+    const review = reviewInput(await this.git(['diff', '--no-ext-diff', '--unified=3', `${mergeBase}..HEAD`], dir));
+    this.remember(app.repo, issue.number, { changedFiles, checkpointHead: localHead, reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
+    const gate = reviewGate({ changedFiles, head: localHead, reviewedHead: null, incomplete: !review.complete });
+    if (settings.requireDiffReview && gate.required && review.complete && engine.canDraft) {
+      this.step(`${engine.name} is reviewing the diff`);
+      const reviewed = await this.runTrackedEngine(app, issue, { engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines, workDir: path.join(this.dataDir, 'runs'), model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review');
+      if (reviewed.ok && cleanReview(reviewed.text)) this.remember(app.repo, issue.number, { reviewedSha: localHead, reviewVerdict: 'clean', reviewOutcome: tail(reviewed.text, 20) });
+      else if (reviewed.ok) this.remember(app.repo, issue.number, { reviewVerdict: 'concerns', reviewOutcome: tail(reviewed.text, 20), blockedReason: 'Diff review did not explicitly report clean; auto-merge remains blocked' });
+      else this.remember(app.repo, issue.number, { blockedReason: 'Read-only diff review did not complete; auto-merge remains blocked' });
+    }
+    this.step('Opening a pull request');
+    const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks });
+    this.remember(app.repo, issue.number, { pr: pr.number, claimed: false, blockedReason: null });
+    await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
+    this.note(`PR #${pr.number} opened for #${issue.number}`);
+    this.emit('pr', { app, issue, pr });
+    return pr;
+  }
+
   async runTrackedEngine(app, issue, engineOpts, prompt, stage) {
     if (this.getConfig().settings.fixerPaused) throw new UserFacing('Factory is paused; it did not start a paid engine job.');
     const history = this.ledger.ticket(app.repo, issue.number);
@@ -778,7 +830,7 @@ class Fixer extends EventEmitter {
     const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId });
     this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(res.stderr || res.error), durationMs: res.durationMs });
     const error = res.stderr || res.error || res.text;
-    if (!res.ok && /rate limit|too many requests|quota/i.test(error || '')) {
+    if (!res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error || '')) {
       const until = Date.now() + 5 * 60 * 1000;
       setProviderCooldown(this.dataDir, engineOpts.engineId, until);
       this.remember(app.repo, issue.number, { cooldownUntil: until, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });

@@ -42,7 +42,10 @@ class UsageLedger {
   }
   ticket(repo, issue) {
     const runs = this.data.runs.filter((r) => r.repo === repo && r.issue === Number(issue));
-    const paidRuns = runs.filter((r) => r.stage !== 'outcome');
+    // Keep every invocation as raw evidence, but do not charge a call that
+    // demonstrably did no work. Unknown failures remain chargeable: absence
+    // of a usage report must never be treated as a free call.
+    const paidRuns = runs.filter((r) => r.stage !== 'outcome' && !unpaidFailure(r));
     const total = (key) => { const values = runs.map((r) => r[key]).filter(Number.isFinite); return values.length ? values.reduce((a, b) => a + b, 0) : null; };
     const stageAttempts = {};
     for (const run of paidRuns) stageAttempts[run.stage] = (stageAttempts[run.stage] || 0) + 1;
@@ -63,6 +66,18 @@ class UsageLedger {
     return this.data.runs.filter((r) => r.stage === 'outcome'
       && (!repo || r.repo === repo) && (!engine || r.engine === engine) && (!taskClass || r.reason === taskClass));
   }
+}
+
+function unpaidFailure(run) {
+  if (run.outcome !== 'failed') return false;
+  const usage = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+  const noPositiveCache = (!Number.isFinite(run.cacheReadTokens) || run.cacheReadTokens <= 0)
+    && (!Number.isFinite(run.cacheWriteTokens) || run.cacheWriteTokens <= 0);
+  const explicitZeroWork = Number.isFinite(run.inputTokens) && run.inputTokens === 0
+    && Number.isFinite(run.outputTokens) && run.outputTokens === 0 && noPositiveCache;
+  const noUsage = usage.every((key) => !Number.isFinite(run[key]));
+  const quotaDenied = /rate.limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(String(run.reason || ''));
+  return explicitZeroWork || (quotaDenied && noUsage);
 }
 
 // This is deliberately based on persisted observations only. An absent usage

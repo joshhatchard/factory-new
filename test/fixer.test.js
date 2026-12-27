@@ -201,6 +201,56 @@ test('provider quota requeues after a durable cooldown instead of needs help', a
   assert.match(s.fixer.memory['josh/app#7'].blockedReason, /cooldown/i);
 });
 
+test('a real Claude five-hour limit requeues once behind its cooldown without spending an attempt', async () => {
+  const s = setup({ engine: () => ({ ok: false, stderr: 'Claude has reached its five-hour usage limit; your limit resets later.', text: '', usage: {} }) });
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  assert.ok(s.fixer.memory['josh/app#7'].cooldownUntil > Date.now());
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 1, 'the persisted cooldown prevents a retry loop');
+});
+
+test('requeue after a post-push spend block resumes the verified checkpoint without another fix', async () => {
+  const s = setup({ engine: (o) => {
+    if (o.mode === 'draft') return { ok: true, text: 'REVIEW: clean', usage: {} };
+    fs.writeFileSync(path.join(o.cwd, 'checkpoint.txt'), 'ready');
+    return { ok: true, text: 'done', usage: { sessionId: '11111111-1111-1111-1111-111111111111' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 1;
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.ok(s.fixer.memory['josh/app#7'].checkpointHead);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1);
+  s.cfg.settings.ticketAttemptLimit = 3;
+  await s.fixer.work(s.cfg.apps[0], s.issues[7]);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1, 'does not regenerate implementation');
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'draft').length, 1, 'reviews the checkpoint exactly once');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+});
+
+test('a changed checkpoint branch fails closed without regenerating implementation', async () => {
+  const s = setup({ engine: (o) => {
+    if (o.mode === 'draft') return { ok: true, text: 'REVIEW: clean', usage: {} };
+    fs.writeFileSync(path.join(o.cwd, 'checkpoint.txt'), 'ready');
+    return { ok: true, text: 'done', usage: { sessionId: '22222222-2222-2222-2222-222222222222' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 1;
+  await s.fixer.tick();
+  sh(s.repos.cloud, 'fetch', 'origin', 'factory/issue-7');
+  sh(s.repos.cloud, 'checkout', '-qB', 'factory/issue-7', 'origin/factory/issue-7');
+  fs.writeFileSync(path.join(s.repos.cloud, 'other.txt'), 'changed elsewhere');
+  sh(s.repos.cloud, 'add', '-A'); sh(s.repos.cloud, 'commit', '-qm', 'external checkpoint change'); sh(s.repos.cloud, 'push', '-q', 'origin', 'HEAD:factory/issue-7');
+  s.cfg.settings.ticketAttemptLimit = 3;
+  await s.fixer.work(s.cfg.apps[0], s.issues[7]);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'draft').length, 0);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /changed checkpoint branch/i);
+});
+
 test('repeated persisted failure fingerprints stop another paid invocation', async () => {
   const s = setup();
   s.fixer.remember('josh/app', 7, { failureFingerprints: { 'engine-failed:broken output': 2 } });
