@@ -29,6 +29,9 @@ fi
 echo "→ Installing dependencies"
 npm install --no-audit --no-fund
 
+echo "→ Building the windows"
+npm run ui:build
+
 echo "→ Building Factory.app"
 rm -rf dist
 npx electron-builder --mac dir --publish never
@@ -53,6 +56,7 @@ echo "$COMMIT" > "$DEST/Contents/Resources/$STAMP_NAME"
 # Recording by the app's signature, so keep that signature the same across
 # updates: use a fixed signing certificate if there is one, otherwise a local
 # signature that identifies the app by its bundle id.
+xattr -cr "$DEST" || true
 IDENTITY="${FACTORY_SIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" && -z "${FACTORY_NO_CERT:-}" ]]; then
   bash scripts/signing-cert.sh || echo "  (Could not create the signing certificate; using a local signature instead.)"
@@ -75,8 +79,6 @@ if [[ -z "$IDENTITY" ]]; then
   # Re-sign the outer app so its identity is the bundle id, not this build's hash.
   codesign --force --sign - -r="=designated => identifier \"$APP_ID\"" "$DEST" >/dev/null 2>&1 || true
 fi
-xattr -cr "$DEST" || true
-
 echo "→ Opening Factory"
 open "$DEST"
 echo "Done. Look for the diamond in your menu bar."
