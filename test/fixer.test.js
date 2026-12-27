@@ -155,18 +155,19 @@ test('auto-merge merges only when on and checks pass', async () => {
   assert.ok(s.gh.calls.some((c) => c[0] === 'merge' && c[1] === prNumber));
 });
 
-test('conflicts go to needs help once with a plain reason', async () => {
+test('a conflict is redone once on the new main, then needs help', async () => {
   const s = setup();
   s.gh.pulls[5] = { number: 5, state: 'open', mergeable: false, head: { sha: 'x' } };
   s.gh.pulls.checks = 'success';
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'redo');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict', 'same commit is not handled twice');
+  s.gh.pulls[5].head.sha = 'y'; // the redo still conflicts
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
   assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
   assert.match(s.gh.calls.filter((c) => c[0] === 'comment').pop()[2], /Try again/);
-  const comments = s.gh.calls.filter((c) => c[0] === 'comment').length;
-  assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'conflict');
-  assert.equal(s.gh.calls.filter((c) => c[0] === 'comment').length, comments, 'no second comment for the same commit');
   s.gh.pulls[5].mergeable = null;
-  s.gh.pulls[5].head.sha = 'y';
+  s.gh.pulls[5].head.sha = 'z';
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'waiting');
 });
 
@@ -188,6 +189,7 @@ test('failed GitHub checks get one engine fix on the same branch, then needs hel
   s.gh.pulls.checks = 'failure';
 
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], pr), 'retrying');
+  await s.fixer.drain();
   const ciRun = s.engineRuns[s.engineRuns.length - 1];
   assert.match(ciRun.prompt, /GitHub's checks failed/);
   assert.match(ciRun.prompt, /Expected: <= 386/);
@@ -254,4 +256,60 @@ test('needsPlaywright spots e2e scripts', () => {
   assert.equal(needsPlaywright(['npm run test:e2e'], { scripts: { 'test:e2e': 'playwright test' } }), true);
   assert.equal(needsPlaywright(['npm test'], { scripts: { test: 'vitest' } }), false);
   assert.equal(needsPlaywright(['npx playwright test x'], null), true);
+});
+
+test('two tickets run side by side in separate copies of the repo', async () => {
+  let active = 0;
+  let peak = 0;
+  const s = setup({
+    engine: async (o) => {
+      active++; peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 150));
+      fs.writeFileSync(path.join(o.cwd, `t${o.issue}.txt`), '1');
+      active--;
+      return { ok: true, text: `PR_TITLE: Ticket ${o.issue}\nSUMMARY:\n- done` };
+    },
+  });
+  s.issues[8] = { number: 8, title: 'Second', body: 'b', labels: [{ name: 'factory' }, { name: 'factory:approved' }] };
+  s.cfg.settings.parallelTickets = 2;
+  await s.fixer.tick();
+  assert.equal(peak, 2);
+  const dirs = s.engineRuns.map((r) => r.cwd);
+  assert.notEqual(dirs[0], dirs[1]);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+  assert.equal(labels.stateOf(s.issues[8].labels), 'prOpen');
+});
+
+test('npm install is skipped when dependencies have not changed', async () => {
+  const s = setup();
+  const installs = [];
+  s.fixer.shell = async (cmd, opts) => { if (cmd.startsWith('npm install')) { installs.push(cmd); fs.mkdirSync(path.join(opts.cwd, 'node_modules'), { recursive: true }); } return { code: 0, stdout: '', stderr: '' }; };
+  const dir = await s.fixer.prepareWorkspace(s.cfg.apps[0], 'b1');
+  assert.equal(await s.fixer.installIfNeeded(dir), true);
+  assert.equal(await s.fixer.installIfNeeded(dir), false);
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"app","version":"2"}');
+  assert.equal(await s.fixer.installIfNeeded(dir), true);
+  assert.equal(installs.length, 2);
+});
+
+test('small tickets use the fast model and the project brief goes in the prompt', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'm.txt'), '1'); return { ok: true, text: '' }; } });
+  s.cfg.settings.fastModel = 'sonnet';
+  s.issues[7].labels.push({ name: 'size:small' });
+  s.fixer.briefs = { generate: async () => '## Map\n- src/canvas: the canvas' };
+  await s.fixer.tick();
+  assert.equal(s.engineRuns[0].model, 'sonnet');
+  assert.match(s.engineRuns[0].prompt, /Project brief[\s\S]*src\/canvas: the canvas/);
+});
+
+test('slow checks are left to GitHub unless full local checks are on', () => {
+  const s = setup();
+  const dir = tmpdir();
+  fs.mkdirSync(path.join(dir, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.github', 'workflows', 'ci.yml'), 'jobs:\n  a:\n    steps:\n      - run: npm run lint\n      - run: npm test\n      - run: npm run build\n      - run: npm run test:e2e\n');
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { lint: 'eslint', test: 'vitest', build: 'vite build', 'test:e2e': 'playwright test' } }));
+  const app = { ...s.cfg.apps[0], checkCommand: '' };
+  assert.deepEqual(s.fixer.checksFor(app, dir), ['npm run lint', 'npm test']);
+  s.cfg.settings.fullLocalChecks = true;
+  assert.deepEqual(s.fixer.checksFor(app, dir), ['npm run lint', 'npm test', 'npm run build', 'npm run test:e2e']);
 });

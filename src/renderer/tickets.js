@@ -8,7 +8,7 @@
 
   const STATE_LABEL = {
     new: ['New', ''], drafting: ['Writing up', ''], draft: ['Needs approval', 'warn'], approved: ['Queued', 'accent'],
-    working: ['Engine working', 'accent'], prOpen: ['PR open', 'ok'], needsHelp: ['Needs help', 'bad'],
+    working: ['Engine working', 'accent'], prOpen: ['PR open', 'ok'], needsHelp: ['Needs help', 'bad'], split: ['Split up', ''],
   };
 
   factory.invoke('engines:list').then((l) => { engineList = l; render(factoryUI.getState()); }).catch(() => {});
@@ -25,6 +25,11 @@
     return parts
       .map((p, i) => (i % 2 ? `<pre>${esc(p.replace(/^\n|\n$/g, ''))}</pre>` : esc(p).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>')))
       .join('');
+  }
+
+  function size(t) {
+    const l = (t.labels || []).find((x) => x.startsWith('size:'));
+    return l ? `<span class="pill">${esc(l.slice(5))}</span>` : '';
   }
 
   function ticketRow(t) {
@@ -49,7 +54,7 @@
     actions.push('<button class="btn" data-act="open">GitHub</button>');
     actions.push('<button class="btn danger" data-act="close" title="Close without fixing">Close</button>');
     return `<div class="card" data-n="${t.number}">
-      <div class="row"><span class="muted">#${t.number}</span><b class="grow">${esc(t.title)}</b><span class="pill ${cls}">${label}</span></div>
+      <div class="row"><span class="muted">#${t.number}</span><b class="grow">${esc(t.title)}</b>${size(t)}<span class="pill ${cls}">${label}</span></div>
       ${t.state === 'needsHelp' && t.reason ? `<div class="help"><b>Why it stopped</b><div>${formatReason(t.reason)}</div></div>` : ''}
       <div class="row"><select data-act="engine">${engineOptions}</select><span class="grow"></span>${actions.join('')}</div>
     </div>`;
@@ -61,12 +66,13 @@
     const mode = `<span class="pill ${s.autoApprove ? 'accent' : ''}">Auto-approve ${s.autoApprove ? 'on' : 'off'}</span>
       <span class="pill ${s.autoMerge ? 'accent' : ''}">Auto-merge ${s.autoMerge ? 'on' : 'off'}</span>
       ${s.fixerPaused ? '<span class="pill warn">Fixing paused</span>' : ''}`;
-    const cur = fixer.current;
-    const line = cur
-      ? `<b>${esc(cur.engine)}</b> on #${cur.number} ${cur.appId === forApp ? '' : '(another app)'}: ${esc(cur.step)}`
+    const jobs = fixer.jobs || (fixer.current ? [fixer.current] : []);
+    const cur = jobs[0];
+    const line = jobs.length
+      ? jobs.map((j) => `<div><b>${esc(j.engine)}</b> on #${j.number}${j.appId === forApp ? '' : ' (another app)'}: ${esc(j.step)}</div>`).join('')
       : '<span class="muted">No engine running</span>';
     const log = (fixer.log || []).slice(-12).map((l) => esc(l.line)).join('\n');
-    return `<div class="card"><div class="row">${line}<span class="grow"></span>${mode}</div>
+    return `<div class="card"><div class="row"><div>${line}</div><span class="grow"></span>${mode}</div>
       ${cur || fixer.lastError ? `<details><summary class="muted">Engine log</summary><div class="logs" style="min-height:0;max-height:220px">${log}</div></details>` : ''}</div>`;
   }
 

@@ -12,6 +12,9 @@ const DEFAULT_SETTINGS = {
   fixerPaused: false,
   openAtLogin: false,
   showInDock: false,
+  parallelTickets: 2,
+  fullLocalChecks: false,
+  fastModel: 'sonnet',
   customEngines: [],
 };
 

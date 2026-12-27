@@ -82,6 +82,14 @@ Each engine runs with your own login and plan. The factory never sees or stores 
 
 Engines work in their own copy of the repo (in the factory's data folder), never in your app folder. For each ticket: new branch `factory/issue-<n>`, run the engine, then run the same checks the repo's GitHub Actions run (read from `.github/workflows`, skipping jobs marked `continue-on-error`; otherwise `npm test` / `npm run lint` / `npm run typecheck`). It runs `npm run format` first when CI checks formatting, and installs Playwright's browser once when there are e2e tests. One retry if checks fail, then push and open a PR with a short title and summary that says `Fixes #<n>`. If something goes wrong the ticket gets a `factory:needs-help` label and a comment saying why; **Try again** on the Tickets tab re-queues it.
 
+### Speed
+
+- **Project brief:** the first time an engine works on an app, Factory has it write a short map of the codebase (stack, commands, where things live). Every later ticket starts with that map, and it's refreshed after merges (at most hourly). Briefs live in Factory's data folder under `briefs/`.
+- **Planner:** when a ticket is written up it gets a size (`size:small`, `size:medium`, `size:large`). Large tickets that split cleanly become 2 to 4 smaller tickets (the original is labelled `factory:split`). Small tickets use a faster Claude model (Settings > Speed, default `sonnet`).
+- **Parallel:** up to 2 tickets are worked on at once by default (Settings > Speed), each in its own copy of the repo. If two fixes clash, the second is redone on top of the first automatically.
+- **No needless installs:** `npm install` only runs when `package.json` or the lockfile changed.
+- **Fast local checks:** builds and screen (e2e) tests are left to GitHub by default. If they fail there, Factory has the engine fix it once. Turn on "Run slow checks" in Settings > Speed to run everything locally first.
+
 ### Tickets any tool can pick up
 
 Tickets are ordinary GitHub Issues. The state is in labels, so a cloud agent or another tool can work the same queue:

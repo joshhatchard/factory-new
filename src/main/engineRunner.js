@@ -22,7 +22,7 @@ async function runEngine(opts) {
   const inv = engines.invocation(
     opts.engineId,
     opts.mode,
-    { promptFile, outputFile, screenshot: opts.screenshot, addDirs: opts.addDirs || [], issue: opts.issue, repo: opts.repo },
+    { promptFile, outputFile, screenshot: opts.screenshot, addDirs: opts.addDirs || [], issue: opts.issue, repo: opts.repo, model: opts.model },
     opts.customEngines,
   );
   if (!inv) return { ok: false, code: -1, text: '', error: `Engine "${opts.engineId}" can't ${opts.mode}` };

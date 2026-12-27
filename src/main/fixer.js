@@ -2,6 +2,8 @@
 // separate working clone, runs checks, opens a PR, and (if Auto-merge is on)
 // merges it once checks pass.
 const { EventEmitter } = require('node:events');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const labels = require('./labels');
@@ -24,6 +26,9 @@ function detectChecks(pkg) {
 // same way before a PR is opened. Single-line `run:` steps only.
 const CI_CHECK = /^(npm test|npm run [\w:.-]+|npx playwright test( [\w./:-]+)*)$/;
 const NOT_CHECKS = /^npm run (dev|start|local|preview|release|publish|deploy|dist|package)\b/;
+// Slow checks left to GitHub unless "Full local checks" is on; Factory fixes
+// GitHub failures itself once, so this trades a little risk for a lot of speed.
+const SLOW_CHECK = /playwright|e2e|\bbuild\b|build:/;
 
 function checksFromWorkflows(dir) {
   const wfDir = path.join(dir, '.github', 'workflows');
@@ -68,10 +73,11 @@ function tail(text, lines = 60) {
   return String(text || '').trim().split('\n').slice(-lines).join('\n');
 }
 
-function fixPrompt({ issue, screenshot, checks }) {
+function fixPrompt({ issue, screenshot, checks, brief }) {
   return [
     `Fix GitHub issue #${issue.number} in this repository.`,
     '',
+    brief ? `Project brief (a map of this codebase written earlier; trust the code if they disagree):\n\n${brief}\n` : '',
     `Title: ${issue.title}`,
     '',
     issue.body || '',
@@ -112,11 +118,14 @@ class Fixer extends EventEmitter {
     ghCli = (args, opts) => runFile('gh', args, opts),
     runEngineFn = runEngine,
     installed = null,
+    briefs = null,
   }) {
     super();
-    Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn });
+    Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs });
     this.installed = installed; // async () => {engineId: bool}
-    this.current = null; // {appId, number, title, engine, step}
+    this.jobs = new Map(); // `${repo}#${n}` -> {appId, number, title, engine, step, slot}
+    this.inflight = new Set(); // promises of running jobs
+    this.als = new AsyncLocalStorage();
     this.log = [];
     this.lastError = null;
     this.timer = null;
@@ -146,14 +155,44 @@ class Fixer extends EventEmitter {
     this.emit('log', entry);
   }
 
+  // The first running job (kept for the menu and older callers).
+  get current() {
+    return this.jobs.values().next().value || null;
+  }
+
   step(s) {
-    if (this.current) this.current.step = s;
-    this.note(`· ${s}`);
+    const job = this.als.getStore();
+    if (job) job.step = s;
+    this.note(job ? `· #${job.number}: ${s}` : `· ${s}`);
     this.emit('change');
   }
 
-  workspace(app) {
-    return path.join(this.dataDir, 'workspaces', app.repo.replace('/', '__'));
+  parallel() {
+    const n = Number(this.getConfig().settings.parallelTickets);
+    return Number.isFinite(n) ? Math.min(4, Math.max(1, Math.round(n))) : 2;
+  }
+
+  // Each job gets its own copy of the repo, so tickets can run side by side.
+  workspace(app, slot = 0) {
+    return path.join(this.dataDir, 'workspaces', `${app.repo.replace('/', '__')}${slot ? `__${slot}` : ''}`);
+  }
+
+  freeSlot(app) {
+    const used = new Set([...this.jobs.values()].filter((j) => j.appId === app.id).map((j) => j.slot));
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    return slot;
+  }
+
+  // Start a job without waiting for it; drain() waits for all of them.
+  launch(app, issue, opts = {}) {
+    const p = this.work(app, issue, opts).finally(() => this.inflight.delete(p));
+    this.inflight.add(p);
+    return p;
+  }
+
+  async drain() {
+    while (this.inflight.size) await Promise.all([...this.inflight]);
   }
 
   async git(args, cwd) {
@@ -162,8 +201,8 @@ class Fixer extends EventEmitter {
     return r.stdout.trim();
   }
 
-  async prepareWorkspace(app, branch, { fromBranch = null } = {}) {
-    const dir = this.workspace(app);
+  async prepareWorkspace(app, branch, { fromBranch = null, slot = 0 } = {}) {
+    const dir = this.workspace(app, slot);
     if (!fs.existsSync(path.join(dir, '.git'))) {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
       const r = await this.ghCli(['repo', 'clone', app.repo, dir], { timeoutMs: 15 * 60 * 1000 });
@@ -189,7 +228,14 @@ class Fixer extends EventEmitter {
   checksFor(app, dir) {
     if (app.checkCommand) return [app.checkCommand];
     const fromCi = checksFromWorkflows(dir);
-    return fromCi.length ? fromCi : detectChecks(this.readPkg(dir));
+    const all = fromCi.length ? fromCi : detectChecks(this.readPkg(dir));
+    if (this.getConfig().settings.fullLocalChecks) return all;
+    const pkg = this.readPkg(dir);
+    const scripts = (pkg && pkg.scripts) || {};
+    return all.filter((c) => {
+      const script = scripts[(c.match(/^npm run ([\w:.-]+)/) || [])[1]] || '';
+      return !SLOW_CHECK.test(c) && !/playwright/.test(script);
+    });
   }
 
   // Runs the formatter and browser setup the checks depend on.
@@ -226,8 +272,9 @@ class Fixer extends EventEmitter {
     if (message) await this.gh.comment(app.repo, number, message);
   }
 
-  // Find the oldest approved ticket across all apps.
-  async nextTicket() {
+  // The oldest approved tickets across all apps that aren't already running.
+  async nextTickets(limit = 1) {
+    const found = [];
     for (const app of this.getConfig().apps) {
       if (!app.repo) continue;
       let items;
@@ -237,10 +284,14 @@ class Fixer extends EventEmitter {
         this.lastError = err.message;
         continue;
       }
-      items.sort((a, b) => a.number - b.number);
-      if (items.length) return { app, issue: items[0] };
+      for (const issue of items) if (!this.jobs.has(`${app.repo}#${issue.number}`)) found.push({ app, issue });
     }
-    return null;
+    found.sort((a, b) => a.issue.number - b.issue.number);
+    return found.slice(0, limit);
+  }
+
+  async nextTicket() {
+    return (await this.nextTickets(1))[0] || null;
   }
 
   // opts.ciFailure: text of failed GitHub checks on this ticket's open PR;
@@ -250,8 +301,15 @@ class Fixer extends EventEmitter {
     const settings = this.getConfig().settings;
     const engineId = this.engineFor(app, issue);
     const engine = engines.find(engineId, settings.customEngines);
-    this.current = { appId: app.id, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting' };
+    const key = `${app.repo}#${issue.number}`;
+    if (this.jobs.has(key)) return null;
+    const job = { appId: app.id, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app) };
+    this.jobs.set(key, job);
     this.emit('change');
+    return this.als.run(job, () => this.workInner(app, issue, opts, { ciFailure, settings, engineId, engine, job, key }));
+  }
+
+  async workInner(app, issue, opts, { ciFailure, settings, engineId, engine, job, key }) {
     const branch = branchFor(issue.number);
     this.remember(app.repo, issue.number, { claimed: true, branch });
 
@@ -271,25 +329,26 @@ class Fixer extends EventEmitter {
       );
 
       this.step('Preparing a clean copy of the repo');
-      const dir = await this.prepareWorkspace(app, branch, { fromBranch: ciFailure ? branch : null });
-      if (fs.existsSync(path.join(dir, 'package.json'))) {
-        this.step('Installing dependencies');
-        const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, timeoutMs: 20 * 60 * 1000 });
-        if (r.code !== 0) throw new UserFacing(`npm install failed in the factory's copy:\n\n\`\`\`\n${tail(r.stderr || r.stdout, 30)}\n\`\`\``);
-      }
+      const dir = await this.prepareWorkspace(app, branch, { fromBranch: ciFailure ? branch : null, slot: job.slot });
+      await this.installIfNeeded(dir);
 
       const checks = this.checksFor(app, dir);
+      const brief = this.briefs ? await this.briefs.generate(app, { engineId, customEngines: settings.customEngines, cwd: dir }).catch(() => null) : null;
+      const size = labels.sizeOf(issue.labels);
+      // Small tickets go to a faster Claude model; other engines keep their default.
+      const model = size === 'small' && engineId === 'claude' ? settings.fastModel || null : null;
+      if (model) this.note(`Small ticket: using the faster model "${model}"`);
       const shot = this.tickets?.localScreenshot(issue) || null;
       const shotRef = shot ? engines.screenshotRef(engineId, shot) : null;
       const engineOpts = {
         engineId, mode: 'fix', cwd: dir, screenshot: shot, addDirs: shot ? [path.dirname(shot)] : [],
         customEngines: settings.customEngines, issue: issue.number, repo: app.repo,
-        workDir: path.join(this.dataDir, 'runs'), onLine: (l) => this.note(l),
+        workDir: path.join(this.dataDir, 'runs'), onLine: (l) => this.note(l), model,
       };
 
       const basePrompt = ciFailure
-        ? `${fixPrompt({ issue, screenshot: shotRef, checks })}\n\nYour earlier change for this issue is already on this branch, but GitHub's checks failed on the pull request:\n\n${ciFailure}\n\nFix what makes these checks fail. Keep the change for the issue.`
-        : fixPrompt({ issue, screenshot: shotRef, checks });
+        ? `${fixPrompt({ issue, screenshot: shotRef, checks, brief })}\n\nYour earlier change for this issue is already on this branch, but GitHub's checks failed on the pull request:\n\n${ciFailure}\n\nFix what makes these checks fail. Keep the change for the issue.`
+        : fixPrompt({ issue, screenshot: shotRef, checks, brief });
       this.step(ciFailure ? `${engine.name} is fixing the failed GitHub checks` : `${engine.name} is fixing it`);
       let res = await this.runEngineFn({ ...engineOpts, prompt: basePrompt });
       if (!res.ok) throw new UserFacing(`${engine.name} stopped with an error:\n\n\`\`\`\n${tail(res.stderr || res.text || res.error, 30)}\n\`\`\``);
@@ -351,10 +410,32 @@ class Fixer extends EventEmitter {
       try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
       return null;
     } finally {
-      this.current = null;
+      this.jobs.delete(key);
       this.emit('change');
       this.tickets?.refresh(app.id);
     }
+  }
+
+  // npm install only when package.json or the lockfile changed since last time.
+  async installIfNeeded(dir) {
+    if (!fs.existsSync(path.join(dir, 'package.json'))) return false;
+    const hash = crypto.createHash('sha1');
+    for (const f of ['package.json', 'package-lock.json', 'npm-shrinkwrap.json']) {
+      const p = path.join(dir, f);
+      if (fs.existsSync(p)) hash.update(fs.readFileSync(p));
+    }
+    const digest = hash.digest('hex');
+    const stamp = path.join(dir, '.git', 'factory-install-hash');
+    const have = fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8').trim() : '';
+    if (have === digest && fs.existsSync(path.join(dir, 'node_modules'))) {
+      this.note('Dependencies unchanged, skipping npm install');
+      return false;
+    }
+    this.step('Installing dependencies');
+    const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, timeoutMs: 20 * 60 * 1000 });
+    if (r.code !== 0) throw new UserFacing(`npm install failed in the factory's copy:\n\n\`\`\`\n${tail(r.stderr || r.stdout, 30)}\n\`\`\``);
+    fs.writeFileSync(stamp, digest);
+    return true;
   }
 
   async openPull(app, issue, branch, { engine, summary, checks }) {
@@ -414,11 +495,11 @@ class Fixer extends EventEmitter {
     if (checks === 'failure') {
       if (mem.handledSha === sha) return 'failed';
       const retries = mem.ciRetries || 0;
-      if (retries < 1 && !settings.fixerPaused && !this.current) {
+      if (retries < 1 && !settings.fixerPaused && this.jobs.size < this.parallel() && !this.jobs.has(key)) {
         const failure = await this.describeFailures(app, sha);
         this.remember(app.repo, issue.number, { ciRetries: retries + 1, handledSha: sha });
         this.note(`GitHub checks failed on PR #${prNumber}; asking the engine to fix them`);
-        await this.work(app, issue, { ciFailure: failure, prNumber });
+        this.launch(app, issue, { ciFailure: failure, prNumber });
         return 'retrying';
       }
       if (retries < 1) return 'waiting'; // engine busy or paused; try on a later round
@@ -436,6 +517,12 @@ class Fixer extends EventEmitter {
     if (pr.mergeable === null) return 'waiting'; // GitHub is still working it out
     if (pr.mergeable === false) {
       if (mem.handledSha === sha) return 'conflict';
+      // Usually another factory fix merged first. Redo this one on the new main, once.
+      if ((mem.conflictRetries || 0) < 1) {
+        this.remember(app.repo, issue.number, { handledSha: sha, conflictRetries: (mem.conflictRetries || 0) + 1, ciRetries: 0 });
+        await this.setState(app, issue.number, 'approved', `PR #${prNumber} clashes with newer changes on main, so Factory is redoing the fix on top of them.`);
+        return 'redo';
+      }
       this.remember(app.repo, issue.number, { handledSha: sha });
       await this.setState(
         app,
@@ -482,23 +569,27 @@ class Fixer extends EventEmitter {
     }
   }
 
+  // Starts new jobs up to the parallel limit, then waits for what it started.
   async tick() {
-    if (this.ticking) return;
-    this.ticking = true;
+    if (this.choosing) return;
+    this.choosing = true;
+    const started = [];
     try {
       await this.mergeTick();
-      if (this.getConfig().settings.fixerPaused || this.current) return;
-      const next = await this.nextTicket();
-      if (next) await this.work(next.app, next.issue);
+      if (!this.getConfig().settings.fixerPaused) {
+        const free = this.parallel() - this.jobs.size;
+        if (free > 0) for (const { app, issue } of await this.nextTickets(free)) started.push(this.launch(app, issue));
+      }
     } finally {
-      this.ticking = false;
+      this.choosing = false;
     }
+    await this.drain();
   }
 
   start(intervalMs = 30000) {
     this.stop();
-    const loop = async () => {
-      await this.tick().catch((err) => this.note(`Fix loop error: ${err.message}`));
+    const loop = () => {
+      this.tick().catch((err) => this.note(`Fix loop error: ${err.message}`));
       this.timer = setTimeout(loop, intervalMs);
     };
     this.releaseStaleClaims().finally(() => (this.timer = setTimeout(loop, 3000)));
@@ -510,7 +601,7 @@ class Fixer extends EventEmitter {
   }
 
   state() {
-    return { fixer: { current: this.current, lastError: this.lastError, log: this.log.slice(-200) } };
+    return { fixer: { current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200) } };
   }
 }
 
