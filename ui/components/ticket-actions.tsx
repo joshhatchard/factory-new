@@ -1,0 +1,102 @@
+// The buttons under "What's happening". Ticket fixes (run again, fix again,
+// merge anyway) answer with { error }, which is shown right here.
+import { useState } from 'react';
+import { CallButton } from '@/components/call-button';
+import { Markdown } from '@/components/markdown';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import { Spinner } from '@/components/ui/spinner';
+import { Textarea } from '@/components/ui/textarea';
+import { errorText, once, useCall } from '@/lib/calls';
+import { factory } from '@/lib/factory';
+import type { ActionId, TicketView } from '@/lib/ticket-view';
+
+export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
+  view: TicketView;
+  appId: string;
+  checkpointHead?: string;
+  onOpenSettings: () => void;
+}) {
+  const key = `${appId}#${view.number}`;
+  const [error, setError] = useState('');
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [note, setNote] = useState('');
+  // Shared by the three fixes, so only one can run for a ticket at a time.
+  const [fixing] = useCall(`fix:${key}`);
+
+  async function fix(channel: string, ...args: unknown[]) {
+    setError('');
+    await once(`fix:${key}`, async () => {
+      try {
+        const result = await factory().invoke<{ ok?: boolean; error?: string }>(channel, appId, view.number, ...args);
+        if (result.error) return setError(result.error);
+        setNoteOpen(false);
+        setNote('');
+      } catch (err) {
+        setError(errorText(err));
+      }
+    });
+  }
+
+  function button(id: ActionId, label: string, primary: boolean) {
+    const variant = primary ? 'default' : 'outline';
+    const common = { variant, size: 'sm' } as const;
+    switch (id) {
+      case 'approve':
+        return <CallButton key={id} {...common} callKey={`approve:${key}`} call={() => factory().invoke('tickets:approve', appId, view.number)}>{label}</CallButton>;
+      case 'resume':
+        return <CallButton key={id} {...common} callKey="setting:fixerPaused" call={() => factory().setSetting('fixerPaused', false)}>{label}</CallButton>;
+      case 'open-pr':
+        return <Button key={id} {...common} onClick={() => view.prUrl && factory().openUrl(view.prUrl)}>{label}</Button>;
+      case 'open-settings':
+        return <Button key={id} {...common} onClick={onOpenSettings}>{label}</Button>;
+      case 'run-again':
+        return <Button key={id} {...common} disabled={fixing} onClick={() => fix('fixer:run-again')}>{fixing && <Spinner />}{label}</Button>;
+      case 'fix-again':
+        return <Button key={id} {...common} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
+      case 'merge-anyway':
+        return (
+          <AlertDialog key={id}>
+            <AlertDialogTrigger asChild>
+              <Button variant={variant} size="sm" disabled={fixing}>{label}</Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
+              <AlertDialogHeader>
+                <AlertDialogTitle>Merge #{view.number} anyway?</AlertDialogTitle>
+                <AlertDialogDescription>GitHub checks must still pass. You are accepting these concerns.</AlertDialogDescription>
+              </AlertDialogHeader>
+              <div className="max-h-64 overflow-auto">
+                <Markdown text={view.notes || view.detail} />
+              </div>
+              <AlertDialogFooter>
+                <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+                <AlertDialogAction size="sm" onClick={() => fix('fixer:merge-anyway', checkpointHead)}>Merge anyway</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        );
+    }
+  }
+
+  if (!view.actions.length) return null;
+  const canFix = view.actions.some((a) => a.id === 'fix-again');
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        {view.actions.map((a, i) => button(a.id, a.label, i === 0))}
+      </div>
+      {canFix && noteOpen && (
+        <div className="flex flex-col gap-2">
+          <Textarea autoFocus aria-label="Note for the worker" placeholder="Anything to add? Optional" value={note} onChange={(e) => setNote(e.target.value)} />
+          <Button size="sm" className="self-start" disabled={fixing} onClick={() => fix('fixer:fix-again', note)}>
+            {fixing && <Spinner />}Start fixing
+          </Button>
+        </div>
+      )}
+      {error && <p role="alert" className="text-xs text-failed">{error}</p>}
+    </div>
+  );
+}
