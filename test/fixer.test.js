@@ -529,6 +529,62 @@ test('a review repair that fails local checks is not pushed', async () => {
   assert.equal(s.calls.review, 1);
 });
 
+test('Fix again runs another round with the owner note after Factory gave up', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => (calls.review === 2 ? { ok: true, text: '- still broken' } : clean()) });
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  s.cfg.settings.ticketAttemptLimit = 4; // used up: the button gives a fresh allowance
+  s.engineRuns.length = 0;
+  fs.writeFileSync(path.join(s.cwd, 'leftover.txt'), 'x');
+  const app = s.cfg.apps[0];
+  await s.fixer.fixAgain(app, 7, 'Use the shared helper');
+  await assert.rejects(s.fixer.fixAgain(app, 7), /already working/);
+  await s.fixer.drain();
+  // The fake repair writes the same file again, so nothing changed this time.
+  assert.match(s.engineRuns[0].prompt, /still broken[\s\S]*Use the shared helper/);
+  assert.match(sh(s.cwd, 'stash', 'list'), /earlier review repair/);
+  assert.match(s.mem().blockedReason, /made no changes/);
+});
+
+test('Merge anyway accepts concerns only for the commit shown and only with passing checks', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean });
+  const app = s.cfg.apps[0];
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, 'some-older-sha'), /changed since/);
+  s.gh.pulls.checks = 'failure';
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /checks have not passed/);
+  s.gh.pulls.checks = 'pending';
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /still running/);
+  assert.equal(s.merges().length, 0);
+  s.gh.pulls.checks = 'success';
+  await s.fixer.mergeAnyway(app, 7, s.head());
+  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
+  assert.equal(s.mem().outcome, 'merged');
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /no open Factory PR/);
+});
+
+test('Run again gives a capped ticket a fresh allowance and starts it', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'x.txt'), 'x'); return { ok: true, text: 'done' }; } });
+  for (let i = 0; i < 5; i++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', engine: 'claude', outcome: 'failed', usage: {} });
+  setProviderCooldown(s.fixer.dataDir, 'claude', Date.now() + 60_000);
+  assert.equal((await s.fixer.nextTickets(1)).length, 0);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /attempt limit/);
+  await s.fixer.runAgain(s.cfg.apps[0], 7);
+  while (!s.fixer.memory['josh/app#7'].pr) await new Promise((r) => setTimeout(r, 20));
+  await s.fixer.drain();
+  assert.equal(s.engineRuns.length, 1);
+  assert.equal(s.fixer.state().fixer.usage['josh/app#7'].limits.attempts, 10);
+});
+
+test('a GPT usage limit costs no attempts and waits for the stated reset', async () => {
+  const at = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  const stated = at.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const s = setup({ engine: () => ({ ok: false, stderr: '', text: `ERROR: You’ve hit your usage limit. Visit https://example.test or try again at ${stated}.` }) });
+  await s.fixer.tick();
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  const wait = s.fixer.state().fixer.cooldowns.claude - at.getTime();
+  assert.ok(Math.abs(wait) <= 61_000, `off by ${wait}ms`);
+});
+
 test('quitting mid-repair hands the PR to a person instead of leaving it stuck', async () => {
   const s = setup();
   s.fixer.remember('josh/app', 7, { pr: 5, reviewVerdict: 'concerns', reviewRepairStatus: 'running' });

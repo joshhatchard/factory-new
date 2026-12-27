@@ -6,7 +6,7 @@ const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
 const { runEngine, installed } = require('./engineRunner');
-const { UsageLedger, spendGate, capacityGate, providerCooldown, setProviderCooldown } = require('./efficiency');
+const { UsageLedger, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 class TicketService extends EventEmitter {
   constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed }) {
@@ -187,9 +187,11 @@ class TicketService extends EventEmitter {
         model: engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null)) : null,
       });
       const prior = this.ledger.ticket(app.repo, issueNumber);
-      this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : 'intake-failed', durationMs: res.durationMs });
-      if (!res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(res.stderr || res.error || res.text || '')) {
-        setProviderCooldown(this.dataDir, engineId, Date.now() + 5 * 60 * 1000);
+      const error = res.stderr || res.error || res.text || '';
+      const limited = !res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error);
+      this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
+      if (limited) {
+        setProviderCooldown(this.dataDir, engineId, quotaResetAt(error));
         return null;
       }
       const draft = res.ok ? tickets.parseDraft(res.text) : null;

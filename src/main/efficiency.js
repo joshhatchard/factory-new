@@ -103,7 +103,24 @@ function capacityGate(engineId, settings = {}) {
 function providerCooldownFile(dataDir) { return path.join(dataDir, 'provider-cooldowns.json'); }
 function providerCooldown(dataDir, engineId, now = Date.now()) {
   const until = Number(readJson(providerCooldownFile(dataDir), {})[engineId] || 0);
-  return until > now ? { ok: false, until, reason: `${engineId} is cooling down after a provider quota response` } : { ok: true };
+  return until > now ? { ok: false, until, reason: `${engineId} hit its usage limit; Factory retries after ${new Date(until).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` } : { ok: true };
+}
+// When a CLI says when its limit resets, wait until then instead of asking
+// every few minutes. Times are in this Mac's timezone, as both CLIs print them.
+//   "try again at Dec 28th, 2026 12:33 AM"  "try again at 7:30 PM"  "resets 10:20pm"
+function quotaResetAt(text, now = Date.now()) {
+  const fallback = now + 5 * 60 * 1000;
+  const m = String(text || '').match(/(?:try again at|resets?(?:\s+at)?)\s+(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*(?:(\d{4}),?\s*)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])m\b/i);
+  if (!m) return fallback;
+  const at = new Date(now);
+  if (m[1]) at.setFullYear(m[3] ? Number(m[3]) : at.getFullYear(), ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(m[1].toLowerCase()), Number(m[2]));
+  at.setHours((Number(m[4]) % 12) + (m[6].toLowerCase() === 'p' ? 12 : 0), Number(m[5] || 0), 0, 0);
+  const day = 24 * 60 * 60 * 1000;
+  // A bare time that just passed is a stale message; one long past is tomorrow.
+  if (!m[1] && now - at.getTime() > 15 * 60 * 1000) at.setDate(at.getDate() + 1);
+  if (m[1] && !m[3] && now - at.getTime() > day) at.setFullYear(at.getFullYear() + 1);
+  const until = at.getTime() + 60 * 1000;
+  return until > now && until - now <= 8 * day ? until : fallback;
 }
 function setProviderCooldown(dataDir, engineId, until) {
   const file = providerCooldownFile(dataDir); const state = readJson(file, {});
@@ -245,4 +262,4 @@ function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved =
   return { required: true, ok: true };
 }
 
-module.exports = { UsageLedger, parseUsage, scopesOverlap, pathsFromIssue, Scheduler, ProjectBrain, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown };
+module.exports = { UsageLedger, parseUsage, scopesOverlap, pathsFromIssue, Scheduler, ProjectBrain, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt };

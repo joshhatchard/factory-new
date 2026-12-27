@@ -203,3 +203,14 @@ test('structured CLI events decode replies and Claude/Codex usage without invent
   assert.equal(codex.usage.cacheReadTokens, 2);
   assert.equal(codex.usage.cacheWriteTokens, null);
 });
+
+test('usage-limit messages from both CLIs give a reset time', () => {
+  const { quotaResetAt } = require('../src/main/efficiency');
+  const now = new Date(2026, 11, 27, 22, 0).getTime();
+  const at = (...d) => new Date(...d).getTime() + 60_000;
+  assert.equal(quotaResetAt('try again at Dec 28th, 2026 12:33 AM.', now), at(2026, 11, 28, 0, 33));
+  assert.equal(quotaResetAt("You've hit your 5-hour limit · resets 10:20pm (Australia/Sydney)", now), at(2026, 11, 27, 22, 20));
+  assert.equal(quotaResetAt('resets 3am', now), at(2026, 11, 28, 3, 0));
+  assert.equal(quotaResetAt('resets Jan 1 at 5am', now), at(2027, 0, 1, 5, 0));
+  for (const odd of ['rate limit', 'resets 9:55pm', 'try again at Mar 3rd, 2029 1:00 AM', null]) assert.equal(quotaResetAt(odd, now), now + 300_000);
+});

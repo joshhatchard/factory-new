@@ -10,7 +10,7 @@ const labels = require('./labels');
 const engines = require('./engines');
 const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
-const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown } = require('./efficiency');
+const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
 
@@ -271,6 +271,77 @@ class Fixer extends EventEmitter {
     return p;
   }
 
+  // Limits for one ticket: the settings plus any allowance a person added.
+  limitsFor(key, settings = this.getConfig().settings) {
+    const { extraAttempts = 0, extraOutput = 0 } = this.memory[key] || {};
+    const budget = Number(settings.ticketOutputBudget || 0);
+    return { ...settings, ticketAttemptLimit: Number(settings.ticketAttemptLimit || 5) + extraAttempts, ticketOutputBudget: budget ? budget + extraOutput : 0 };
+  }
+
+  // Gives a ticket a fresh allowance, counted from what it has already used.
+  grantAllowance(app, issue) {
+    const used = this.ledger.ticket(app.repo, issue.number);
+    this.remember(app.repo, issue.number, { extraAttempts: used.paidAttempts, extraOutput: used.totals.outputTokens || 0, failureFingerprints: {}, cooldownUntil: 0, blockedReason: null });
+    setProviderCooldown(this.dataDir, this.engineFor(app, issue), 0);
+  }
+
+  // The Tickets tab's "Run again": restart a blocked or stopped ticket.
+  async runAgain(app, number) {
+    const issue = await this.gh.getIssue(app.repo, number);
+    const state = labels.stateOf(issue.labels);
+    if (this.jobs.has(`${app.repo}#${number}`)) throw new UserFacing('Factory is already working on this ticket.');
+    if (this.getConfig().settings.fixerPaused) throw new UserFacing('Fixing is paused. Turn off "Pause fixing" first.');
+    if (issue.state === 'closed' || !['approved', 'needsHelp'].includes(state)) throw new UserFacing('Only a blocked or stopped ticket can be run again.');
+    this.grantAllowance(app, issue);
+    if (state !== 'approved') await this.setState(app, number, 'approved');
+    this.tickets?.refresh(app.id);
+    this.tick().catch((err) => this.note(`Fix loop error: ${err.message}`));
+  }
+
+  // The Tickets tab's "Fix again": another repair and review round on a held
+  // PR. With no findings and no note, only the missing review is redone.
+  async fixAgain(app, number, note = '') {
+    const key = `${app.repo}#${number}`;
+    const issue = await this.gh.getIssue(app.repo, number);
+    const mem = this.memory[key];
+    if (this.jobs.has(key)) throw new UserFacing('Factory is already working on this ticket.');
+    if (this.getConfig().settings.fixerPaused) throw new UserFacing('Fixing is paused. Turn off "Pause fixing" first.');
+    if (!mem?.pr || mem.outcomeRecorded) throw new UserFacing('This ticket has no open Factory PR.');
+    const pr = await this.gh.getPull(app.repo, mem.pr);
+    if (pr?.state !== 'open' || pr.merged) throw new UserFacing('This PR is no longer open.');
+    const extra = String(note || '').trim().slice(0, 4000);
+    const findings = [mem.reviewVerdict === 'concerns' ? mem.reviewOutcome : '', extra && `Note from the project owner:\n${extra}`].filter(Boolean).join('\n\n');
+    this.grantAllowance(app, issue);
+    this.remember(app.repo, number, findings ? { reviewRepairStatus: null, reviewVerdict: 'concerns', reviewOutcome: findings } : { reviewRepairStatus: 'review-pending' });
+    if (!(await this.maybeStartReviewRepair(app, issue, pr, this.memory[key], { requested: true }))) {
+      throw new UserFacing(this.memory[key].blockedReason || 'Factory is busy. Try again when a ticket finishes.');
+    }
+  }
+
+  // The Tickets tab's "Merge anyway": a person accepts the review concerns on
+  // the exact commit they were shown. GitHub checks must still pass.
+  async mergeAnyway(app, number, sha) {
+    const key = `${app.repo}#${number}`;
+    const issue = await this.gh.getIssue(app.repo, number);
+    const mem = this.memory[key];
+    if (this.jobs.has(key)) throw new UserFacing('Factory is working on this ticket. Wait for it to finish.');
+    if (!mem?.pr || mem.outcomeRecorded) throw new UserFacing('This ticket has no open Factory PR.');
+    const pr = await this.gh.getPull(app.repo, mem.pr);
+    if (pr?.state !== 'open' || pr.merged) throw new UserFacing('This PR is no longer open.');
+    if (!sha || pr.head?.sha !== sha) throw new UserFacing('The PR changed since you opened this. Look at it again before merging.');
+    if (pr.mergeable !== true) throw new UserFacing(pr.mergeable === false ? 'This PR conflicts with newer changes on main.' : 'GitHub is still working out if this can merge. Try again in a moment.');
+    const checks = await this.gh.checksState(app.repo, sha);
+    if (checks !== 'success') throw new UserFacing(checks === 'pending' ? 'GitHub checks are still running.' : 'GitHub checks have not passed, so this cannot be merged.');
+    if (this.jobs.has(key)) throw new UserFacing('Factory is working on this ticket. Wait for it to finish.');
+    const merged = await this.gh.mergePull(app.repo, mem.pr, sha);
+    if (merged?.merged !== true || !merged.sha) throw new UserFacing('GitHub did not confirm the merge. Check the PR on GitHub.');
+    this.remember(app.repo, number, { mergedOverConcerns: true });
+    await this.recordMerged(app, issue, { ...pr, merged: true, merge_commit_sha: merged.sha });
+    this.note(`Merged PR #${mem.pr} at your request (fixes #${number})`);
+    this.emit('merged', { app, issue, prNumber: mem.pr, manual: true });
+    this.tickets?.refresh(app.id);
+  }
+
   // Check the same gates that work() will enforce before a CI failure spends
   // its one repair attempt. A deferred repair must remain eligible when the
   // provider, budget, capacity reserve, or pause later permits real work.
@@ -285,7 +356,7 @@ class Fixer extends EventEmitter {
     // resolveEngine may await an installation probe, so do not trust gates
     // calculated before that await.
     const live = this.getConfig().settings;
-    const spend = spendGate(this.ledger.ticket(app.repo, issue.number), live);
+    const spend = spendGate(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key, live));
     const capacity = capacityGate(resolved.engineId, live);
     const cooldown = providerCooldown(this.dataDir, resolved.engineId);
     return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && cooldown.ok && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
@@ -532,7 +603,7 @@ class Fixer extends EventEmitter {
       const prior = this.ledger.ticket(app.repo, issue.number);
       const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
-      const spend = spendGate(prior, settings);
+      const spend = spendGate(prior, this.limitsFor(key, settings));
       const capacity = capacityGate(routed.engineId, settings);
       const cooldown = providerCooldown(this.dataDir, routed.engineId);
       if (!spend.ok || !capacity.ok || !cooldown.ok) {
@@ -572,7 +643,7 @@ class Fixer extends EventEmitter {
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
       const live = this.getConfig().settings;
-      const spend = spendGate(this.ledger.ticket(app.repo, issue.number), live);
+      const spend = spendGate(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key, live));
       const capacity = capacityGate(engineId, live);
       const cooldown = providerCooldown(this.dataDir, engineId);
       if (this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok || !cooldown.ok) {
@@ -660,8 +731,8 @@ class Fixer extends EventEmitter {
       const startAt = !ciFailure && progress?.baseSha === baseSha && progress?.issueKey === plan?.issueKey ? Math.min(progress.nextTask || 0, tasks.length) : 0;
       const remainingTasks = tasks.slice(startAt);
       const usedOutput = this.ledger.ticket(app.repo, issue.number).totals?.outputTokens || 0;
-      const remainingBudget = Math.max(0, Number(settings.ticketOutputBudget || 20000) - Number(usedOutput));
-      const remainingAttempts = Math.max(0, Number(settings.ticketAttemptLimit || 5) - this.ledger.ticket(app.repo, issue.number).paidAttempts);
+      const remainingBudget = Math.max(0, Number(this.limitsFor(key, settings).ticketOutputBudget || 20000) - Number(usedOutput));
+      const remainingAttempts = Math.max(0, this.limitsFor(key, settings).ticketAttemptLimit - this.ledger.ticket(app.repo, issue.number).paidAttempts);
       const requiredReviewCalls = settings.requireDiffReview && engine.canDraft ? 1 : 0;
       const combined = remainingTasks.length > 1 && (remainingBudget < remainingTasks.length * 5000 || remainingAttempts < remainingTasks.length + requiredReviewCalls);
       const runs = combined ? [[{ id: 'combined', paths: remainingTasks.flatMap((t) => t.paths), acceptance: remainingTasks.flatMap((t) => t.acceptance) }]] : remainingTasks.map((task) => [task]);
@@ -816,7 +887,7 @@ class Fixer extends EventEmitter {
   async runTrackedEngine(app, issue, engineOpts, prompt, stage) {
     if (this.getConfig().settings.fixerPaused) throw new UserFacing('Factory is paused; it did not start a paid engine job.');
     const history = this.ledger.ticket(app.repo, issue.number);
-    const spend = spendGate(history, this.getConfig().settings);
+    const spend = spendGate(history, this.limitsFor(`${app.repo}#${issue.number}`));
     const capacity = capacityGate(engineOpts.engineId, this.getConfig().settings);
     const cooldown = providerCooldown(this.dataDir, engineOpts.engineId);
     if (!spend.ok || !capacity.ok || !cooldown.ok) throw new UserFacing(spend.reason || capacity.reason || cooldown.reason);
@@ -844,12 +915,12 @@ class Fixer extends EventEmitter {
       ? `Continue the existing ticket. Fix this CI failure only; keep the existing issue change:\n\n${ciDetail}`
       : stage === 'retry' ? `Continue the existing ticket. Fix this latest check failure only:\n\n${prompt.slice(prompt.lastIndexOf('Your attempt is in the working tree'))}` : 'Continue the existing Factory ticket in this workspace. Inspect the current work and finish the requested change; do not restart or repeat the original plan.') : prompt;
     const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId });
-    this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(res.stderr || res.error), durationMs: res.durationMs });
     const error = res.stderr || res.error || res.text;
+    this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(error), durationMs: res.durationMs });
     if (!res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error || '')) {
-      const until = Date.now() + 5 * 60 * 1000;
-      setProviderCooldown(this.dataDir, engineOpts.engineId, until);
-      this.remember(app.repo, issue.number, { cooldownUntil: until, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });
+      setProviderCooldown(this.dataDir, engineOpts.engineId, quotaResetAt(error));
+      // Short, because the ticket may be switched to another engine meanwhile.
+      this.remember(app.repo, issue.number, { cooldownUntil: Date.now() + 5 * 60 * 1000, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });
       throw new ProviderCooldown('Provider quota');
     }
     const fingerprint = !res.ok ? failureFingerprint(error) : null;
@@ -1032,25 +1103,25 @@ class Fixer extends EventEmitter {
   // Sends the reviewer's concerns back to the ticket's worker once, then asks
   // for one fresh independent review. Returns true when it started a job.
   // reviewRepairStatus: null -> running -> review-pending -> reviewed | manual
-  async maybeStartReviewRepair(app, issue, pr, mem) {
+  async maybeStartReviewRepair(app, issue, pr, mem, { requested = false } = {}) {
     const key = `${app.repo}#${issue.number}`;
     // The repair is already pushed and only its fresh review is outstanding.
     const reviewOnly = mem.reviewRepairStatus === 'review-pending';
     if (!reviewOnly && (mem.reviewRepairStatus || mem.reviewVerdict !== 'concerns' || !String(mem.reviewOutcome || '').trim())) return false;
     const busy = () => {
       const live = this.getConfig().settings;
-      return live.fixerPaused || !live.requireDiffReview || this.jobs.has(key) || this.jobs.size >= this.parallel();
+      return live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
     };
     if (busy()) return false;
     const manual = (blockedReason) => {
       this.remember(app.repo, issue.number, { reviewRepairStatus: 'manual', blockedReason });
       return false;
     };
-    if (mem.reviewIncomplete || mem.reviewHighRisk) return manual('This diff needs manual review, so Factory did not repair the findings automatically');
+    if (!requested && (mem.reviewIncomplete || mem.reviewHighRisk)) return manual('This diff needs manual review, so Factory did not repair the findings automatically');
     const branch = mem.branch || branchFor(issue.number);
     const session = mem.workerSession;
     const exactTicket = session && session.repo === app.repo && session.issue === issue.number && session.ticket === ticketFingerprint(issue);
-    if (!exactTicket || !mem.checkpointHead || mem.checkpointHead !== pr.head?.sha || (pr.head?.ref && pr.head.ref !== branch)) {
+    if ((!exactTicket && !requested) || !mem.checkpointHead || mem.checkpointHead !== pr.head?.sha || (pr.head?.ref && pr.head.ref !== branch)) {
       return manual('The PR or ticket changed after Factory reviewed it; repair the review findings manually');
     }
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
@@ -1061,12 +1132,13 @@ class Fixer extends EventEmitter {
     if (busy()) return false;
     const live = this.getConfig().settings;
     const history = this.ledger.ticket(app.repo, issue.number);
-    const spend = spendGate(history, live);
+    const limits = this.limitsFor(key, live);
+    const spend = spendGate(history, limits);
     const capacity = capacityGate(resolved.engineId, live);
     const cooldown = providerCooldown(this.dataDir, resolved.engineId);
     const calls = reviewOnly ? 1 : 2;
-    const limit = Number(live.ticketAttemptLimit || 5);
-    const ready = resolved.available && resolved.engine?.canDraft && session.engine === resolved.engineId;
+    const limit = limits.ticketAttemptLimit;
+    const ready = resolved.available && resolved.engine?.canDraft && (requested || session.engine === resolved.engineId);
     const reason = spend.reason || capacity.reason || cooldown.reason
       || (history.paidAttempts + calls > limit ? `Repairing the review findings needs ${calls} more paid call${calls > 1 ? 's' : ''}, over the limit of ${limit}` : null)
       || (ready ? null : 'Waiting for the engine that wrote this change before repairing the review findings');
@@ -1078,13 +1150,13 @@ class Fixer extends EventEmitter {
     const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: resolved.engine.name || resolved.engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
     this.jobs.set(key, job);
     this.emit('change');
-    const run = this.als.run(job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, job }))
+    const run = this.als.run(job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, requested, job }))
       .finally(() => this.inflight.delete(run));
     this.inflight.add(run);
     return true;
   }
 
-  async runReviewRepair(app, issue, { prNumber, sha, branch, resolved, routed, reviewOnly, job }) {
+  async runReviewRepair(app, issue, { prNumber, sha, branch, resolved, routed, reviewOnly, requested, job }) {
     const key = `${app.repo}#${issue.number}`;
     const { engineId, engine } = resolved;
     const update = (patch) => this.remember(app.repo, issue.number, patch);
@@ -1094,6 +1166,8 @@ class Fixer extends EventEmitter {
     try {
       this.step('Preparing the PR branch');
       dir = await this.prepareWorkspace(app, branch, { fromBranch: branch, slot: job.slot });
+      // Leftovers from a failed earlier round are kept in the stash.
+      if (requested && await this.git(['status', '--porcelain'], dir)) await this.git(['stash', 'push', '--quiet', '--include-untracked', '-m', 'factory: earlier review repair'], dir);
       const localHead = await this.git(['rev-parse', 'HEAD'], dir);
       const remoteHead = await this.git(['rev-parse', `origin/${branch}`], dir);
       const dirty = await this.git(['status', '--porcelain'], dir);
@@ -1319,7 +1393,16 @@ class Fixer extends EventEmitter {
     for (const app of this.getConfig().apps) if (app.repo) {
       for (const run of this.ledger.repo(app.repo)) usage[`${run.repo}#${run.issue}`] = this.ledger.ticket(run.repo, run.issue);
     }
-    return { fixer: { current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
+    for (const key of Object.keys(usage)) {
+      const limits = this.limitsFor(key);
+      usage[key] = { ...usage[key], limits: { attempts: limits.ticketAttemptLimit, output: limits.ticketOutputBudget } };
+    }
+    const cooldowns = {};
+    for (const engine of engines.list(this.getConfig().settings.customEngines)) {
+      const cooldown = providerCooldown(this.dataDir, engine.id);
+      if (!cooldown.ok) cooldowns[engine.id] = cooldown.until;
+    }
+    return { fixer: { cooldowns, current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
   }
 }
 
