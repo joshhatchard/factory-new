@@ -6,7 +6,7 @@ const { runFile } = require('../src/main/shell');
 const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview } = require('../src/main/fixer');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
-const { UsageLedger } = require('../src/main/efficiency');
+const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
 
 function fakeGh(issues) {
   const calls = [];
@@ -421,6 +421,140 @@ test('without auto-merge a passing PR waits for the user', async () => {
   s.gh.pulls.checks = 'success';
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'ready');
   assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'));
+});
+
+// Runs a ticket to an open PR whose first review has concerns. `on` handles
+// the calls after that: { repair(o), review(o) }.
+async function prWithConcerns(on, opts = {}) {
+  const calls = { fix: 0, repair: 0, review: 0 };
+  const s = setup({ ...opts, engine: (o) => {
+    if (o.mode === 'draft') {
+      calls.review++;
+      return calls.review === 1 ? { ok: true, text: '- missing boundary test' } : on.review(o, calls);
+    }
+    if (/BEGIN UNTRUSTED REVIEW FINDINGS/.test(o.prompt)) { calls.repair++; return on.repair(o, calls); }
+    calls.fix++;
+    fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue');
+    return { ok: true, text: 'done', usage: { sessionId: 'worker-session' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  await s.fixer.tick();
+  const branch = 'factory/issue-7';
+  const head = () => sh(s.repos.root, '--git-dir', s.repos.remote, 'rev-parse', branch).trim();
+  const mem = () => s.fixer.memory['josh/app#7'];
+  const pr = s.gh.pulls[mem().pr];
+  Object.assign(pr, { state: 'open', mergeable: true });
+  Object.defineProperty(pr, 'head', { get: () => ({ sha: head(), ref: branch }), enumerable: true });
+  assert.equal(mem().reviewVerdict, 'concerns');
+  const tick = async () => { await s.fixer.mergeTick(); await s.fixer.drain(); };
+  const merges = () => s.gh.calls.filter((c) => c[0] === 'merge');
+  const cwd = s.engineRuns[0].cwd;
+  return { ...s, calls, head, mem, tick, merges, cwd };
+}
+const repairFile = (o) => { fs.writeFileSync(path.join(o.cwd, 'repair.txt'), 'fixed'); return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } }; };
+const clean = () => ({ ok: true, text: 'REVIEW: clean' });
+const limited = { ok: false, stderr: "You've hit your usage limit" };
+
+test('reviewer concerns go back to the worker, get a fresh review, then merge that exact head', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean }, { autoMerge: true });
+  const first = s.head();
+  await s.tick();
+  const repair = s.engineRuns.find((r) => /BEGIN UNTRUSTED REVIEW FINDINGS/.test(r.prompt));
+  assert.match(repair.prompt, /missing boundary test/);
+  assert.equal(repair.sessionId, 'worker-session', 'continues the worker that wrote the change');
+  assert.ok(!s.engineRuns.at(-1).sessionId, 'the reviewer starts fresh');
+  assert.notEqual(s.head(), first);
+  assert.equal(s.mem().reviewRepairStatus, 'reviewed');
+  assert.equal(s.mem().reviewedSha, s.head());
+  await s.tick();
+  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+});
+
+test('a repaired PR is not merged when auto-merge is off', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean });
+  await s.tick(); await s.tick();
+  assert.equal(s.mem().reviewVerdict, 'clean');
+  assert.equal(s.merges().length, 0);
+});
+
+test('a second set of concerns stops after one round and never merges', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: () => ({ ok: true, text: '- still broken' }) }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 20;
+  await s.tick(); await s.tick(); await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().reviewOutcome, /still broken/);
+  assert.match(s.mem().blockedReason, /still has concerns/);
+  assert.equal(s.merges().length, 0);
+});
+
+test('a usage limit during the repair keeps the round, sets partial edits aside, and restarts later', async () => {
+  const s = await prWithConcerns({
+    repair: (o, calls) => { if (calls.repair > 1) return repairFile(o); fs.writeFileSync(path.join(o.cwd, 'partial.txt'), 'half'); return limited; },
+    review: clean,
+  });
+  const before = s.head();
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, null);
+  assert.equal(s.head(), before, 'nothing half-finished is pushed');
+  assert.equal(sh(s.cwd, 'status', '--porcelain').trim(), '');
+  assert.match(sh(s.cwd, 'stash', 'list'), /interrupted review repair/);
+  await s.tick();
+  assert.equal(s.calls.repair, 1, 'waits for the cooldown');
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  await s.tick();
+  assert.equal(s.calls.repair, 2);
+  assert.equal(s.mem().reviewVerdict, 'clean');
+});
+
+test('a usage limit during the fresh review retries only the review', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => (calls.review === 2 ? limited : clean()) }, { autoMerge: true });
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, 'review-pending');
+  await s.tick();
+  assert.equal(s.merges().length, 0, 'unreviewed repair never merges');
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 3 });
+  assert.equal(s.mem().reviewVerdict, 'clean');
+});
+
+test('a review repair that fails local checks is not pushed', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean }, { checkCommand: 'test ! -f repair.txt' });
+  const before = s.head();
+  await s.tick();
+  assert.equal(s.head(), before);
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.equal(s.calls.review, 1);
+});
+
+test('quitting mid-repair hands the PR to a person instead of leaving it stuck', async () => {
+  const s = setup();
+  s.fixer.remember('josh/app', 7, { pr: 5, reviewVerdict: 'concerns', reviewRepairStatus: 'running' });
+  await s.fixer.releaseStaleClaims();
+  assert.equal(s.fixer.memory['josh/app#7'].reviewRepairStatus, 'manual');
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /quit while repairing/);
+});
+
+test('review repairs defer without spending when two calls cannot fit, or review is unsafe', async () => {
+  const s = setup({ engine: () => { throw new Error('must not run'); } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 4;
+  s.issues[7].labels = [{ name: 'factory' }, { name: 'factory:pr-open' }];
+  s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'head-1' } };
+  s.gh.pulls.checks = 'success';
+  s.fixer.remember('josh/app', 7, { pr: 5, branch: 'factory/issue-7', checkpointHead: 'head-1', changedFiles: ['main.txt'], workerSession: { id: 's', repo: 'josh/app', issue: 7, engine: 'claude', workspace: s.fixer.workspace(s.cfg.apps[0], 0, 'factory/issue-7'), ticket: require('node:crypto').createHash('sha1').update('Make it blue\nChange the colour').digest('hex') }, reviewVerdict: 'concerns', reviewOutcome: 'actionable', reviewIncomplete: false, reviewHighRisk: false });
+  for (let n = 0; n < 3; n++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', attempt: n + 1, engine: 'claude', usage: {} });
+  await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5);
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 3);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /needs 2 more paid calls/i);
+
+  s.fixer.remember('josh/app', 7, { reviewIncomplete: true, reviewRepairStatus: null });
+  s.cfg.settings.ticketAttemptLimit = 8;
+  await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5);
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 3);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /manual review/i);
 });
 
 test('failed GitHub checks get one engine fix on the same branch, then needs help', async () => {

@@ -61,6 +61,7 @@
     return `<div class="card" data-n="${t.number}">
       <div class="row"><span class="muted">#${t.number}</span><b class="grow">${esc(t.title)}</b>${size(t)}<span class="pill ${cls}">${label}</span></div>
       ${t.state === 'needsHelp' && t.reason ? `<div class="help"><b>Why it stopped</b><div>${formatReason(t.reason)}</div></div>` : ''}
+      ${!t.closed && t.state === 'prOpen' && mem?.reviewVerdict === 'concerns' && mem.reviewOutcome ? `<div class="help"><b>What the reviewer found</b><div>${formatReason(mem.reviewOutcome)}</div></div>` : ''}
       ${usage}
       <div class="row"><select data-act="engine">${engineOptions}</select><span class="grow"></span>${actions.join('')}</div>
     </div>`;
