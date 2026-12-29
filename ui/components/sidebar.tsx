@@ -1,5 +1,6 @@
 import { Box, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
+import { Logo } from '@/components/logo';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
@@ -47,8 +48,10 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
 
   return (
     <nav aria-label="Factory" className="flex w-[220px] shrink-0 flex-col gap-2 border-r bg-sidebar px-2 pb-2 text-sidebar-foreground">
-      {/* Room for the macOS traffic lights. */}
-      <div className={cn('drag shrink-0', state.isMac ? 'h-10' : 'h-0')} />
+      {/* On a Mac the logo sits beside the traffic lights. */}
+      <div className={cn('drag flex h-10 shrink-0 items-center gap-1.5 font-medium', state.isMac ? 'pl-[70px]' : 'pl-2')}>
+        <Logo className="size-4" />Factory
+      </div>
       <div className="flex min-h-9 flex-col gap-px overflow-y-auto">
         {state.apps.map((app) => {
           const count = needsYouCount(state, app.id);
