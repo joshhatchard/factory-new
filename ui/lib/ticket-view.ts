@@ -1,11 +1,16 @@
 // Turns what Factory knows about a ticket into what a person needs to see:
 // what is happening, and what they can do about it. No React, no DOM.
+import type { FactoryApi, TicketActionResult } from './factory';
 import type { FactoryState, Job, Memory, PendingTicket, Settings, Ticket, Usage } from './types';
 
 export type Group = 'needs' | 'working' | 'queued' | 'review' | 'done';
 export type Tone = 'attention' | 'working' | 'done' | 'failed' | 'neutral';
 export type IconName = 'draft' | 'needs' | 'failed' | 'working' | 'queued' | 'waiting' | 'review' | 'merged' | 'closed' | 'split';
-export type ActionId = 'approve' | 'run-again' | 'fix-again' | 'merge-anyway' | 'open-pr' | 'resume' | 'open-settings';
+export type ActionId = 'approve' | 'run-again' | 'run-review' | 'fix-again' | 'merge-anyway' | 'open-pr' | 'resume' | 'open-settings';
+
+export function runReview(api: Pick<FactoryApi, 'invoke'>, appId: string, number: number) {
+  return api.invoke<TicketActionResult>('fixer:fix-again', appId, number);
+}
 
 export interface TicketView {
   number: number;
@@ -42,6 +47,7 @@ const LABELS: Record<ActionId, string> = {
   approve: 'Approve',
   'run-again': 'Run again',
   'fix-again': 'Fix again',
+  'run-review': 'Run review',
   'merge-anyway': 'Merge anyway',
   'open-pr': 'Open PR',
   resume: 'Resume fixing',
@@ -124,8 +130,12 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
 
   if (status === 'running') return review('Factory is fixing the reviewer\'s notes.', 'Nothing to do until it finishes.', { ...found, reason: 'Fixing review notes' });
   if (status === 'review-pending') {
-    if (LIMIT.test(blocked)) return held('The fix is pushed but the new review hit a limit.', 'Choose Fix again to give it a fresh allowance.', 'Review needs a fresh allowance');
-    return review('Waiting for a fresh review of the repaired change.', blocked ? plain(blocked) : 'Factory runs it by itself.', { ...found, reason: 'Waiting for review' });
+    if (mem.pr && mem.checkpointHead && mem.extraReviewHeads?.includes(mem.checkpointHead) && LIMIT.test(blocked)) {
+      return needs('Held', 'The fix is finished. Only the review is left.', 'Run the review to give it a fresh allowance.', ['run-review', ...heldActions], { reason: 'Review limit reached' });
+    }
+    return review('The fix is finished. Only the review is left.', settings.fixerPaused ? 'Fixing is paused.' : blocked && !LIMIT.test(blocked) ? plain(blocked) : 'Factory will run it automatically.', {
+      reason: 'Waiting for review', actions: settings.fixerPaused ? ['resume', 'open-pr'] : ['open-pr'],
+    });
   }
   if (concerns || status === 'manual') {
     // Mirrors maybeStartReviewRepair: will Factory still act on these notes?

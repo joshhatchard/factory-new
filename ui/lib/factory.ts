@@ -33,6 +33,8 @@ declare global {
 
 export const factory = () => window.factory;
 
+export type TicketActionResult = { ok?: boolean; error?: string };
+
 export function useFactoryState(): FactoryState | null {
   const [state, setState] = useState<FactoryState | null>(null);
   useEffect(() => {

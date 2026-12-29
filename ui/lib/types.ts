@@ -92,6 +92,7 @@ export interface Memory {
   outcome?: string;
   mergedAt?: number;
   brainRefreshDeferred?: boolean;
+  extraReviewHeads?: string[];
   extraAttempts?: number;
   extraOutput?: number;
 }

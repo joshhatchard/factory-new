@@ -49,7 +49,7 @@ const memory: Record<number, Memory> = {
   9: { blockedReason: 'Duplicate of #5; not scheduling a second implementation' },
   11: { ...held, pr: 31, reviewRepairStatus: 'running' },
   12: { ...held, pr: 32, reviewRepairStatus: 'manual', blockedReason: 'The reviewer still has concerns after one repair; review the PR manually' },
-  13: { pr: 33, checkpointHead: 'def456', reviewRepairStatus: 'review-pending', blockedReason: 'Review findings repaired; waiting for a fresh review' },
+  13: { pr: 33, checkpointHead: 'def456', reviewRepairStatus: 'review-pending', extraReviewHeads: ['def456'], blockedReason: 'Configured output budget (20000 tokens) has been reached' },
   14: { pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111' },
   15: { ...held, pr: 35 },
   16: { pr: 36, checkpointHead: 'bbb222', reviewVerdict: 'clean', reviewedSha: 'bbb222', blockedReason: 'No GitHub checks were reported; manual merge required' },
@@ -141,8 +141,12 @@ export function install() {
       editTicket(appId, n, { state: 'approved' });
       return { ok: true };
     },
-    'fixer:fix-again': (_appId, n) => {
-      update((s) => { s.fixer!.memory[`${REPO}#${n}`].reviewRepairStatus = 'running'; });
+    'fixer:fix-again': (_appId, n, note) => {
+      update((s) => {
+        const mem = s.fixer!.memory[`${REPO}#${n}`];
+        mem.reviewRepairStatus = note === undefined ? 'review-pending' : 'running';
+        delete mem.blockedReason;
+      });
       return { ok: true };
     },
     // Always refuses, so the inline error can be reviewed.

@@ -134,8 +134,8 @@ test('concerns that no repair will ever pick up are held', () => {
   assert.equal(view({ state: 'prOpen' }, { memory: open(base), settings: settings({ requireDiffReview: false }) }).group, 'needs');
 });
 
-test('a waiting fresh review that hit a limit needs the user', () => {
-  const v = view({ state: 'prOpen' }, { memory: open({ reviewRepairStatus: 'review-pending', blockedReason: 'Review findings repaired; fresh review is waiting: Configured attempt limit (5) has been reached' }) });
+test('a waiting fresh review that spent its extra call needs the user', () => {
+  const v = view({ state: 'prOpen' }, { memory: open({ reviewRepairStatus: 'review-pending', extraReviewHeads: ['abc'], blockedReason: 'Review findings repaired; fresh review is waiting: Configured attempt limit (5) has been reached' }) });
   assert.equal(v.group, 'needs');
   assert.ok(ids(v).includes('fix-again'));
 });
@@ -234,4 +234,23 @@ test('a shortcut needs a real modifier unless it is a function key', () => {
   assert.equal(press('KeyF'), null);
   assert.equal(press('KeyF', { shiftKey: true }), null);
   assert.equal(press('Enter', { metaKey: true }), null);
+});
+
+test('Run review is primary only after the extra review for this head has been spent', () => {
+  const pending = { reviewRepairStatus: 'review-pending', blockedReason: 'Configured attempt limit (5) has been reached' };
+  const v = view({ state: 'prOpen' }, { memory: open({ ...pending, extraReviewHeads: ['abc'] }) });
+  assert.deepEqual(ids(v), ['run-review', 'fix-again', 'merge-anyway', 'open-pr']);
+  assert.match(v.headline, /fix is finished/i);
+  assert.match(v.headline + v.detail, /only the review/i);
+  for (const patch of [{ extraReviewHeads: ['old'] }, { extraReviewHeads: ['abc'], reviewRepairStatus: 'manual' }, { extraReviewHeads: ['abc'], blockedReason: 'Waiting for engine cooldown' }]) {
+    assert.ok(!ids(view({ state: 'prOpen' }, { memory: open({ ...pending, ...patch }) })).includes('run-review'));
+  }
+});
+
+test('Run review invokes Fix again with no note argument', async () => {
+  const { runReview } = await import('../ui/lib/ticket-view.ts');
+  const calls = [];
+  const result = await runReview({ invoke: async (...args) => { calls.push(args); return { error: 'Please wait.' }; } }, 'a', 7);
+  assert.deepEqual(calls, [['fixer:fix-again', 'a', 7]]);
+  assert.deepEqual(result, { error: 'Please wait.' });
 });

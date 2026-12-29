@@ -11,8 +11,8 @@ import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { Textarea } from '@/components/ui/textarea';
 import { errorText, once, useCall } from '@/lib/calls';
-import { factory } from '@/lib/factory';
-import type { ActionId, TicketView } from '@/lib/ticket-view';
+import { factory, type TicketActionResult } from '@/lib/factory';
+import { runReview, type ActionId, type TicketView } from '@/lib/ticket-view';
 
 export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
   view: TicketView;
@@ -26,14 +26,14 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
   const [note, setNote] = useState('');
   // What the merge dialog showed when it opened. A newer commit must be refused.
   const [merging, setMerging] = useState<{ head?: string; notes: string } | null>(null);
-  // Shared by the three fixes, so only one can run for a ticket at a time.
+  // Share one request per ticket across fixing, review and merge actions.
   const [fixing] = useCall(`fix:${key}`);
 
-  async function fix(channel: string, ...args: unknown[]) {
-    setError('');
+  async function act(call: () => Promise<TicketActionResult>) {
     await once(`fix:${key}`, async () => {
+      setError('');
       try {
-        const result = await factory().invoke<{ ok?: boolean; error?: string }>(channel, appId, view.number, ...args);
+        const result = await call();
         if (result.error) return setError(result.error);
         setNoteOpen(false);
         setNote('');
@@ -41,6 +41,10 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
         setError(errorText(err));
       }
     });
+  }
+
+  function fix(channel: string, ...args: unknown[]) {
+    return act(() => factory().invoke(channel, appId, view.number, ...args));
   }
 
   function button(id: ActionId, label: string, primary: boolean) {
@@ -57,8 +61,10 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
         return <Button key={id} {...common} onClick={onOpenSettings}>{label}</Button>;
       case 'run-again':
         return <Button key={id} {...common} disabled={fixing} onClick={() => fix('fixer:run-again')}>{fixing && <Spinner />}{label}</Button>;
+      case 'run-review':
+        return <Button key={id} {...common} disabled={fixing} onClick={() => { setNoteOpen(false); void act(() => runReview(factory(), appId, view.number)); }}>{fixing && <Spinner />}{label}</Button>;
       case 'fix-again':
-        return <Button key={id} {...common} variant={noteOpen ? 'outline' : variant} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
+        return <Button key={id} {...common} variant={noteOpen ? 'outline' : variant} disabled={fixing} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
       case 'merge-anyway':
         return (
           <AlertDialog key={id} open={!!merging} onOpenChange={(open) => setMerging(open ? { head: checkpointHead, notes: view.notes || view.detail } : null)}>

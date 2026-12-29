@@ -2,6 +2,7 @@
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
@@ -20,6 +21,7 @@ class TicketService extends EventEmitter {
     this.issues = {}; // appId -> {items, error, at}
     this.pending = []; // tickets being filed: {id, appId, title, step}
     this.intakes = new Map(); // repo + normalized owner words -> one in-flight filing
+    this.refreshes = new Map(); // serialize refreshes for each repo
     this.labelsReady = new Set();
     this.installedCache = null;
   }
@@ -95,12 +97,13 @@ class TicketService extends EventEmitter {
       // retries after losing its response. The in-flight map above closes the
       // concurrent race before this read reaches GitHub.
       const normalized = String(comment).trim().replace(/\s+/g, ' ').toLowerCase();
-      const existing = (await this.gh.listIssues(app.repo, labels.BASE)).find((item) =>
+      const matches = (await this.gh.listIssues(app.repo, labels.BASE)).filter((item) =>
         String(tickets.originalComment(item.body) || '').trim().replace(/\s+/g, ' ').toLowerCase() === normalized,
       );
-      if (existing) {
+      if (matches.length) {
+        const parent = matches.find((item) => !tickets.partParent(item.body));
         await this.refresh(appId);
-        return existing;
+        return parent || await this.gh.getIssue(app.repo, tickets.partParent(matches[0].body));
       }
       let screenshotName = null;
       let localShot = null;
@@ -128,28 +131,36 @@ class TicketService extends EventEmitter {
       const draft = await this.writeUp(app, comment, localShot, issue.number);
 
       const state = settings.autoApprove ? 'approved' : 'draft';
-      const split = draft && draft.size === 'large' && draft.parts.length >= 2;
-      let issueLabels = labels.withState(issue.labels, split ? 'split' : state);
-      if (draft?.size) issueLabels = labels.withSize(issueLabels, draft.size);
-      const fields = { labels: issueLabels };
-      if (draft) {
+      const children = [];
+      let split = !!draft?.parts?.length;
+      if (split) {
+        step('Splitting into smaller tickets');
+        try {
+          for (const part of draft.parts) {
+            // A child whose create response is lost must stay out of the queue.
+            const child = await this.gh.createIssue(app.repo, {
+              title: part.title,
+              body: tickets.formatBody({ comment, draft: part, screenshotUrl, appName: app.name, screenshotName, parent: issue.number }),
+              labels: [],
+            });
+            children.push({ number: child.number, labels: labels.withSize(labels.withState([], state), part.size) });
+          }
+          await this.gh.comment(app.repo, issue.number, `Factory split this into smaller tickets: ${children.map((child) => `#${child.number}`).join(', ')}.`);
+          // Persist the intended labels before GitHub can mark the parent split.
+          this.saveSplitChildren(this.splitChildrenFile(app.repo, issue.number), children);
+        } catch {
+          split = false;
+          await Promise.allSettled(children.map((child) => this.gh.updateIssue(app.repo, child.number, { state: 'closed', state_reason: 'not_planned' })));
+          this.emit('warn', `Could not split ticket #${issue.number}. The full request is on the original ticket.`);
+        }
+      }
+      const issueLabels = labels.withState(issue.labels, split ? 'split' : state);
+      const fields = { labels: draft?.size ? labels.withSize(issueLabels, draft.size) : issueLabels };
+      if (draft && draft.parts !== null && (!draft.parts.length || split)) {
         fields.title = draft.title;
         fields.body = tickets.formatBody({ comment, draft, screenshotUrl, appName: app.name, screenshotName });
       }
       const updated = await this.gh.updateIssue(app.repo, issue.number, fields);
-      if (split) {
-        step('Splitting into smaller tickets');
-        const children = [];
-        for (const part of draft.parts) {
-          const child = await this.gh.createIssue(app.repo, {
-            title: part.title,
-            body: `Part of #${issue.number}.\n\n${tickets.formatBody({ comment, draft: part, screenshotUrl, appName: app.name, screenshotName })}`,
-            labels: labels.withSize(labels.withState([], state), 'medium'),
-          });
-          children.push(child.number);
-        }
-        await this.gh.comment(app.repo, issue.number, `Factory split this into smaller tickets: ${children.map((n) => `#${n}`).join(', ')}.`);
-      }
       await this.refresh(appId);
       return updated;
     } finally {
@@ -159,7 +170,7 @@ class TicketService extends EventEmitter {
   }
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.
-  async writeUp(app, comment, localShot, issueNumber = 0) {
+  async writeUp(app, comment, localShot, issueNumber = 0, scoped = false) {
     const settings = this.getConfig().settings;
     const engineId = await this.draftEngine(app);
     if (!engineId) return null;
@@ -177,6 +188,7 @@ class TicketService extends EventEmitter {
           comment,
           screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
           economical: simple,
+          scoped,
         }),
         cwd: app.path,
         screenshot: localShot,
@@ -209,11 +221,13 @@ class TicketService extends EventEmitter {
     const meta = tickets.readMeta(issue.body) || {};
     const screenshotUrl = (String(issue.body || '').match(/!\[Screenshot\]\((\S+?)\)/) || [])[1] || null;
     const localShot = this.localScreenshot(issue);
-    const draft = await this.writeUp(app, comment, localShot, number);
+    const parent = tickets.partParent(issue.body);
+    const scope = parent ? `${issue.title}\n\n${tickets.partDetails(issue.body)}` : comment;
+    const draft = await this.writeUp(app, scope, localShot, number, !!parent);
     if (!draft) throw new Error('The engine could not write this ticket up. Try again in a moment.');
     await this.gh.updateIssue(app.repo, number, {
       title: draft.title,
-      body: tickets.formatBody({ comment, draft, screenshotUrl, appName: meta.app || app.name, screenshotName: meta.screenshot || null }),
+      body: tickets.formatBody({ comment, draft, screenshotUrl, appName: meta.app || app.name, screenshotName: meta.screenshot || null, parent }),
     });
     const owner = app.repo.split('/')[0];
     const prs = (await this.gh.api(`repos/${app.repo}/pulls?state=open&head=${owner}:${encodeURIComponent(`factory/issue-${number}`)}`)) || [];
@@ -247,19 +261,75 @@ class TicketService extends EventEmitter {
   async refresh(appId) {
     const app = this.app(appId);
     if (!app || !app.repo) return;
+    const key = app.repo.toLowerCase();
+    const refreshing = (this.refreshes.get(key) || Promise.resolve()).then(() => this.refreshApp(appId, app.repo));
+    this.refreshes.set(key, refreshing);
+    try { await refreshing; } finally {
+      if (this.refreshes.get(key) === refreshing) this.refreshes.delete(key);
+    }
+  }
+
+  splitChildrenFile(repo, number) {
+    return path.join(this.dataDir, 'split-children', encodeURIComponent(repo.toLowerCase()), `${number}.json`);
+  }
+
+  saveSplitChildren(file, children) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(children));
+    fs.renameSync(`${file}.tmp`, file);
+  }
+
+  async finishSplitChildren(repo, items) {
+    const visible = new Set(items.map((item) => item.number));
+    for (const parent of items.filter((item) => !item.closed && item.labels.includes(labels.STATES.split))) {
+      const file = this.splitChildrenFile(repo, parent.number);
+      let children;
+      try {
+        children = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        throw err;
+      }
+      const pending = [];
+      for (const child of children) {
+        if (visible.has(child.number)) continue;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt > 0) await delay(10);
+          try {
+            // Recheck on retry in case the previous write succeeded or a person intervened.
+            const issue = await this.gh.getIssue(repo, child.number);
+            if (issue.state === 'closed') break;
+            const names = labels.names(issue.labels);
+            if (names.includes(labels.BASE)) items.push(summarize(issue));
+            if (names.length > 0) break;
+            await this.gh.setIssueLabels(repo, child.number, child.labels);
+            items.push(summarize({ ...issue, labels: child.labels }));
+            break;
+          } catch {
+            if (attempt === 2) pending.push(child);
+          }
+        }
+      }
+      if (!pending.length) fs.unlinkSync(file);
+      else if (pending.length < children.length) this.saveSplitChildren(file, pending);
+    }
+  }
+
+  async refreshApp(appId, repo) {
     try {
       // Keep closed Factory tickets visible as completed evidence: their
       // merged usage is useful after GitHub closes a Fixes-linked issue.
-      const items = (await this.gh.listIssues(app.repo, labels.BASE, 'all')).map(summarize);
+      const items = (await this.gh.listIssues(repo, labels.BASE, 'all')).map(summarize);
+      await this.finishSplitChildren(repo, items);
       for (const t of items) {
         // A ticket left half-written (Factory quit while writing it up) becomes a draft.
         const pendingHere = this.pending.some((p) => p.appId === appId);
         if (t.state === 'drafting' && !pendingHere && Date.now() - Date.parse(t.updatedAt) > 10 * 60 * 1000) {
-          await this.gh.setIssueLabels(app.repo, t.number, labels.withState(t.labels, 'draft'));
+          await this.gh.setIssueLabels(repo, t.number, labels.withState(t.labels, 'draft'));
           t.state = 'draft';
         }
         // Show why a ticket needs help without opening GitHub.
-        if (t.state === 'needsHelp') t.reason = await this.helpReason(app.repo, t.number);
+        if (t.state === 'needsHelp') t.reason = await this.helpReason(repo, t.number);
       }
       this.issues[appId] = { items, error: null, at: Date.now() };
     } catch (err) {
