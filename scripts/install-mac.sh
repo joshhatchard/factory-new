@@ -81,4 +81,4 @@ if [[ -z "$IDENTITY" ]]; then
 fi
 echo "→ Opening Factory"
 open "$DEST"
-echo "Done. Look for the diamond in your menu bar."
+echo "Done. Look for the F logo in your menu bar."

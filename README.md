@@ -40,12 +40,12 @@ cd ~/Desktop/factory
 npm run install-app
 ```
 
-`npm run install-app` builds **Factory.app**, puts it in Applications and opens it. A diamond appears in the menu bar. There's no Dock icon, and it keeps running after you close Terminal.
+`npm run install-app` builds **Factory.app**, puts it in Applications and opens it. The F logo appears in the menu bar. There's no Dock icon, and it keeps running after you close Terminal.
 
 - **Open at login:** tick it in the menu-bar menu (or Settings) so Factory starts whenever you log in.
 - **Updating Factory itself:** `cd ~/Desktop/factory && git pull && npm run install-app`.
 - **If macOS says it can't open Factory:** right-click Factory in Applications and choose **Open**, or run `xattr -cr /Applications/Factory.app`. The install script already does this, so you shouldn't need it.
-- **Can't see the diamond?** On a MacBook the notch can hide menu-bar icons when there are many. Everything in the menu is also in the Factory window (in the sidebar: Auto-approve, Auto-merge, Pause fixing, Give feedback, and Quit in the **…** menu), and the window opens whenever you open Factory from Applications or Spotlight. You can also turn on **Show in Dock** in Settings.
+- **Can't see the F logo?** On a MacBook the notch can hide menu-bar icons when there are many. Everything in the menu is also in the Factory window (in the sidebar: Auto-approve, Auto-merge, Pause fixing, Give feedback, and Quit in the **…** menu), and the window opens whenever you open Factory from Applications or Spotlight. You can also turn on **Show in Dock** in Settings.
 - **Something wrong?** The log is at `~/Library/Logs/Factory/main.log` (`open ~/Library/Logs/Factory`). To see it live, run `/Applications/Factory.app/Contents/MacOS/Factory` in Terminal.
 - **Running from source instead:** `npm start` still works for development, but closing Terminal stops it.
 
@@ -141,7 +141,7 @@ A ticket that is waiting on a usage limit, another ticket or overlapping files s
 
 ## Daily use
 
-1. **Start your app** on the App tab or from the menu bar (click the diamond, then the app, then **Start**). Leave it running. When a fix merges into `main`, Factory pulls it and restarts the app, so you never run `npm run dev` again.
+1. **Start your app** on the App tab or from the menu bar (click the F logo, then the app, then **Start**). Leave it running. When a fix merges into `main`, Factory pulls it and restarts the app, so you never run `npm run dev` again.
 2. **Use the app as normal.** When something's off, press **⌃⌥F**, drag over it, write what should change, press **Cmd+Return**.
 3. **Approve tickets** (when Auto-approve is off): open **Tickets**, select one under Needs you and click **Approve**. **Edit** changes the write-up, the dropdown changes the engine, and **Tidy** (or **Tidy all**) rewrites a title and description from your original words and renames its PR to match.
 4. **Let it work.** Approved tickets are worked on two at a time by default. Each shows its live step. Open **Engine log** at the bottom of Tickets to watch.
