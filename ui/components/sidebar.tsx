@@ -7,6 +7,7 @@ import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
+import { groupApps } from '@/lib/app-switcher';
 import { useCall } from '@/lib/calls';
 import { factory, usePrettyShortcut } from '@/lib/factory';
 import { clockTime, needsYouCount } from '@/lib/ticket-view';
@@ -23,6 +24,7 @@ const TABS = [
 
 const DOT: Record<AppInfo['status'], string> = { running: 'bg-done', crashed: 'bg-failed', stopped: 'bg-subtle' };
 const ITEM = 'w-full justify-start gap-2 font-normal';
+const SECTION_TITLE = 'px-2 py-1 text-xs font-medium text-muted-foreground';
 
 function SettingSwitch({ name, label, checked }: { name: 'autoApprove' | 'autoMerge' | 'fixerPaused'; label: string; checked: boolean }) {
   const [busy, run] = useCall(`setting:${name}`);
@@ -45,6 +47,27 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
 }) {
   const { settings } = state;
   const shortcut = usePrettyShortcut(settings.shortcut);
+  const { factoryApps, otherApps } = groupApps(state.apps);
+
+  const renderApp = (app: AppInfo) => {
+    const count = needsYouCount(state, app.id);
+    return (
+      <Button
+        key={app.id}
+        variant="ghost"
+        size="sm"
+        aria-current={app.id === appId || undefined}
+        title={app.repo || 'No GitHub repo'}
+        className={cn(ITEM, 'shrink-0', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground')}
+        onClick={() => onSelectApp(app.id)}
+      >
+        <span className={cn('size-2 shrink-0 rounded-full', DOT[app.status])} />
+        <span className="sr-only">{app.status}</span>
+        <span className="min-w-0 flex-1 truncate text-left">{app.name}</span>
+        {count > 0 && <span className="text-xs text-attention" aria-label={`${count} need you`}>{count}</span>}
+      </Button>
+    );
+  };
 
   return (
     <nav aria-label="Factory" className="flex w-[220px] shrink-0 flex-col gap-2 border-r bg-sidebar px-2 pb-2 text-sidebar-foreground">
@@ -52,29 +75,20 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
       <div className={cn('drag flex h-10 shrink-0 items-center gap-1.5 font-medium', state.isMac ? 'pl-[70px]' : 'pl-2')}>
         <Logo className="size-4" />Factory
       </div>
-      <div className="flex min-h-9 flex-col gap-px overflow-y-auto">
-        {state.apps.map((app) => {
-          const count = needsYouCount(state, app.id);
-          return (
-            <Button
-              key={app.id}
-              variant="ghost"
-              size="sm"
-              aria-current={app.id === appId || undefined}
-              title={app.repo || 'No GitHub repo'}
-              className={cn(ITEM, 'shrink-0', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground')}
-              onClick={() => onSelectApp(app.id)}
-            >
-              <span className={cn('size-2 shrink-0 rounded-full', DOT[app.status])} />
-              <span className="sr-only">{app.status}</span>
-              <span className="min-w-0 flex-1 truncate text-left">{app.name}</span>
-              {count > 0 && <span className="text-xs text-attention" aria-label={`${count} need you`}>{count}</span>}
-            </Button>
-          );
-        })}
-        <CallButton variant="ghost" callKey="add-app" call={onAddApp} className={cn(ITEM, 'shrink-0 text-muted-foreground')}>
-          <Plus />Add app
-        </CallButton>
+      <div className="flex min-h-9 flex-col gap-2 overflow-y-auto">
+        {factoryApps.length > 0 && (
+          <section aria-labelledby="factory-section" className="flex flex-col gap-px">
+            <h2 id="factory-section" className={SECTION_TITLE}>Factory</h2>
+            {factoryApps.map(renderApp)}
+          </section>
+        )}
+        <section aria-labelledby="apps-section" className="flex flex-col gap-px">
+          <h2 id="apps-section" className={SECTION_TITLE}>Apps</h2>
+          {otherApps.map(renderApp)}
+          <CallButton variant="ghost" callKey="add-app" call={onAddApp} className={cn(ITEM, 'shrink-0 text-muted-foreground')}>
+            <Plus />Add app
+          </CallButton>
+        </section>
       </div>
       <Separator />
       <div className="flex shrink-0 flex-col gap-px">
