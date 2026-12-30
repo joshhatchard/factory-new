@@ -27,6 +27,15 @@ function setup(ctx) {
 
   ipcMain.handle('fixer:log', () => fixer.log);
   ipcMain.handle('fixer:tick', () => fixer.tick());
+  // Ticket buttons. Expected refusals come back as { error } for the window to show.
+  const onTicket = (channel, action) => ipcMain.handle(channel, async (_e, appId, number, arg) => {
+    const app = getConfig().apps.find((a) => a.id === appId);
+    if (!app?.repo) return { error: 'This app has no GitHub repo set.' };
+    try { await action(app, Number(number), arg); return { ok: true }; } catch (err) { return { error: err.message }; }
+  });
+  onTicket('fixer:run-again', (app, n) => fixer.runAgain(app, n));
+  onTicket('fixer:fix-again', (app, n, note) => fixer.fixAgain(app, n, note));
+  onTicket('fixer:merge-anyway', (app, n, sha) => fixer.mergeAnyway(app, n, sha));
 
   const toggle = (key) => () => {
     getConfig().settings[key] = !getConfig().settings[key];

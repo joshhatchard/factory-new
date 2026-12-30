@@ -6,7 +6,7 @@ const { runFile } = require('../src/main/shell');
 const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview } = require('../src/main/fixer');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
-const { UsageLedger } = require('../src/main/efficiency');
+const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
 
 function fakeGh(issues) {
   const calls = [];
@@ -201,6 +201,58 @@ test('provider quota requeues after a durable cooldown instead of needs help', a
   assert.match(s.fixer.memory['josh/app#7'].blockedReason, /cooldown/i);
 });
 
+test('a real Claude five-hour limit requeues once behind its cooldown without spending an attempt', async () => {
+  const s = setup({ engine: () => ({ ok: false, stderr: 'Claude has reached its five-hour usage limit; your limit resets later.', text: '', usage: {} }) });
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  assert.ok(s.fixer.memory['josh/app#7'].cooldownUntil > Date.now());
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 1, 'the persisted cooldown prevents a retry loop');
+});
+
+test('requeue after a post-push capacity block resumes the verified checkpoint without another fix', async () => {
+  const s = setup({ engine: (o) => {
+    if (o.mode === 'draft') return { ok: true, text: 'REVIEW: clean', usage: {} };
+    s.cfg.settings.engineRemainingPercent = { claude: 0 };
+    fs.writeFileSync(path.join(o.cwd, 'checkpoint.txt'), 'ready');
+    return { ok: true, text: 'done', usage: { sessionId: '11111111-1111-1111-1111-111111111111' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 1;
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.ok(s.fixer.memory['josh/app#7'].checkpointHead);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1);
+  s.cfg.settings.engineRemainingPercent = {};
+  await s.fixer.work(s.cfg.apps[0], s.issues[7]);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1, 'does not regenerate implementation');
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'draft').length, 1, 'reviews the checkpoint exactly once');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+});
+
+test('a changed checkpoint branch fails closed without regenerating implementation', async () => {
+  const s = setup({ engine: (o) => {
+    if (o.mode === 'draft') return { ok: true, text: 'REVIEW: clean', usage: {} };
+    s.cfg.settings.engineRemainingPercent = { claude: 0 };
+    fs.writeFileSync(path.join(o.cwd, 'checkpoint.txt'), 'ready');
+    return { ok: true, text: 'done', usage: { sessionId: '22222222-2222-2222-2222-222222222222' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 1;
+  await s.fixer.tick();
+  sh(s.repos.cloud, 'fetch', 'origin', 'factory/issue-7');
+  sh(s.repos.cloud, 'checkout', '-qB', 'factory/issue-7', 'origin/factory/issue-7');
+  fs.writeFileSync(path.join(s.repos.cloud, 'other.txt'), 'changed elsewhere');
+  sh(s.repos.cloud, 'add', '-A'); sh(s.repos.cloud, 'commit', '-qm', 'external checkpoint change'); sh(s.repos.cloud, 'push', '-q', 'origin', 'HEAD:factory/issue-7');
+  s.cfg.settings.engineRemainingPercent = {};
+  await s.fixer.work(s.cfg.apps[0], s.issues[7]);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1);
+  assert.equal(s.engineRuns.filter((run) => run.mode === 'draft').length, 0);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /changed checkpoint branch/i);
+});
+
 test('repeated persisted failure fingerprints stop another paid invocation', async () => {
   const s = setup();
   s.fixer.remember('josh/app', 7, { failureFingerprints: { 'engine-failed:broken output': 2 } });
@@ -371,6 +423,196 @@ test('without auto-merge a passing PR waits for the user', async () => {
   s.gh.pulls.checks = 'success';
   assert.equal(await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5), 'ready');
   assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'));
+});
+
+// Runs a ticket to an open PR whose first review has concerns. `on` handles
+// the calls after that: { repair(o), review(o) }.
+async function prWithConcerns(on, opts = {}) {
+  const calls = { fix: 0, repair: 0, review: 0 };
+  const s = setup({ ...opts, engine: (o) => {
+    if (o.mode === 'draft') {
+      calls.review++;
+      return calls.review === 1 ? { ok: true, text: '- missing boundary test' } : on.review(o, calls);
+    }
+    if (/BEGIN UNTRUSTED REVIEW FINDINGS/.test(o.prompt)) { calls.repair++; return on.repair(o, calls); }
+    calls.fix++;
+    fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue');
+    return { ok: true, text: 'done', usage: { sessionId: 'worker-session' } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  await s.fixer.tick();
+  const branch = 'factory/issue-7';
+  const head = () => sh(s.repos.root, '--git-dir', s.repos.remote, 'rev-parse', branch).trim();
+  const mem = () => s.fixer.memory['josh/app#7'];
+  const pr = s.gh.pulls[mem().pr];
+  Object.assign(pr, { state: 'open', mergeable: true });
+  Object.defineProperty(pr, 'head', { get: () => ({ sha: head(), ref: branch }), enumerable: true });
+  assert.equal(mem().reviewVerdict, 'concerns');
+  const tick = async () => { await s.fixer.mergeTick(); await s.fixer.drain(); };
+  const merges = () => s.gh.calls.filter((c) => c[0] === 'merge');
+  const cwd = s.engineRuns[0].cwd;
+  return { ...s, calls, head, mem, tick, merges, cwd };
+}
+const repairFile = (o) => { fs.writeFileSync(path.join(o.cwd, 'repair.txt'), 'fixed'); return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } }; };
+const clean = () => ({ ok: true, text: 'REVIEW: clean' });
+const limited = { ok: false, stderr: "You've hit your usage limit" };
+
+test('reviewer concerns go back to the worker, get a fresh review, then merge that exact head', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean }, { autoMerge: true });
+  const first = s.head();
+  await s.tick();
+  const repair = s.engineRuns.find((r) => /BEGIN UNTRUSTED REVIEW FINDINGS/.test(r.prompt));
+  assert.match(repair.prompt, /missing boundary test/);
+  assert.equal(repair.sessionId, 'worker-session', 'continues the worker that wrote the change');
+  assert.ok(!s.engineRuns.at(-1).sessionId, 'the reviewer starts fresh');
+  assert.notEqual(s.head(), first);
+  assert.equal(s.mem().reviewRepairStatus, 'reviewed');
+  assert.equal(s.mem().reviewedSha, s.head());
+  await s.tick();
+  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+});
+
+test('a repaired PR is not merged when auto-merge is off', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean });
+  await s.tick(); await s.tick();
+  assert.equal(s.mem().reviewVerdict, 'clean');
+  assert.equal(s.merges().length, 0);
+});
+
+test('a second set of concerns stops after one round and never merges', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: () => ({ ok: true, text: '- still broken' }) }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 20;
+  await s.tick(); await s.tick(); await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().reviewOutcome, /still broken/);
+  assert.match(s.mem().blockedReason, /still has concerns/);
+  assert.equal(s.merges().length, 0);
+});
+
+test('a usage limit during the repair keeps the round, sets partial edits aside, and restarts later', async () => {
+  const s = await prWithConcerns({
+    repair: (o, calls) => { if (calls.repair > 1) return repairFile(o); fs.writeFileSync(path.join(o.cwd, 'partial.txt'), 'half'); return limited; },
+    review: clean,
+  });
+  const before = s.head();
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, null);
+  assert.equal(s.head(), before, 'nothing half-finished is pushed');
+  assert.equal(sh(s.cwd, 'status', '--porcelain').trim(), '');
+  assert.match(sh(s.cwd, 'stash', 'list'), /interrupted review repair/);
+  await s.tick();
+  assert.equal(s.calls.repair, 1, 'waits for the cooldown');
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  await s.tick();
+  assert.equal(s.calls.repair, 2);
+  assert.equal(s.mem().reviewVerdict, 'clean');
+});
+
+test('a usage limit during the fresh review retries only the review', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => (calls.review === 2 ? limited : clean()) }, { autoMerge: true });
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, 'review-pending');
+  await s.tick();
+  assert.equal(s.merges().length, 0, 'unreviewed repair never merges');
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 3 });
+  assert.equal(s.mem().reviewVerdict, 'clean');
+});
+
+test('a review repair that fails local checks is not pushed', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean }, { checkCommand: 'test ! -f repair.txt' });
+  const before = s.head();
+  await s.tick();
+  assert.equal(s.head(), before);
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.equal(s.calls.review, 1);
+});
+
+test('Fix again runs another round with the owner note after Factory gave up', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => (calls.review === 2 ? { ok: true, text: '- still broken' } : clean()) });
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  s.cfg.settings.ticketAttemptLimit = 4; // used up: the button gives a fresh allowance
+  s.engineRuns.length = 0;
+  fs.writeFileSync(path.join(s.cwd, 'leftover.txt'), 'x');
+  const app = s.cfg.apps[0];
+  await s.fixer.fixAgain(app, 7, 'Use the shared helper');
+  await assert.rejects(s.fixer.fixAgain(app, 7), /already working/);
+  await s.fixer.drain();
+  // The fake repair writes the same file again, so nothing changed this time.
+  assert.match(s.engineRuns[0].prompt, /still broken[\s\S]*Use the shared helper/);
+  assert.match(sh(s.cwd, 'stash', 'list'), /earlier review repair/);
+  assert.match(s.mem().blockedReason, /made no changes/);
+});
+
+test('Merge anyway accepts concerns only for the commit shown and only with passing checks', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean });
+  const app = s.cfg.apps[0];
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, 'some-older-sha'), /changed since/);
+  s.gh.pulls.checks = 'failure';
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /checks have not passed/);
+  s.gh.pulls.checks = 'pending';
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /still running/);
+  assert.equal(s.merges().length, 0);
+  s.gh.pulls.checks = 'success';
+  await s.fixer.mergeAnyway(app, 7, s.head());
+  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
+  assert.equal(s.mem().outcome, 'merged');
+  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /no open Factory PR/);
+});
+
+test('Run again gives a capped ticket a fresh allowance and starts it', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'x.txt'), 'x'); return { ok: true, text: 'done' }; } });
+  for (let i = 0; i < 5; i++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', engine: 'claude', outcome: 'failed', usage: {} });
+  setProviderCooldown(s.fixer.dataDir, 'claude', Date.now() + 60_000);
+  assert.equal((await s.fixer.nextTickets(1)).length, 0);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /attempt limit/);
+  await s.fixer.runAgain(s.cfg.apps[0], 7);
+  while (!s.fixer.memory['josh/app#7'].pr) await new Promise((r) => setTimeout(r, 20));
+  await s.fixer.drain();
+  assert.equal(s.engineRuns.length, 1);
+  assert.equal(s.fixer.state().fixer.usage['josh/app#7'].limits.attempts, 10);
+});
+
+test('a GPT usage limit costs no attempts and waits for the stated reset', async () => {
+  const at = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  const stated = at.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const s = setup({ engine: () => ({ ok: false, stderr: '', text: `ERROR: You’ve hit your usage limit. Visit https://example.test or try again at ${stated}.` }) });
+  await s.fixer.tick();
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  const wait = s.fixer.state().fixer.cooldowns.claude - at.getTime();
+  assert.ok(Math.abs(wait) <= 61_000, `off by ${wait}ms`);
+});
+
+test('quitting mid-repair hands the PR to a person instead of leaving it stuck', async () => {
+  const s = setup();
+  s.fixer.remember('josh/app', 7, { pr: 5, reviewVerdict: 'concerns', reviewRepairStatus: 'running' });
+  await s.fixer.releaseStaleClaims();
+  assert.equal(s.fixer.memory['josh/app#7'].reviewRepairStatus, 'manual');
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /quit while repairing/);
+});
+
+test('review repairs defer without spending when two calls cannot fit, or review is unsafe', async () => {
+  const s = setup({ engine: () => { throw new Error('must not run'); } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 4;
+  s.issues[7].labels = [{ name: 'factory' }, { name: 'factory:pr-open' }];
+  s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'head-1' } };
+  s.gh.pulls.checks = 'success';
+  s.fixer.remember('josh/app', 7, { pr: 5, branch: 'factory/issue-7', checkpointHead: 'head-1', changedFiles: ['main.txt'], workerSession: { id: 's', repo: 'josh/app', issue: 7, engine: 'claude', workspace: s.fixer.workspace(s.cfg.apps[0], 0, 'factory/issue-7'), ticket: require('node:crypto').createHash('sha1').update('Make it blue\nChange the colour').digest('hex') }, reviewVerdict: 'concerns', reviewOutcome: 'actionable', reviewIncomplete: false, reviewHighRisk: false });
+  for (let n = 0; n < 3; n++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', attempt: n + 1, engine: 'claude', usage: {} });
+  await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5);
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 3);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /needs 2 more paid calls/i);
+
+  s.fixer.remember('josh/app', 7, { reviewIncomplete: true, reviewRepairStatus: null });
+  s.cfg.settings.ticketAttemptLimit = 8;
+  await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5);
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 3);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /manual review/i);
 });
 
 test('failed GitHub checks get one engine fix on the same branch, then needs help', async () => {
@@ -698,4 +940,125 @@ test('slow checks are left to GitHub unless full local checks are on', () => {
   assert.deepEqual(s.fixer.checksFor(app, dir), ['npm run lint', 'npm test']);
   s.cfg.settings.fullLocalChecks = true;
   assert.deepEqual(s.fixer.checksFor(app, dir), ['npm run lint', 'npm test', 'npm run build', 'npm run test:e2e']);
+});
+
+for (const limit of ['ticketAttemptLimit', 'ticketOutputBudget']) {
+  test(`the first review runs at the ${limit} and the reviewed head merges`, async () => {
+    const s = setup({ autoMerge: true, engine: (o) => {
+      if (o.mode === 'draft') return clean();
+      fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue');
+      return { ok: true, text: 'done', usage: { outputTokens: 25258 } };
+    } });
+    Object.assign(s.cfg.settings, { requireDiffReview: true, [limit]: limit === 'ticketAttemptLimit' ? 1 : 20000 });
+    await s.fixer.tick();
+    const mem = s.fixer.memory['josh/app#7'];
+    assert.equal(mem.reviewedSha, mem.checkpointHead);
+    Object.assign(s.gh.pulls[mem.pr], { state: 'open', mergeable: true, head: { sha: mem.checkpointHead } });
+    await s.fixer.mergeTick();
+    assert.deepEqual(s.gh.calls.find((call) => call[0] === 'merge'), ['merge', mem.pr, mem.checkpointHead]);
+    assert.deepEqual(s.engineRuns.map((run) => run.mode), ['fix', 'draft']);
+  });
+}
+
+test('Fix again can overshoot a fresh output allowance and still review and merge the repair', async () => {
+  const s = await prWithConcerns({
+    repair: (o) => { const result = repairFile(o); result.usage.outputTokens = 25258; return result; },
+    review: clean,
+  }, { autoMerge: true });
+  s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', usage: { outputTokens: 23077 } });
+  s.cfg.settings.ticketOutputBudget = 20000;
+  await s.tick();
+  assert.equal(s.calls.repair, 0, 'automatic repair is still capped');
+  await s.fixer.fixAgain(s.cfg.apps[0], 7, '');
+  await s.fixer.drain();
+  assert.equal(s.mem().reviewedSha, s.head());
+  await s.tick();
+  assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+});
+
+test('an old capped review resumes on poll, and a quota refusal leaves the extra review available', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => calls.review === 2 ? limited : clean() });
+  s.cfg.settings.ticketAttemptLimit = 2;
+  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending', reviewVerdict: null, blockedReason: 'Review findings repaired; fresh review is waiting: Configured attempt limit (2) has been reached' });
+  await s.tick();
+  assert.equal(s.calls.review, 2);
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 2);
+  await s.tick();
+  assert.equal(s.calls.review, 2, 'the provider cooldown still applies');
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  await s.tick();
+  assert.equal(s.mem().reviewedSha, s.head());
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 3 });
+});
+
+test('an over-limit review is reserved before starting and stays spent after a restart', async () => {
+  const s = setup({ engine: () => { throw new Error('interrupted review'); } });
+  const [app] = s.cfg.apps;
+  const issue = s.issues[7];
+  const opts = { engineId: 'claude', mode: 'draft' };
+  s.cfg.settings.ticketAttemptLimit = 1;
+  s.fixer.ledger.record({ repo: app.repo, issue: 7, stage: 'fix' });
+  await assert.rejects(s.fixer.runTrackedEngine(app, issue, opts, '', 'review', 'sha-1'), /interrupted review/);
+  const restarted = new Fixer({ ...s.fixer, ledger: null });
+  await assert.rejects(restarted.runTrackedEngine(app, issue, opts, '', 'review', 'sha-1'), /attempt limit/);
+  await assert.rejects(restarted.runTrackedEngine(app, issue, opts, '', 'retry'), /attempt limit/);
+  await assert.rejects(restarted.runTrackedEngine(app, issue, opts, '', 'review', 'sha-2'), /interrupted review/);
+  assert.equal(s.engineRuns.length, 2);
+});
+
+test('pause, reserve, provider cooldown and repeated failures still stop an over-limit review', async () => {
+  const s = setup();
+  const [app] = s.cfg.apps;
+  const settings = s.cfg.settings;
+  settings.ticketAttemptLimit = 1;
+  s.fixer.ledger.record({ repo: app.repo, issue: 7, stage: 'fix' });
+  const review = () => s.fixer.runTrackedEngine(app, s.issues[7], { engineId: 'claude', mode: 'draft' }, '', 'review', 'head');
+  settings.fixerPaused = true;
+  await assert.rejects(review(), /paused/);
+  settings.fixerPaused = false;
+  settings.engineRemainingPercent = { claude: 0 };
+  await assert.rejects(review(), /reserve/);
+  settings.engineRemainingPercent = {};
+  setProviderCooldown(s.fixer.dataDir, 'claude', Date.now() + 60_000);
+  await assert.rejects(review(), /usage limit/);
+  setProviderCooldown(s.fixer.dataDir, 'claude', 0);
+  s.fixer.remember(app.repo, 7, { failureFingerprints: { timeout: 2 } });
+  await assert.rejects(review(), /failure repeated/);
+  assert.equal(s.engineRuns.length, 0);
+});
+
+test('Fix again without a note on a pending review ignores findings from the previous commit', async () => {
+  const s = await prWithConcerns({ repair: repairFile, review: clean });
+  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending' });
+  await s.fixer.fixAgain(s.cfg.apps[0], 7);
+  await s.fixer.drain();
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 2 });
+});
+
+test('a child does not wait on its parent or dependencies mentioned only in the original comment', async () => {
+  const s = setup();
+  s.issues[7].body = 'Part of #4.\n\n## What to change\n\nChange the colour.\n\n## Original comment\n\n> Change the colour. Export depends on #4.';
+  assert.equal((await s.fixer.nextTicket()).issue.number, 7);
+});
+
+test('a failed extra review stays held until the owner asks for only the review', async () => {
+  const s = await prWithConcerns({
+    repair: repairFile,
+    review: (o, calls) => calls.review === 2 ? { ok: false, error: 'Review failed' } : clean(),
+  }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 2;
+  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending' });
+  await s.tick();
+  await s.tick();
+  assert.equal(s.calls.review, 2);
+  assert.equal(s.mem().reviewRepairStatus, 'review-pending');
+  assert.match(s.mem().blockedReason, /attempt limit/);
+  assert.deepEqual(s.mem().extraReviewHeads, [s.head()]);
+  assert.equal(s.merges().length, 0);
+  await s.fixer.fixAgain(s.cfg.apps[0], 7);
+  await s.fixer.drain();
+  await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 3 });
+  assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
 });

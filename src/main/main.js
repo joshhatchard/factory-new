@@ -144,14 +144,17 @@ function showWindow(tab) {
     return;
   }
   mainWindow = new BrowserWindow({
-    width: 960,
-    height: 680,
+    width: 1180,
+    height: 760,
+    minWidth: 900,
+    minHeight: 600,
     title: 'Factory',
-    backgroundColor: '#111113',
+    backgroundColor: '#08090a',
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' } : {}),
     autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
-  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { hash: tab || '' });
+  mainWindow.loadFile(path.join(__dirname, '..', 'ui-dist', 'index.html'), { hash: tab || '' });
   mainWindow.on('closed', () => (mainWindow = null));
 }
 

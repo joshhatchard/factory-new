@@ -47,6 +47,41 @@ test('retry accounting counts repair semantics, not successful planned workers o
   assert.equal(ledger.ticket('me/app', 9).retries, 1);
 });
 
+test('ledger preserves zero-usage failures without charging them, but charges later successful work', () => {
+  const ledger = new UsageLedger(tmpdir());
+  const zero = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  ledger.record({ repo: 'me/app', issue: 9, stage: 'intake', engine: 'claude', usage: zero, outcome: 'failed', reason: 'intake-failed' });
+  ledger.record({ repo: 'me/app', issue: 9, stage: 'fix', engine: 'claude', usage: zero, outcome: 'failed' });
+  ledger.record({ repo: 'me/app', issue: 9, stage: 'fix', engine: 'codex', usage: zero, outcome: 'success' });
+  ledger.record({ repo: 'me/app', issue: 9, stage: 'retry', repairOf: 'fix:1', engine: 'codex', usage: zero, outcome: 'success' });
+  const history = ledger.ticket('me/app', 9);
+  assert.equal(history.runs.length, 4, 'raw operational history remains intact');
+  assert.deepEqual(history.stageAttempts, { fix: 1, retry: 1 });
+  assert.equal(history.paidAttempts, 2);
+  assert.equal(history.retries, 1);
+  assert.equal(spendGate(history, { ticketAttemptLimit: 5 }).ok, true);
+});
+
+test('unknown or usage-bearing failures remain paid while explicit quota denial without usage does not', () => {
+  const ledger = new UsageLedger(tmpdir());
+  ledger.record({ repo: 'me/app', issue: 10, stage: 'fix', engine: 'claude', usage: {}, outcome: 'failed' });
+  ledger.record({ repo: 'me/app', issue: 10, stage: 'retry', repairOf: 'fix:1', engine: 'claude', usage: { outputTokens: 2 }, outcome: 'failed' });
+  ledger.record({ repo: 'me/app', issue: 10, stage: 'retry', repairOf: 'fix:2', engine: 'claude', usage: {}, outcome: 'failed', reason: 'rate-limited' });
+  const history = ledger.ticket('me/app', 10);
+  assert.equal(history.paidAttempts, 2);
+  assert.equal(history.retries, 1);
+});
+
+test('a failed call with cache writes is paid work even when input, output, and cache reads are zero', () => {
+  const ledger = new UsageLedger(tmpdir());
+  ledger.record({ repo: 'me/app', issue: 11, stage: 'fix', engine: 'claude', outcome: 'failed', usage: {
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1,
+  } });
+  const history = ledger.ticket('me/app', 11);
+  assert.equal(history.paidAttempts, 1);
+  assert.deepEqual(history.stageAttempts, { fix: 1 });
+});
+
 test('stage 2: scheduler blocks overlapping unknown work but permits independent paths', () => {
   assert.equal(scopesOverlap(['src/a.js'], ['src/b.js']), false);
   assert.equal(scopesOverlap([], ['src/b.js']), true);
@@ -167,4 +202,15 @@ test('structured CLI events decode replies and Claude/Codex usage without invent
   assert.equal(codex.usage.sessionId, 't-1');
   assert.equal(codex.usage.cacheReadTokens, 2);
   assert.equal(codex.usage.cacheWriteTokens, null);
+});
+
+test('usage-limit messages from both CLIs give a reset time', () => {
+  const { quotaResetAt } = require('../src/main/efficiency');
+  const now = new Date(2026, 11, 27, 22, 0).getTime();
+  const at = (...d) => new Date(...d).getTime() + 60_000;
+  assert.equal(quotaResetAt('try again at Dec 28th, 2026 12:33 AM.', now), at(2026, 11, 28, 0, 33));
+  assert.equal(quotaResetAt("You've hit your 5-hour limit · resets 10:20pm (Australia/Sydney)", now), at(2026, 11, 27, 22, 20));
+  assert.equal(quotaResetAt('resets 3am', now), at(2026, 11, 28, 3, 0));
+  assert.equal(quotaResetAt('resets Jan 1 at 5am', now), at(2027, 0, 1, 5, 0));
+  for (const odd of ['rate limit', 'resets 9:55pm', 'try again at Mar 3rd, 2029 1:00 AM', null]) assert.equal(quotaResetAt(odd, now), now + 300_000);
 });

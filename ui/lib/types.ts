@@ -1,0 +1,146 @@
+// The shapes the main process sends to the windows. See state() in main.js,
+// feedback.js, ticketService.js and fixer.js.
+export type TicketState = 'new' | 'drafting' | 'draft' | 'approved' | 'working' | 'prOpen' | 'needsHelp' | 'split';
+
+export interface Ticket {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: TicketState;
+  engine: string | null;
+  labels: string[];
+  updatedAt: string;
+  closed: boolean;
+  reason?: string | null;
+}
+
+export interface AppInfo {
+  id: string;
+  name: string;
+  path: string;
+  repo: string | null;
+  runCommand: string;
+  branch: string;
+  autoPull: boolean;
+  engine: string | null;
+  checkCommand: string;
+  status: 'stopped' | 'running' | 'crashed';
+  check: { at: number; status: string; reason: string | null } | null;
+}
+
+export interface CustomEngine {
+  id: string;
+  name?: string;
+  command: string;
+  canDraft?: boolean;
+}
+
+export interface Settings {
+  autoApprove: boolean;
+  autoMerge: boolean;
+  pollSeconds: number;
+  shortcut: string;
+  defaultEngine: string;
+  fixerPaused: boolean;
+  openAtLogin: boolean;
+  showInDock: boolean;
+  parallelTickets: number;
+  fullLocalChecks: boolean;
+  fastModel: string;
+  normalModel: string;
+  complexModel: string;
+  plannerModel: string;
+  codexEffort: 'low' | 'medium' | 'high' | 'xhigh';
+  ticketOutputBudget: number;
+  ticketAttemptLimit: number;
+  usageReservePercent: number;
+  engineRemainingPercent: Record<string, number | ''>;
+  allowAlternateEngine: boolean;
+  requireDiffReview: boolean;
+  customEngines: CustomEngine[];
+}
+
+export interface Engine {
+  id: string;
+  name: string;
+  builtIn: boolean;
+  canDraft: boolean;
+  installed: boolean;
+}
+
+export interface Job {
+  appId: string;
+  repo: string;
+  number: number;
+  title: string;
+  engine: string;
+  step: string;
+}
+
+export interface Memory {
+  blockedReason?: string | null;
+  pr?: number;
+  checkpointHead?: string;
+  reviewVerdict?: 'clean' | 'concerns' | null;
+  reviewOutcome?: string;
+  reviewedSha?: string | null;
+  reviewRepairStatus?: 'running' | 'review-pending' | 'reviewed' | 'manual' | null;
+  reviewIncomplete?: boolean;
+  reviewHighRisk?: boolean;
+  outcomeRecorded?: boolean;
+  outcome?: string;
+  mergedAt?: number;
+  brainRefreshDeferred?: boolean;
+  extraReviewHeads?: string[];
+  extraAttempts?: number;
+  extraOutput?: number;
+}
+
+export interface Usage {
+  paidAttempts: number;
+  retries: number;
+  totals: { inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null };
+  limits: { attempts: number; output: number };
+}
+
+export interface LogEntry {
+  t: number;
+  line: string;
+  kind?: 'app' | 'factory' | 'install';
+}
+
+export interface PendingTicket {
+  id: string;
+  appId: string;
+  title: string;
+  step: string;
+}
+
+export interface FeedbackInit {
+  screenshot: string | null;
+  apps: { id: string; name: string; repo: string | null }[];
+  defaultAppId: string | null;
+  autoApprove: boolean;
+  needsPermission: boolean;
+}
+
+export interface FactoryState {
+  apps: AppInfo[];
+  selectedAppId: string | null;
+  settings: Settings;
+  canOpenAtLogin: boolean;
+  isMac: boolean;
+  tickets?: Record<string, { items: Ticket[]; error: string | null; at: number }>;
+  pendingTickets?: PendingTicket[];
+  shortcutError?: string | null;
+  screenPermission?: string;
+  fixer?: {
+    cooldowns: Record<string, number>;
+    jobs: Job[];
+    lastError: string | null;
+    log: LogEntry[];
+    usage: Record<string, Usage>;
+    memory: Record<string, Memory>;
+  };
+}

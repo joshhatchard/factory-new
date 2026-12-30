@@ -16,10 +16,15 @@ function fakeGh() {
     uploadScreenshot: async (repo, file, name) => { calls.push(['upload', name]); return `https://github.com/${repo}/blob/factory-screenshots/.factory/screens/${name}?raw=true`; },
     createIssue: async (repo, f) => { n++; issues[n] = { number: n, ...f, labels: f.labels.map((name) => ({ name })) }; calls.push(['create', f]); return issues[n]; },
     updateIssue: async (repo, num, f) => { Object.assign(issues[num], f); calls.push(['update', f]); return issues[num]; },
-    getIssue: async (repo, num) => issues[num],
+    getIssue: async (repo, num) => { calls.push(['get', num]); return issues[num]; },
     comment: async (repo, num, body) => calls.push(['comment', num, body]),
     setIssueLabels: async (repo, num, labels) => { issues[num].labels = labels.map((name) => ({ name })); calls.push(['labels', labels]); },
-    listIssues: async () => Object.values(issues).map((i) => ({ updated_at: new Date().toISOString(), ...i, html_url: 'u' })),
+    listIssues: async (repo, label, state = 'open') => {
+      calls.push(['list', repo, label, state]);
+      return Object.values(issues)
+        .filter((i) => (state === 'all' || (i.state || 'open') === state) && i.labels.some((l) => (l.name || l) === label))
+        .map((i) => ({ state: 'open', updated_at: new Date().toISOString(), ...i, html_url: 'u' }));
+    },
     updatePull: async (repo, n, f) => calls.push(['updatePull', n, f]),
     api: async (p) => p.includes('/pulls?') ? [{ number: 55 }] : (p.includes('/comments') ? [{ body: 'Factory: Claude Code is working' }, { body: 'GitHub checks still fail on PR #3.\n\nWhat you can do: click **Try again**' }] : []),
   };
@@ -167,4 +172,167 @@ test('ticket size is labelled', async () => {
   const { svc } = setup({ draftText: '{"title":"Fix typo in header","size":"small"}' });
   const issue = await svc.file({ appId: 'a', comment: 'typo' });
   assert.ok(issue.labels.includes('size:small'));
+});
+
+const { originalComment, readMeta } = require('../src/main/tickets');
+const { fixPrompt, reviewPrompt } = require('../src/main/fixer');
+const { stateOf, sizeOf } = require('../src/main/labels');
+const requests = 'Fix paste, make the sidebar blue, add export';
+const unrelated = {
+  title: 'Fix paste and update the sidebar and export',
+  problem: requests,
+  size: 'small',
+  parts: [
+    { title: 'Fix paste', problem: 'Make paste work', size: 'small' },
+    { title: 'Make the sidebar blue', problem: 'Change the sidebar colour' },
+    { title: 'Add export', problem: 'Export the project', size: 'large' },
+  ],
+};
+
+test('a transient child label failure is retried while filing', async () => {
+  const { svc, gh } = setup({ autoApprove: true, draftText: JSON.stringify(unrelated) });
+  const setLabels = gh.setIssueLabels;
+  let attempts = 0;
+  gh.setIssueLabels = async (repo, number, names) => {
+    if (number === 2 && ++attempts === 1) throw new Error('Temporary label failure');
+    await setLabels(repo, number, names);
+  };
+  await svc.file({ appId: 'a', comment: requests });
+  assert.equal(attempts, 2);
+  assert.equal(stateOf(gh.issues[2].labels), 'approved');
+  assert.equal(svc.issues.a.items.find((item) => item.number === 2)?.state, 'approved');
+});
+
+test('a new service recovers a failed split child with its original draft state and size', async () => {
+  const { svc, gh, cfg, dataDir } = setup({ draftText: JSON.stringify(unrelated) });
+  const setLabels = gh.setIssueLabels;
+  let attempts = 0;
+  gh.setIssueLabels = async (repo, number, names) => {
+    if (number === 2) {
+      attempts++;
+      throw new Error('Persistent label failure');
+    }
+    await setLabels(repo, number, names);
+  };
+  await svc.file({ appId: 'a', comment: requests });
+  assert.ok(attempts >= 2 && attempts <= 4);
+  assert.deepEqual(gh.issues[2].labels, []);
+  assert.ok(!svc.issues.a.items.some((item) => item.number === 2));
+
+  cfg.settings.autoApprove = true;
+  gh.setIssueLabels = setLabels;
+  const restarted = new TicketService({ getConfig: () => cfg, gh, dataDir });
+  gh.calls.length = 0;
+  await Promise.all([restarted.refresh('a'), restarted.refresh('a')]);
+  assert.equal(gh.calls.filter((call) => call[0] === 'labels').length, 1);
+  assert.equal(restarted.issues.a.items.find((item) => item.number === 2)?.state, 'draft');
+  assert.equal(sizeOf(gh.issues[2].labels), 'small');
+  gh.calls.length = 0;
+  await restarted.refresh('a');
+  assert.deepEqual(gh.calls, [['list', 'josh/variant', 'factory', 'all']]);
+});
+
+test('refresh after an interrupted split leaves closed and manually labelled children alone', async () => {
+  const { svc, gh, cfg, dataDir } = setup({ autoApprove: true, draftText: JSON.stringify(unrelated) });
+  const update = gh.updateIssue;
+  gh.updateIssue = async (repo, number, fields) => {
+    await update(repo, number, fields);
+    if (stateOf(fields.labels) === 'split') throw new Error('Interrupted after updating parent');
+  };
+  await assert.rejects(svc.file({ appId: 'a', comment: requests }), /Interrupted/);
+  assert.deepEqual(gh.issues[4].labels, []);
+  gh.issues[2].state = 'closed';
+  gh.issues[3].labels = [{ name: 'manual' }];
+
+  const restarted = new TicketService({ getConfig: () => cfg, gh, dataDir });
+  gh.calls.length = 0;
+  await restarted.refresh('a');
+  assert.deepEqual(gh.issues[2].labels, []);
+  assert.deepEqual(gh.issues[3].labels, [{ name: 'manual' }]);
+  assert.equal(stateOf(gh.issues[4].labels), 'approved');
+  assert.equal(sizeOf(gh.issues[4].labels), 'large');
+  assert.equal(gh.calls.filter((call) => call[0] === 'labels').length, 1);
+  gh.calls.length = 0;
+  await restarted.refresh('a');
+  assert.deepEqual(gh.calls, [['list', 'josh/variant', 'factory', 'all']]);
+});
+
+test('refresh leaves announced children alone if the parent was never marked split', async () => {
+  const { svc, gh, cfg, dataDir } = setup({ autoApprove: true, draftText: JSON.stringify(unrelated) });
+  gh.updateIssue = async () => { throw new Error('Parent update failed'); };
+  await assert.rejects(svc.file({ appId: 'a', comment: requests }), /Parent update failed/);
+  assert.ok(gh.calls.some((call) => call[0] === 'comment'));
+  const restarted = new TicketService({ getConfig: () => cfg, gh, dataDir });
+  gh.calls.length = 0;
+  await restarted.refresh('a');
+  assert.deepEqual(gh.calls, [['list', 'josh/variant', 'factory', 'all']]);
+  assert.deepEqual(gh.issues[2].labels, []);
+});
+
+test('short unrelated requests split at any size, retain context and deduplicate to the parent', async () => {
+  const { svc, gh, runs, dataDir } = setup({ draftText: JSON.stringify(unrelated) });
+  const screenshotPath = path.join(dataDir, 'shot.png');
+  fs.writeFileSync(screenshotPath, 'shot');
+  const parent = await svc.file({ appId: 'a', comment: requests, screenshotPath });
+  assert.match(runs[0].prompt, /Do not read the code/);
+  assert.match(runs[0].prompt, /unrelated requests.*any size/i);
+  const children = Object.values(gh.issues).filter((i) => i.number !== parent.number);
+  assert.equal(stateOf(parent.labels), 'split');
+  assert.deepEqual(children.map((child) => sizeOf(child.labels)), ['small', 'medium', 'large']);
+  for (const child of children) {
+    assert.match(child.body, /Only this part is in scope. The rest is handled in other tickets./);
+    assert.equal(originalComment(child.body), requests);
+    assert.ok(readMeta(child.body).screenshot);
+    assert.equal(fs.readFileSync(svc.localScreenshot(child), 'utf8'), 'shot');
+    assert.match(fixPrompt({ issue: child, checks: [] }), /Only this part is in scope/);
+    assert.match(reviewPrompt({ issue: child }), /Only this part is in scope/);
+  }
+  const listIssues = gh.listIssues;
+  gh.listIssues = async (...args) => (await listIssues(...args)).reverse();
+  const duplicate = await svc.file({ appId: 'a', comment: requests });
+  assert.equal(duplicate.number, parent.number);
+  assert.equal(Object.keys(gh.issues).length, 4);
+  const paste = children[0];
+  svc.runEngine = async (o) => {
+    runs.push(o);
+    return { ok: true, text: JSON.stringify({ ...unrelated, title: 'Repair paste', problem: 'Paste should work' }) };
+  };
+  await svc.tidy('a', paste.number);
+  assert.match(runs.at(-1).prompt, /Make paste work/);
+  assert.doesNotMatch(runs.at(-1).prompt, /make the sidebar blue|add export/i);
+  assert.match(paste.body, /^Part of #1\./);
+  assert.match(paste.body, /Only this part is in scope/);
+  assert.match(paste.body, /Paste should work/);
+  assert.equal(originalComment(paste.body), requests);
+  assert.ok(svc.localScreenshot(paste));
+  assert.equal(Object.keys(gh.issues).length, 4);
+});
+
+test('a single small request and an oversized split both stay as full tickets', async () => {
+  for (const parts of [unrelated.parts.slice(0, 1), [...unrelated.parts, { title: 'Fourth', problem: 'Fix the menu' }, { title: 'Fifth', problem: 'Change the title' }]]) {
+    const comment = parts.length === 1 ? 'Fix paste' : requests + ', fix the menu, change the title';
+    const { svc, gh } = setup({ draftText: JSON.stringify({ ...unrelated, problem: parts[0].problem, parts }) });
+    const parent = await svc.file({ appId: 'a', comment });
+    assert.equal(Object.keys(gh.issues).length, 1);
+    assert.equal(stateOf(parent.labels), 'draft');
+    assert.equal(originalComment(parent.body), comment);
+    if (parts.length > 4) assert.ok(parent.body.includes(`## What to change\n\n${comment}`));
+  }
+});
+
+test('partial child creation leaves only the full parent runnable', async () => {
+  const { svc, gh } = setup({ autoApprove: true, draftText: JSON.stringify({ ...unrelated, size: 'large', problem: 'Only paste' }) });
+  const create = gh.createIssue;
+  gh.createIssue = async (repo, fields) => {
+    if (fields.title === unrelated.parts[1].title) {
+      await create(repo, fields); // GitHub may create the child before the response is lost.
+      throw new Error('Lost response');
+    }
+    return create(repo, fields);
+  };
+  const parent = await svc.file({ appId: 'a', comment: requests });
+  assert.equal(stateOf(parent.labels), 'approved');
+  assert.match(parent.body, /## What to change\n\nFix paste, make the sidebar blue, add export/);
+  assert.deepEqual(Object.values(gh.issues).filter((issue) => stateOf(issue.labels) === 'approved').map((issue) => issue.number), [parent.number]);
+  assert.equal((await svc.file({ appId: 'a', comment: requests })).number, parent.number);
 });
