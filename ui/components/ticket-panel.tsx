@@ -4,6 +4,7 @@ import { EngineSelect } from '@/components/engine-select';
 import { Markdown } from '@/components/markdown';
 import { StatusIcon } from '@/components/status-icon';
 import { TicketActions } from '@/components/ticket-actions';
+import { TicketReference } from '@/components/ticket-reference';
 import { TicketBody } from '@/components/ticket-body';
 import { UsageMeters } from '@/components/usage-meters';
 import { Button } from '@/components/ui/button';
@@ -56,7 +57,7 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
     >
       <header className="drag flex items-center gap-2 border-b py-2 pr-2 pl-4">
         <StatusIcon icon={view.icon} tone={view.tone} label={view.status} />
-        <span className="font-mono text-xs text-muted-foreground">#{view.number}</span>
+        <TicketReference view={view} />
         <span className="flex-1 text-xs text-muted-foreground">{view.status}</span>
         <Button variant="ghost" size="sm" onClick={() => factory().openUrl(ticket.url)}>
           <ExternalLink />GitHub
@@ -79,8 +80,11 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
           <div>
             <p className="font-semibold">{view.headline}</p>
             <p className="break-words text-secondary-foreground">{view.detail}</p>
+            {view.ciNotice && <p className="break-words text-secondary-foreground">{view.ciNotice}</p>}
           </div>
-          <TicketActions view={view} appId={appId} checkpointHead={memory?.checkpointHead} onOpenSettings={onOpenSettings} />
+          {view.actions.length
+            ? <TicketActions view={view} appId={appId} checkpointHead={memory?.checkpointHead} onOpenSettings={onOpenSettings} />
+            : <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
         </section>
 
         {view.notes && (

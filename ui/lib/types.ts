@@ -58,6 +58,7 @@ export interface Settings {
   engineRemainingPercent: Record<string, number | ''>;
   allowAlternateEngine: boolean;
   requireDiffReview: boolean;
+  followUpDailyLimit: number;
   customEngines: CustomEngine[];
 }
 
@@ -81,6 +82,8 @@ export interface Job {
 export interface Memory {
   blockedReason?: string | null;
   pr?: number;
+  ciWait?: { head: string; since: number } | null;
+  followUp?: { issue?: number; commentOnly?: string } | null;
   checkpointHead?: string;
   reviewVerdict?: 'clean' | 'concerns' | null;
   reviewOutcome?: string;

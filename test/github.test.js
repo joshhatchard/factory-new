@@ -101,3 +101,18 @@ test('mergePull falls back when squash merges are turned off', async () => {
   assert.equal(res.merged, true);
   assert.deepEqual(methods, ['squash', 'merge']);
 });
+
+test('a required context missing from otherwise successful checks is waiting to start', async () => {
+  const gh = makeGh(async (args) => {
+    const endpoint = args.at(-1);
+    const data = endpoint.includes('/check-runs?') ? {
+      total_count: 1, check_runs: [{ name: 'Lint', status: 'completed', conclusion: 'success' }],
+    } : endpoint.endsWith('/status') ? { total_count: 0, statuses: [] }
+      : endpoint.includes('/rules/') ? [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Tests', integration_id: 15368 }] } }]
+      : { name: 'main', protection: { required_status_checks: { contexts: ['Lint'] } } };
+    return { code: 0, stdout: JSON.stringify(data), stderr: '' };
+  });
+  assert.deepEqual(await gh.checksState('o/r', 's', { details: true, base: 'main' }), {
+    state: 'pending', notStarted: true, queuedAt: null,
+  });
+});

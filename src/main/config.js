@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   engineRemainingPercent: {},
   allowAlternateEngine: false,
   requireDiffReview: true,
+  followUpDailyLimit: 3,
   customEngines: [],
 };
 
@@ -41,6 +42,9 @@ function normalize(raw) {
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
   if (!['low', 'medium', 'high', 'xhigh'].includes(cfg.settings.codexEffort)) cfg.settings.codexEffort = DEFAULT_SETTINGS.codexEffort;
+  if (!Number.isInteger(cfg.settings.followUpDailyLimit) || cfg.settings.followUpDailyLimit < 0) {
+    cfg.settings.followUpDailyLimit = DEFAULT_SETTINGS.followUpDailyLimit;
+  }
   if (!Array.isArray(cfg.settings.customEngines)) cfg.settings.customEngines = [];
   if (!cfg.settings.engineRemainingPercent || typeof cfg.settings.engineRemainingPercent !== 'object' || Array.isArray(cfg.settings.engineRemainingPercent)) cfg.settings.engineRemainingPercent = {};
   for (const [engine, remaining] of Object.entries(cfg.settings.engineRemainingPercent)) {

@@ -24,7 +24,10 @@ export interface TicketView {
   reason: string;
   notes: string | null;
   notesTitle: string;
-  actions: { id: ActionId; label: string }[];
+  actions: { id: ActionId; label: string; primary: boolean }[];
+  prNumber: number | null;
+  summary: string;
+  ciNotice: string | null;
   tools: { edit: boolean; tidy: boolean; close: boolean };
   engineId: string;
   liveEngine: string | null;
@@ -110,12 +113,18 @@ function approved(mem: Memory, engineId: string, ctx: TicketContext): Outcome {
   if (ctx.settings.fixerPaused) return queued('Fixing is paused.', 'Resume fixing to start this ticket.', { reason: 'Paused', actions: ['resume'] });
   const dependency = blocked.match(/^Depends on #(\d+)/);
   if (dependency) return queued(`Waiting for #${dependency[1]} to be finished.`, 'It starts by itself after that.', { icon: 'waiting', reason: `Waiting for #${dependency[1]}` });
-  if (/overlapping|file scope/i.test(blocked)) return queued('Waiting for another ticket to finish.', 'They may change the same files. It starts by itself.', { icon: 'waiting', reason: 'Waiting for another ticket' });
+  if (/overlapping|file scope/i.test(blocked)) return queued('Waiting for another ticket that may change the same files.', 'It starts by itself when that ticket finishes.', { icon: 'waiting', reason: 'Waiting for another ticket' });
   if (until || COOLDOWN.test(blocked)) {
     const when = until ? ` at ${clockTime(until)}` : ' soon';
     return queued('The engine hit its usage limit.', `It resets${when} and this starts by itself. You can also pick another engine.`, { icon: 'waiting', reason: `Engine resets${when}` });
   }
   return queued('Waiting for its turn.', 'Factory starts it by itself. Nothing to do.', blocked ? { reason: plain(blocked), detail: plain(blocked) } : {});
+}
+
+function ciNotice(mem: Memory): string | null {
+  if (!mem.ciWait) return null;
+  const minutes = Math.floor((Date.now() - mem.ciWait.since) / 60_000);
+  return minutes >= 10 ? `GitHub has not started checks for this PR yet (waiting ${minutes} min). Nothing is wrong with the code.` : null;
 }
 
 function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
@@ -138,6 +147,12 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
     });
   }
   if (concerns || status === 'manual') {
+    if (blocked.startsWith('A reviewer found a real bug')) {
+      return held(blocked, 'Open the PR to see the change and the review findings.', blocked);
+    }
+    if (blocked.startsWith('The review could not be classified')) {
+      return needs('Held', blocked, 'Read the review before deciding what to do.', ['open-pr', ...heldActions.filter((action) => action !== 'open-pr')], { ...found, reason: blocked });
+    }
     // Mirrors maybeStartReviewRepair: will Factory still act on these notes?
     const repairComing = !status && !!mem.reviewOutcome?.trim() && !mem.reviewIncomplete && !mem.reviewHighRisk && settings.requireDiffReview !== false && !LIMIT.test(blocked);
     if (repairComing) {
@@ -149,6 +164,8 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
     const why = /still has concerns/.test(blocked) ? 'Factory already tried to fix it once. ' : blocked && !LIMIT.test(blocked) ? `${plain(blocked)}. ` : LIMIT.test(blocked) ? 'Fixing the notes would pass this ticket\'s limit. ' : '';
     return held(concerns ? 'The reviewer has concerns about this change.' : 'This change needs you before it can merge.', `${why.replace(/\.\. $/, '. ')}Fix it again or merge it anyway.`, concerns ? 'Review concerns' : 'Needs a manual review');
   }
+  const notice = ciNotice(mem);
+  if (notice) return review(notice, 'Factory will continue when the checks finish.', { reason: notice });
   const ready = mem.reviewVerdict === 'clean' && mem.reviewedSha === mem.checkpointHead;
   if (NEVER_MERGES.test(blocked) && !(settings.autoMerge === false && ready)) {
     return needs('Held', 'Factory will not merge this one by itself.', `${plain(blocked).replace(/^./, (c) => c.toUpperCase())}. Check the PR, then merge it.`, heldActions, { ...found, reason: 'Needs you to merge' });
@@ -163,7 +180,10 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
 function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, engineId: string, ctx: TicketContext): Outcome {
   if (job) return working('An engine is working on this ticket.', job.step, job.step);
   const merged = mem.outcome === 'merged' || mem.outcomeRecorded;
-  if (merged) return done('Merged', 'merged', 'This fix is merged.', 'Nothing to do.', 'done');
+  if (merged) return {
+    ...done('Merged', 'merged', 'This fix is merged.', mem.followUp?.commentOnly || 'Nothing to do.', 'done'),
+    actions: ['open-pr'],
+  };
   if (ticket.closed) return done('Closed', 'closed', 'This ticket is closed.', 'Nothing to do.');
   switch (ticket.state) {
     case 'split': return done('Split up', 'split', 'This ticket was split into smaller ones.', 'Work happens on those. You can close this one.');
@@ -182,6 +202,7 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
   const engineId = ticket.engine || ctx.appEngine || ctx.settings.defaultEngine || 'claude';
   const result = outcome(ticket, mem, job, engineId, ctx);
   const prUrl = mem.pr ? `https://github.com/${ctx.repo}/pull/${mem.pr}` : null;
+  const notice = result.group !== 'done' ? ciNotice(mem) : null;
   const openTicket = !ticket.closed && !mem.outcomeRecorded;
   const busy = !!job || ticket.state === 'drafting' || ticket.state === 'working';
   return {
@@ -196,7 +217,10 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
     reason: result.reason || (result.group === 'done' ? result.status : ''),
     notes: result.notes || null,
     notesTitle: result.notesTitle || '',
-    actions: (result.actions || []).filter((id) => id !== 'open-pr' || prUrl).map((id) => ({ id, label: LABELS[id] })),
+    actions: (result.actions || []).filter((id) => id !== 'open-pr' || prUrl).map((id, index) => ({ id, label: LABELS[id], primary: index === 0 })),
+    summary: mem.followUp?.commentOnly || (result.reason?.endsWith('.') ? result.reason : result.headline),
+    ciNotice: notice === result.headline ? null : notice,
+    prNumber: mem.pr ?? null,
     tools: {
       edit: openTicket && !busy && ['new', 'draft', 'needsHelp', 'approved'].includes(ticket.state),
       tidy: openTicket && !busy,

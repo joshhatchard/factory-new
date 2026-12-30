@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { runFile } = require('../src/main/shell');
-const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview } = require('../src/main/fixer');
+const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview, parseReview } = require('../src/main/fixer');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
@@ -432,7 +432,7 @@ async function prWithConcerns(on, opts = {}) {
   const s = setup({ ...opts, engine: (o) => {
     if (o.mode === 'draft') {
       calls.review++;
-      return calls.review === 1 ? { ok: true, text: '- missing boundary test' } : on.review(o, calls);
+      return calls.review === 1 ? (on.initial || findings({ severity: 'blocker', text: 'The boundary deletes saved data.' })) : on.review(o, calls);
     }
     if (/BEGIN UNTRUSTED REVIEW FINDINGS/.test(o.prompt)) { calls.repair++; return on.repair(o, calls); }
     calls.fix++;
@@ -447,12 +447,12 @@ async function prWithConcerns(on, opts = {}) {
   const pr = s.gh.pulls[mem().pr];
   Object.assign(pr, { state: 'open', mergeable: true });
   Object.defineProperty(pr, 'head', { get: () => ({ sha: head(), ref: branch }), enumerable: true });
-  assert.equal(mem().reviewVerdict, 'concerns');
   const tick = async () => { await s.fixer.mergeTick(); await s.fixer.drain(); };
   const merges = () => s.gh.calls.filter((c) => c[0] === 'merge');
   const cwd = s.engineRuns[0].cwd;
   return { ...s, calls, head, mem, tick, merges, cwd };
 }
+const findings = (...items) => ({ ok: true, text: `REVIEW: findings\n${JSON.stringify(items)}` });
 const repairFile = (o) => { fs.writeFileSync(path.join(o.cwd, 'repair.txt'), 'fixed'); return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } }; };
 const clean = () => ({ ok: true, text: 'REVIEW: clean' });
 const limited = { ok: false, stderr: "You've hit your usage limit" };
@@ -462,7 +462,7 @@ test('reviewer concerns go back to the worker, get a fresh review, then merge th
   const first = s.head();
   await s.tick();
   const repair = s.engineRuns.find((r) => /BEGIN UNTRUSTED REVIEW FINDINGS/.test(r.prompt));
-  assert.match(repair.prompt, /missing boundary test/);
+  assert.match(repair.prompt, /boundary deletes saved data/);
   assert.equal(repair.sessionId, 'worker-session', 'continues the worker that wrote the change');
   assert.ok(!s.engineRuns.at(-1).sessionId, 'the reviewer starts fresh');
   assert.notEqual(s.head(), first);
@@ -480,14 +480,14 @@ test('a repaired PR is not merged when auto-merge is off', async () => {
   assert.equal(s.merges().length, 0);
 });
 
-test('a second set of concerns stops after one round and never merges', async () => {
+test('unclassified free-text findings after a repair stop and never merge', async () => {
   const s = await prWithConcerns({ repair: repairFile, review: () => ({ ok: true, text: '- still broken' }) }, { autoMerge: true });
   s.cfg.settings.ticketAttemptLimit = 20;
   await s.tick(); await s.tick(); await s.tick();
   assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
   assert.equal(s.mem().reviewRepairStatus, 'manual');
   assert.match(s.mem().reviewOutcome, /still broken/);
-  assert.match(s.mem().blockedReason, /still has concerns/);
+  assert.match(s.mem().blockedReason, /could not be classified/);
   assert.equal(s.merges().length, 0);
 });
 
@@ -1061,4 +1061,159 @@ test('a failed extra review stays held until the owner asks for only the review'
   await s.tick();
   assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 3 });
   assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
+});
+
+test('review parsing requires a complete severity response and a concrete-minor flag', () => {
+  const bug = { severity: 'blocker', text: 'Delete removes saved screens.' };
+  const minor = { severity: 'minor', text: 'Cover an empty canvas in tests.', followUp: true };
+  assert.deepEqual(parseReview(findings(bug, minor).text), [{ ...bug, followUp: false }, minor]);
+  assert.deepEqual(parseReview('REVIEW: clean'), []);
+  for (const malformed of ['- free text', 'REVIEW: clean\nextra', 'REVIEW: findings\n[]',
+    'REVIEW: findings\n[', findings(bug, { text: 'Unknown severity' }).text,
+    findings({ severity: 'minor', text: 'Missing flag' }).text]) assert.equal(parseReview(malformed), null);
+});
+
+test('an unclassified initial review stays manual and cannot merge', async () => {
+  const s = await prWithConcerns({ initial: { ok: true, text: '- Review finding without severity' } }, { autoMerge: true });
+  await s.tick();
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().reviewOutcome, /without severity/);
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 1 });
+  assert.equal(s.merges().length, 0);
+});
+
+test('persistent blockers get two repairs using the same worker, then wait for Josh', async () => {
+  const s = await prWithConcerns({
+    repair: (o, calls) => {
+      fs.writeFileSync(path.join(o.cwd, 'repair.txt'), String(calls.repair));
+      return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } };
+    },
+    review: () => findings({ severity: 'blocker', text: 'Delete still removes saved screens.' },
+      { severity: 'minor', text: 'Adjust the icon padding.', followUp: false }),
+  }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 6; // The fix, initial review and two repair/review pairs use six calls.
+  for (let i = 0; i < 4; i++) await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 2, review: 3 }, s.mem().blockedReason);
+  assert.equal(s.mem().reviewRepairRounds, 2);
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().blockedReason, /real bug.*Fix again/);
+  const prompts = s.engineRuns.filter((r) => r.reviewRepair);
+  assert.ok(prompts.every((r) => r.sessionId === 'worker-session'));
+  assert.doesNotMatch(prompts[1].prompt, /padding/);
+  assert.equal(s.merges().length, 0);
+});
+
+const minorFindings = [
+  { severity: 'minor', text: 'Test deletion with an open dialog.', followUp: true },
+  { severity: 'minor', text: 'Handle an empty canvas in the export test.', followUp: true },
+  { severity: 'minor', text: 'Adjust the icon padding.', followUp: false },
+];
+
+function mockFollowUpIssues(s) {
+  const create = [];
+  s.gh.ensureLabels = async () => {};
+  s.gh.createIssue = async (_repo, fields) => {
+    create.push(fields);
+    const number = 110 + create.length;
+    return s.issues[number] = {
+      ...fields, number, state: 'open', created_at: new Date().toISOString(),
+      labels: fields.labels.map((name) => ({ name })),
+    };
+  };
+  return create;
+}
+
+test('minor-only review merges and files one issue for all concrete findings', async () => {
+  const s = await prWithConcerns({ initial: findings(...minorFindings) }, { autoMerge: true });
+  const create = mockFollowUpIssues(s);
+  await s.tick();
+  await s.tick();
+  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 1 });
+  assert.equal(create.length, 1);
+  assert.match(create[0].body, /Test deletion[\s\S]+empty canvas/);
+  assert.doesNotMatch(create[0].body, /padding/);
+  assert.ok(create[0].labels.includes(labels.FOLLOW_UP));
+  assert.ok(s.gh.calls.some(([op, n, body]) => op === 'comment' && n === s.mem().pr && /padding/.test(body)));
+  s.issues[200] = { number: 200, title: 'Normal ticket', labels: [{ name: labels.STATES.approved }] };
+  assert.deepEqual((await s.fixer.nextTickets(2)).map(({ issue }) => issue.number), [200]);
+  delete s.issues[200];
+  assert.equal((await s.fixer.nextTicket()).issue.number, 111);
+});
+
+test('follow-up depth and the rolling daily cap send minors to the PR comment', async () => {
+  for (const mode of ['depth', 'cap']) {
+    const s = await prWithConcerns({ initial: findings(...minorFindings) }, { autoMerge: true });
+    const create = mockFollowUpIssues(s);
+    if (mode === 'depth') s.issues[7].labels.push({ name: labels.FOLLOW_UP });
+    else {
+      for (let i = 0; i < 3; i++) s.fixer.remember('other/repo', i, {
+        followUp: { pr: i + 1, reservedAt: Date.now() - 86_399_000 + 30_000, done: true },
+      });
+    }
+    await s.tick();
+    assert.equal(s.merges().length, 1);
+    assert.equal(create.length, 0);
+    assert.ok(s.gh.calls.some(([op, n, body]) => op === 'comment' && n === s.mem().pr && /Test deletion[\s\S]+padding/.test(body)));
+    if (mode === 'cap') assert.match(s.mem().followUp.commentOnly, /daily follow-up limit/);
+  }
+});
+
+test('a lost issue creation response is reconciled after restart, with no duplicate', async () => {
+  const s = await prWithConcerns({ initial: findings(...minorFindings) }, { autoMerge: true });
+  const create = mockFollowUpIssues(s);
+  const post = s.gh.createIssue;
+  s.gh.createIssue = async (...args) => {
+    const issue = await post(...args);
+    issue.state = 'closed';
+    throw new Error('Lost response');
+  };
+  await s.tick();
+  assert.equal(create.length, 1);
+  assert.equal(s.mem().followUp.issue, undefined);
+  const restarted = new Fixer({ getConfig: () => s.cfg, gh: s.gh, dataDir: s.fixer.dataDir });
+  await restarted.mergeTick();
+  await restarted.mergeTick();
+  assert.equal(create.length, 1);
+  assert.equal(restarted.memory['josh/app#7'].followUp.issue, 111);
+});
+
+test('queued checks record a wait without spending an attempt and resume automatically', async () => {
+  const { makeGh } = require('../src/main/github');
+  const s = await prWithConcerns({ initial: clean() }, { autoMerge: true });
+  let status = 'queued';
+  const created = new Date(Date.now() - 14 * 60_000).toISOString();
+  s.gh.checksState = makeGh(async (args) => {
+    const run = { name: 'CI', status, conclusion: status === 'completed' ? 'success' : null, created_at: created };
+    const response = args.at(-1).endsWith('/status') ? { total_count: 0, statuses: [] } : { total_count: 1, check_runs: [run] };
+    return { code: 0, stdout: JSON.stringify(response), stderr: '' };
+  }).checksState;
+  const attempts = () => s.fixer.ledger.ticket('josh/app', 7).paidAttempts;
+  const before = attempts();
+  await s.tick();
+  assert.deepEqual(s.mem().ciWait, { head: s.head(), since: Date.parse(created) });
+  assert.equal(attempts(), before);
+  assert.equal(s.merges().length, 0);
+  status = 'completed';
+  await s.tick();
+  assert.equal(s.merges().length, 1);
+  assert.equal(s.mem().ciWait, null);
+  assert.equal(attempts(), before);
+});
+
+test('overlap clears in the same poll when the blocking PR merges or closes, or its ticket closes', async () => {
+  for (const end of ['merged', 'closed', 'ticket closed']) {
+    const s = await prWithConcerns({ initial: clean() }, { autoMerge: false });
+    s.issues[8] = { number: 8, state: 'open', title: 'Touch blue', body: 'Edit `blue.txt`', labels: [{ name: labels.STATES.approved }] };
+    await s.fixer.tick();
+    assert.match(s.fixer.memory['josh/app#8'].blockedReason, /overlapping/);
+    const pr = s.gh.pulls[s.mem().pr];
+    if (end === 'merged') pr.merged = true;
+    if (end === 'closed') pr.state = 'closed';
+    if (end === 'ticket closed') s.issues[7].state = 'closed';
+    const started = [];
+    s.fixer.launch = async (_app, issue) => { started.push(issue.number); };
+    await s.fixer.tick();
+    assert.deepEqual(started, [8], end);
+  }
 });

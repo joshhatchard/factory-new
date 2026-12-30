@@ -112,24 +112,46 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
   const updatePull = (repo, number, fields) => api(`repos/${repo}/pulls/${number}`, { method: 'PATCH', body: fields });
 
   // Combined result of GitHub checks on a commit: 'success' | 'pending' | 'failure' | 'none'
-  async function checksState(repo, sha) {
+  async function checksState(repo, sha, { details = false, base } = {}) {
+    const result = (state, notStarted = false, queuedAt = null) => details ? { state, notStarted, queuedAt } : state;
     const runResponse = await api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`);
     const status = await api(`repos/${repo}/commits/${sha}/status`);
     if (!Array.isArray(runResponse?.check_runs) || !Array.isArray(status?.statuses)
       || Number(runResponse.total_count) > runResponse.check_runs.length
-      || Number(status.total_count) > status.statuses.length) return 'pending';
+      || Number(status.total_count) > status.statuses.length) return result('pending');
     const runs = runResponse.check_runs;
     const statuses = status.statuses;
-    if (!runs.length && !statuses.length) return 'none';
+
     const failed = runs.some((r) => r.status === 'completed' && !['success', 'neutral', 'skipped'].includes(r.conclusion))
       || statuses.some((s) => ['failure', 'error'].includes(s.state));
-    if (failed) return 'failure';
+    if (failed) return result('failure');
+    if (!runs.length && !statuses.length) return result('none', true);
+    const reported = new Set([...runs.map((run) => run.name), ...statuses.map((entry) => entry.context)]);
+    let missing = false;
+    if (details && base) {
+      // The branch includes classic protection contexts. Active rulesets
+      // expose their required contexts separately.
+      const branch = encodeURIComponent(base);
+      const [info, rules] = await Promise.all([
+        api(`repos/${repo}/branches/${branch}`).catch(() => null),
+        api(`repos/${repo}/rules/branches/${branch}`).catch(() => null),
+      ]);
+      const required = [
+        ...(info?.protection?.required_status_checks?.contexts || []),
+        ...(Array.isArray(rules) ? rules.flatMap((rule) => rule.type === 'required_status_checks'
+          ? (rule.parameters?.required_status_checks || []).map((check) => check.context) : []) : []),
+      ];
+      missing = required.some((context) => !reported.has(context));
+    }
+    const queued = runs.filter((run) => ['queued', 'requested', 'waiting', 'pending'].includes(run.status));
+    const times = queued.map((run) => Date.parse(run.created_at || run.started_at)).filter(Number.isFinite);
+    const queuedAt = times.length ? Math.min(...times) : null;
     const pending = runs.some((r) => r.status !== 'completed') || statuses.some((s) => s.state === 'pending');
     // Neutral and skipped checks never prove a branch is safe to merge. At
     // least one actual successful check/status must have completed.
     const succeeded = runs.some((r) => r.status === 'completed' && r.conclusion === 'success')
       || statuses.some((s) => s.state === 'success');
-    return !succeeded || pending ? 'pending' : 'success';
+    return result(!succeeded || pending || missing ? 'pending' : 'success', missing || !!queued.length, queuedAt);
   }
 
   // Failed check runs on a commit, with the end of each GitHub Actions log.
