@@ -47,7 +47,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
 }) {
   const { settings } = state;
   const shortcut = usePrettyShortcut(settings.shortcut);
-  const { factoryApps, otherApps } = groupApps(state.apps);
+  const { factoryApps, otherApps } = groupApps(state.apps, appId);
 
   const renderApp = (app: AppInfo) => {
     const count = needsYouCount(state, app.id);

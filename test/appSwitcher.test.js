@@ -27,3 +27,14 @@ test('repository matching is case insensitive', () => {
   const factory = { id: 'factory', name: 'Factory', repo: 'JoshHatchard/Factory-New' };
   assert.deepEqual(groupApps([factory]), { factoryApps: [factory], otherApps: [] });
 });
+
+test('duplicate Factory registrations share one entry and keep the selected checkout visible', () => {
+  const factory = { id: 'factory', name: 'Factory', repo: 'joshhatchard/factory-new' };
+  const checkout = { id: 'checkout', name: 'Another checkout', repo: 'JoshHatchard/Factory-New' };
+  const apps = [variant, factory, unrelated, checkout, local];
+  const otherApps = [variant, unrelated, local];
+
+  assert.deepEqual(groupApps(apps, variant.id), { factoryApps: [factory], otherApps });
+  assert.deepEqual(groupApps(apps, factory.id), { factoryApps: [factory], otherApps });
+  assert.deepEqual(groupApps(apps, checkout.id), { factoryApps: [checkout], otherApps });
+});
