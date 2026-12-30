@@ -802,6 +802,37 @@ test('small tickets use the fast model and the production prompt uses the increm
   assert.match(s.engineRuns[0].prompt, /Project brief[\s\S]*tracked file/);
 });
 
+test('Codex uses the ticket size for workers and a separate model for planning', async (t) => {
+  const cases = [
+    { size: 'small', effort: 'low', worker: 'small-model' },
+    { size: 'medium', effort: 'xhigh', worker: 'normal-model', explicit: true },
+    { size: 'large', effort: 'high', worker: 'normal-model', planner: 'planner-model' },
+    { size: 'small', effort: 'low', worker: null, overrides: { codexFastModel: '' } },
+    { size: 'large', effort: 'high', worker: null, planner: null, overrides: { codexPlannerModel: '', codexNormalModel: '' } },
+  ];
+  for (const { size, effort, worker, planner, explicit, overrides } of cases) {
+    await t.test(`${size} ticket with ${worker || 'the CLI default'}`, async () => {
+      const s = setup({ engine: (o) => {
+        if (o.mode === 'draft') return { ok: true, text: '{"tasks":[{"id":"one","paths":["change.txt"],"acceptance":["File updated"]}]}' };
+        fs.writeFileSync(path.join(o.cwd, 'change.txt'), 'changed');
+        return { ok: true, text: 'done' };
+      } });
+      Object.assign(s.cfg.settings, {
+        defaultEngine: 'codex', codexFastModel: 'small-model', codexNormalModel: 'normal-model',
+        codexPlannerModel: 'planner-model', codexEffort: 'xhigh', ...overrides,
+      });
+      s.fixer.installed = async () => ({ codex: true });
+      s.issues[7].labels.push({ name: `size:${size}` });
+      if (explicit) s.issues[7].labels.push({ name: 'engine:codex' });
+      await s.fixer.tick();
+      assert.deepEqual(s.engineRuns.map(({ mode, model, effort }) => ({ mode, model, effort })), [
+        ...(size === 'large' ? [{ mode: 'draft', model: planner, effort: 'high' }] : []),
+        { mode: 'fix', model: worker, effort },
+      ]);
+    });
+  }
+});
+
 test('a complex ticket runs every validated scope in isolated worker sessions and caches by issue and base', async () => {
   const s = setup({ engine: (o) => {
     if (o.mode === 'draft') return { ok: true, text: JSON.stringify({ tasks: [{ id: 'api', title: 'Update API', paths: ['src/api.js'], acceptance: ['API returns the requested value'], dependsOn: [] }, { id: 'ui', title: 'Update UI', paths: ['src/ui.js'], acceptance: ['UI shows the value'], dependsOn: ['api'] }] }) };

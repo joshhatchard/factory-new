@@ -39,25 +39,33 @@ test('codex uses a read-only sandbox to draft and reads the output file', () => 
   assert.match(inv.command, /--sandbox read-only/);
   assert.match(inv.command, /--image=\/s\/shot\.png - < \/tmp\/p\.md$/);
   assert.equal(inv.outputFile, '/tmp/o.txt');
-  const fix = engines.invocation('codex', 'fix', { ...opts, model: 'sonnet' }).command;
+  const fix = engines.invocation('codex', 'fix', opts).command;
   assert.match(fix, /^codex exec --sandbox workspace-write --json/);
   assert.doesNotMatch(fix, /--full-auto/);
-  assert.doesNotMatch(fix, /(?:-m|--model) sonnet/);
 });
 
-test('codex resume uses workspace-write before the session id', () => {
+test('Codex model override is optional and shell-quoted for planning and fixing', () => {
+  for (const mode of ['draft', 'fix']) {
+    assert.doesNotMatch(engines.invocation('codex', mode, opts).command, /--model/);
+    assert.doesNotMatch(engines.invocation('codex', mode, { ...opts, model: '  ' }).command, /--model/);
+    assert.match(engines.invocation('codex', mode, { ...opts, model: 'custom model' }).command, / --model='custom model' /);
+  }
+});
+
+test('codex resume uses workspace-write before the session id and passes the model', () => {
   const session = '11111111-1111-4111-8111-111111111111';
-  const command = engines.invocation('codex', 'fix', { ...opts, sessionId: session }).command;
-  assert.match(command, new RegExp(`^codex exec --sandbox workspace-write resume ${session} --json`));
+  const command = engines.invocation('codex', 'fix', { ...opts, sessionId: session, model: 'custom-model' }).command;
+  assert.match(command, new RegExp(`^codex exec --sandbox workspace-write resume ${session} --json --model=custom-model `));
 });
 
-test('runEngine carries high Codex effort into the actual final command', async () => {
+test('runEngine carries the Codex model and effort into the actual final command', async () => {
   let command = '';
-  await runEngine({ engineId: 'codex', mode: 'fix', prompt: 'private prompt', cwd: tmpdir(), effort: 'high', runner: async (value) => {
+  await runEngine({ engineId: 'codex', mode: 'fix', prompt: 'private prompt', cwd: tmpdir(), model: 'custom-model', effort: 'high', runner: async (value) => {
     command = value;
     return { code: 0, stdout: '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}', stderr: '' };
   } });
   assert.match(command, /model_reasoning_effort=high/);
+  assert.match(command, / --model=custom-model /);
 });
 
 test('runEngine uses private unique files, removes them, and does not forward JSON events', async () => {

@@ -51,6 +51,9 @@ export interface Settings {
   normalModel: string;
   complexModel: string;
   plannerModel: string;
+  codexFastModel: string;
+  codexNormalModel: string;
+  codexPlannerModel: string;
   codexEffort: 'low' | 'medium' | 'high' | 'xhigh';
   ticketOutputBudget: number;
   ticketAttemptLimit: number;

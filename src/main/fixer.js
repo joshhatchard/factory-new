@@ -72,6 +72,10 @@ function branchFor(number) {
   return `factory/issue-${number}`;
 }
 
+function codexWorkerModel(size, settings) {
+  return (size === 'small' ? settings.codexFastModel : settings.codexNormalModel) || null;
+}
+
 function tail(text, lines = 60) {
   return String(text || '').trim().split('\n').slice(-lines).join('\n');
 }
@@ -473,7 +477,9 @@ class Fixer extends EventEmitter {
     this.step('Creating a bounded implementation plan');
     const result = await this.runTrackedEngine(app, issue, {
       engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines,
-      issue: issue.number, repo: app.repo, workDir: path.join(this.dataDir, 'runs'), model: engineId === 'claude' ? (settings.plannerModel || 'opus') : null, effort: engineId === 'codex' ? 'high' : null,
+      issue: issue.number, repo: app.repo, workDir: path.join(this.dataDir, 'runs'),
+      model: engineId === 'claude' ? (settings.plannerModel || 'opus') : (settings.codexPlannerModel || null),
+      effort: engineId === 'codex' ? 'high' : null,
     }, prompt, 'plan');
     if (!result.ok) return null;
     let parsed; try { parsed = JSON.parse(String(result.text || '').slice(String(result.text).indexOf('{'), String(result.text).lastIndexOf('}') + 1)); } catch { return null; }
@@ -757,9 +763,11 @@ class Fixer extends EventEmitter {
       const size = labels.sizeOf(issue.labels);
       // Explicit ticket/app engine choices are preserved; routing only selects
       // a model/effort for the chosen compatible CLI.
-      const model = engineId === 'claude' ? (routed.model || (size === 'small' ? settings.fastModel || null : null)) : null;
+      let model = null;
+      if (engineId === 'claude') model = routed.model || (size === 'small' ? settings.fastModel || null : null);
+      if (engineId === 'codex') model = codexWorkerModel(size, settings);
       const codexEffort = engineId === 'codex' ? (routed.effort === 'explicit' ? settings.codexEffort : (routed.effort === 'normal' ? settings.codexEffort : routed.effort)) : null;
-      if (model) this.note(`Routing ${routed.effort} Claude work to model "${model}"`);
+      if (model) this.note(`Routing ${routed.effort} ${engineId === 'claude' ? 'Claude' : 'Codex'} work to model "${model}"`);
       if (codexEffort) this.note(`Routing ${routed.effort} Codex work at ${codexEffort} reasoning effort`);
       const shot = this.tickets?.localScreenshot(issue) || null;
       const shotRef = shot ? engines.screenshotRef(engineId, shot) : null;
@@ -1317,8 +1325,11 @@ class Fixer extends EventEmitter {
         this.step(`${engine.name} is fixing the review findings`);
         repairPaidBefore = this.ledger.ticket(app.repo, issue.number).paidAttempts;
         update({ reviewRepairRounds: (this.memory[key].reviewRepairRounds || 0) + 1 });
+        let model = null;
+        if (engineId === 'claude') model = routed.model || null;
+        if (engineId === 'codex') model = codexWorkerModel(labels.sizeOf(issue.labels), settings);
         const repaired = await this.runTrackedEngine(app, issue, {
-          ...engineOpts, mode: 'fix', model: engineId === 'claude' ? routed.model || null : null, repairOf: 'review-concerns', reviewRepair: true,
+          ...engineOpts, mode: 'fix', model, repairOf: 'review-concerns', reviewRepair: true,
         }, reviewRepairPrompt({ issue, findings: reviewOutcome, changedFiles, checks }), 'retry');
         phase = 'check';
         if (!repaired.ok) return manual(`${engine.name} could not finish repairing the review findings; repair them manually`);
