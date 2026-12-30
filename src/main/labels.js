@@ -1,5 +1,6 @@
 // Ticket states live in GitHub labels, so any tool can read and follow them.
 const BASE = 'factory';
+const FOLLOW_UP = 'factory:follow-up';
 
 const STATES = {
   drafting: 'factory:drafting',
@@ -12,6 +13,7 @@ const STATES = {
 };
 
 const DEFINITIONS = [
+  { name: FOLLOW_UP, color: 'c5c5d2', description: 'Follow-up from a Factory PR review' },
   { name: BASE, color: '7c8cff', description: 'Filed through the factory' },
   { name: STATES.drafting, color: 'c5c5d2', description: 'Being written up from a comment' },
   { name: STATES.draft, color: 'fbca04', description: 'Waiting for approval' },
@@ -65,4 +67,4 @@ function withEngine(labels, engineId) {
   return kept;
 }
 
-module.exports = { sizeOf, withSize, BASE, STATES, DEFINITIONS, stateOf, withState, engineOf, withEngine, names };
+module.exports = { sizeOf, withSize, BASE, FOLLOW_UP, STATES, DEFINITIONS, stateOf, withState, engineOf, withEngine, names };
