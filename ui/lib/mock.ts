@@ -48,11 +48,11 @@ const memory: Record<number, Memory> = {
   8: { blockedReason: 'Configured attempt limit (5) has been reached' },
   9: { blockedReason: 'Duplicate of #5; not scheduling a second implementation' },
   11: { ...held, pr: 31, reviewRepairStatus: 'running' },
-  12: { ...held, pr: 32, reviewRepairStatus: 'manual', blockedReason: 'The reviewer still has concerns after one repair; review the PR manually' },
+  12: { ...held, pr: 32, reviewRepairStatus: 'manual', blockedReason: 'A reviewer found a real bug the repair did not fix. Fix again recommended.' },
   13: { pr: 33, checkpointHead: 'def456', reviewRepairStatus: 'review-pending', extraReviewHeads: ['def456'], blockedReason: 'Configured output budget (20000 tokens) has been reached' },
   14: { pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111' },
   15: { ...held, pr: 35 },
-  16: { pr: 36, checkpointHead: 'bbb222', reviewVerdict: 'clean', reviewedSha: 'bbb222', blockedReason: 'No GitHub checks were reported; manual merge required' },
+  16: { pr: 36, checkpointHead: 'bbb222', reviewVerdict: 'clean', reviewedSha: 'bbb222', ciWait: { head: 'bbb222', since: now - 14 * 60_000 } },
   19: { pr: 30, outcome: 'merged', outcomeRecorded: true, mergedAt: now - 3_600_000 },
 };
 
@@ -66,7 +66,7 @@ const settings: Settings = {
   autoApprove: false, autoMerge: true, pollSeconds: 60, shortcut: 'Control+Alt+F', defaultEngine: 'claude', fixerPaused: false,
   openAtLogin: false, showInDock: false, parallelTickets: 2, fullLocalChecks: false, fastModel: 'haiku', normalModel: 'sonnet',
   complexModel: '', plannerModel: 'opus', codexEffort: 'medium', ticketOutputBudget: 20000, ticketAttemptLimit: 5,
-  usageReservePercent: 15, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, customEngines: [],
+  usageReservePercent: 15, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, followUpDailyLimit: 3, customEngines: [],
 };
 
 const appInfo = (id: string, name: string, repo: string, status: AppInfo['status']): AppInfo => ({

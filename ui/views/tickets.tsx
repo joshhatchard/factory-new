@@ -82,7 +82,7 @@ export function TicketsView({ state, app, engines, active, onOpenSettings }: {
         ))}
         <div ref={list} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
           {groups.length ? (
-            <TicketList groups={groups} collapsed={collapsed} selected={selected} onToggle={toggle} onOpen={open} engineName={engineName} hintFor={hintFor} />
+            <TicketList appId={appId} checkpointFor={(row) => state.fixer?.memory[`${app.repo}#${row.number}`]?.checkpointHead} onOpenSettings={onOpenSettings} groups={groups} collapsed={collapsed} selected={selected} onToggle={toggle} onOpen={open} engineName={engineName} hintFor={hintFor} />
           ) : (
             <Empty>
               <EmptyHeader>

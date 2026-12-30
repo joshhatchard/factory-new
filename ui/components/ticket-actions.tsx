@@ -14,11 +14,12 @@ import { errorText, once, useCall } from '@/lib/calls';
 import { factory, type TicketActionResult } from '@/lib/factory';
 import { runReview, type ActionId, type TicketView } from '@/lib/ticket-view';
 
-export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
+export function TicketActions({ view, appId, checkpointHead, onOpenSettings, primaryOnly = false }: {
   view: TicketView;
   appId: string;
   checkpointHead?: string;
   onOpenSettings: () => void;
+  primaryOnly?: boolean;
 }) {
   const key = `${appId}#${view.number}`;
   const [error, setError] = useState('');
@@ -73,7 +74,7 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
             </AlertDialogTrigger>
             <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
               <AlertDialogHeader>
-                <AlertDialogTitle>Merge #{view.number} anyway?</AlertDialogTitle>
+                <AlertDialogTitle>Merge PR #{view.prNumber} anyway?</AlertDialogTitle>
                 <AlertDialogDescription>GitHub checks must still pass. You are accepting these concerns.</AlertDialogDescription>
               </AlertDialogHeader>
               <div className="max-h-64 min-w-0 overflow-auto">
@@ -90,11 +91,12 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings }: {
   }
 
   if (!view.actions.length && !error) return null;
-  const canFix = view.actions.some((a) => a.id === 'fix-again');
+  const actions = primaryOnly ? view.actions.filter((action) => action.primary) : view.actions;
+  const canFix = actions.some((a) => a.id === 'fix-again');
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-2">
-        {view.actions.map((a, i) => button(a.id, a.label, i === 0))}
+        {actions.map((a) => button(a.id, a.label, a.primary))}
       </div>
       {error && <p role="alert" className="text-xs text-failed">{error}</p>}
       {/* A refusal can change the buttons; the note stays in view. */}

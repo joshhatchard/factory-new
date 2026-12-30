@@ -254,3 +254,35 @@ test('Run review invokes Fix again with no note argument', async () => {
   assert.deepEqual(calls, [['fixer:fix-again', 'a', 7]]);
   assert.deepEqual(result, { error: 'Please wait.' });
 });
+
+test('the ticket and PR numbers stay distinct and Fix again is the sole primary action', () => {
+  const explanation = 'A reviewer found a real bug the repair did not fix. Fix again recommended.';
+  const v = view({ state: 'prOpen', number: 104 }, { memory: open({
+    pr: 109, reviewRepairStatus: 'manual', reviewVerdict: 'concerns', blockedReason: explanation,
+  }) });
+  assert.equal(v.number, 104);
+  assert.equal(v.prNumber, 109);
+  assert.equal(v.prUrl, 'https://github.com/me/app/pull/109');
+  assert.equal(v.summary, explanation);
+  assert.deepEqual(v.actions.filter((action) => action.primary).map((action) => action.id), ['fix-again']);
+  assert.ok(v.actions.some((action) => action.id === 'merge-anyway' && !action.primary));
+});
+
+test('checks that have not started stay in review and show the elapsed wait', () => {
+  const v = view({ state: 'prOpen' }, { memory: open({
+    reviewVerdict: 'clean', reviewedSha: 'abc', ciWait: { head: 'abc', since: Date.now() - 14 * 60_000 },
+  }) });
+  assert.equal(v.group, 'review');
+  assert.equal(v.summary, 'GitHub has not started checks for this PR yet (waiting 14 min). Nothing is wrong with the code.');
+  assert.deepEqual(v.actions.filter((action) => action.primary).map((action) => action.id), ['open-pr']);
+});
+
+test('a merged ticket keeps both numbers and displays the daily follow-up limit note', () => {
+  const v = view({ closed: true }, { memory: open({
+    outcomeRecorded: true, followUp: { commentOnly: 'The daily follow-up limit was reached.' },
+  }) });
+  assert.equal(v.group, 'done');
+  assert.equal(v.prNumber, 12);
+  assert.match(v.summary, /daily follow-up limit/);
+  assert.match(v.detail, /daily follow-up limit/);
+});
