@@ -34,12 +34,12 @@ const BUILT_IN = {
   codex: {
     name: 'Codex',
     bin: 'codex',
-    draft: ({ promptFile, screenshot, outputFile, sessionId, effort }) =>
-      `codex exec${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json --skip-git-repo-check --sandbox read-only${codexEffort(effort)} --output-last-message ${q(outputFile)}${
+    draft: ({ promptFile, screenshot, outputFile, sessionId, effort, model }) =>
+      `codex exec${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json --skip-git-repo-check --sandbox read-only${codexEffort(effort)}${codexModel(model)} --output-last-message ${q(outputFile)}${
         screenshot ? ` --image=${q(screenshot)}` : ''
       } - < ${q(promptFile)}`,
-    fix: ({ promptFile, screenshot, sessionId, effort }) =>
-      `codex exec --sandbox workspace-write${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json${codexEffort(effort)}${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
+    fix: ({ promptFile, screenshot, sessionId, effort, model }) =>
+      `codex exec --sandbox workspace-write${workerSession(sessionId) ? ` resume ${q(sessionId)}` : ''} --json${codexEffort(effort)}${codexModel(model)}${screenshot ? ` --image=${q(screenshot)}` : ''} - < ${q(promptFile)}`,
     readsOutputFile: true,
   },
   gemini: {
@@ -62,6 +62,10 @@ const BUILT_IN = {
 // reviewer conversation merely because its id happens to be in persisted data.
 function workerSession(id) { return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(id); }
 function codexEffort(effort) { return ['low', 'medium', 'high', 'xhigh'].includes(effort) ? ` -c ${q(`model_reasoning_effort=${effort}`)}` : ''; }
+function codexModel(model) {
+  const name = model?.trim();
+  return name ? ` --model=${q(name)}` : '';
+}
 
 function list(customEngines = []) {
   const engines = Object.entries(BUILT_IN).map(([id, e]) => ({ id, name: e.name, bin: e.bin, builtIn: true, canDraft: !!e.draft }));

@@ -18,6 +18,9 @@ const DEFAULT_SETTINGS = {
   normalModel: 'sonnet',
   complexModel: '',
   plannerModel: 'opus',
+  codexFastModel: '',
+  codexNormalModel: '',
+  codexPlannerModel: '',
   codexEffort: 'medium',
   ticketOutputBudget: 20000,
   ticketAttemptLimit: 5,
@@ -41,6 +44,9 @@ function normalize(raw) {
   cfg.settings = { ...DEFAULT_SETTINGS, ...(raw.settings || {}) };
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
+  for (const key of ['codexFastModel', 'codexNormalModel', 'codexPlannerModel']) {
+    cfg.settings[key] = typeof cfg.settings[key] === 'string' ? cfg.settings[key].trim() : '';
+  }
   if (!['low', 'medium', 'high', 'xhigh'].includes(cfg.settings.codexEffort)) cfg.settings.codexEffort = DEFAULT_SETTINGS.codexEffort;
   if (!Number.isInteger(cfg.settings.followUpDailyLimit) || cfg.settings.followUpDailyLimit < 0) {
     cfg.settings.followUpDailyLimit = DEFAULT_SETTINGS.followUpDailyLimit;

@@ -12,6 +12,9 @@ const MODELS = [
   { key: 'fastModel', label: 'Claude model for small tickets', placeholder: 'haiku' },
   { key: 'normalModel', label: 'Claude model for normal tickets', placeholder: 'sonnet' },
   { key: 'plannerModel', label: 'Claude model for planning big tickets', placeholder: 'opus' },
+  { key: 'codexFastModel', label: 'Codex model for small tickets', placeholder: 'CLI default' },
+  { key: 'codexNormalModel', label: 'Codex model for normal tickets', placeholder: 'CLI default' },
+  { key: 'codexPlannerModel', label: 'Codex model for planning big tickets', placeholder: 'CLI default' },
 ] as const;
 
 function Choice<T extends string>({ settingKey, title, description, value, options, onSave }: {
