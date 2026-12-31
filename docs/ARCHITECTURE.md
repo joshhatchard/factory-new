@@ -20,4 +20,4 @@ Issues carry labels such as `factory:draft`, `factory:approved`, `factory:workin
 
 ## Updating Factory
 
-The optional updater is separate from the app runner. It follows the canonical Factory repository and stages a locally signed build. See [local self-update](SELF-UPDATE.md) for its trust checks, bootstrap, and recovery.
+The optional updater is separate from the app runner. Personal installs follow the canonical Factory main branch and build updates using the installed certificate. Official download builds follow a versioned GitHub release channel and verify the pinned Developer ID publisher. Both routes use the same idle drain, replacement helper and rollback. See [self-update](SELF-UPDATE.md) and the [macOS release runbook](MAC-RELEASE.md).

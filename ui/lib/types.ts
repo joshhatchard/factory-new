@@ -183,7 +183,7 @@ export interface FactoryState {
   selectedAppId: string | null;
   settings: Settings;
   canOpenAtLogin: boolean;
-  updater?: { available: boolean; revision: string | null; message: string; error: boolean; wait?: WaitText | null };
+  updater?: { available: boolean; revision: string | null; mode: 'local' | 'release' | null; message: string; error: boolean; wait?: WaitText | null };
   isMac: boolean;
   tickets?: Record<string, { items: Ticket[]; error: string | null; at: number }>;
   pendingTickets?: PendingTicket[];

@@ -1,0 +1,29 @@
+name: macOS internal release rehearsal
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: npm run mac:release -- internal
+      - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
+        with:
+          name: Factory-UNSIGNED-INTERNAL-arm64
+          path: dist/macos-internal-*/*.zip
+          if-no-files-found: error
+          retention-days: 7

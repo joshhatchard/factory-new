@@ -22,8 +22,12 @@ export function General({ state }: { state: FactoryState }) {
     <>
       {state.isMac && <SettingSwitch settings={settings} name="showInDock" title="Show in Dock" description="Adds Factory to the Dock as well as the menu bar." />}
       {state.canOpenAtLogin && <SettingSwitch settings={settings} name="openAtLogin" title="Open at login" description="Starts Factory when you log in to your Mac." />}
-      {state.updater?.available && <SettingSwitch settings={settings} name="selfUpdate" title="Automatically update Factory" description="Install signed updates from canonical main after CI passes and Factory jobs finish." />}
-      {state.updater && <SettingRow title="Factory update status" description={state.updater.revision ? `Revision ${state.updater.revision.slice(0, 12)}` : undefined}>
+      {state.updater?.available && <SettingSwitch settings={settings} name="selfUpdate" title="Automatically update Factory" description={state.updater.mode === 'release'
+        ? 'Install verified Factory releases after Factory jobs finish.'
+        : 'Install locally signed updates from canonical main after CI passes and Factory jobs finish.'} />}
+      {state.updater && <SettingRow title="Factory update status" description={state.updater.revision
+        ? state.updater.mode === 'release' ? `Version ${state.updater.revision}` : `Revision ${state.updater.revision.slice(0, 12)}`
+        : undefined}>
         <span role="status" className={state.updater.error ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
           {state.updater.wait ? `${state.updater.wait.headline} ${state.updater.wait.detail}` : state.updater.message}
         </span>

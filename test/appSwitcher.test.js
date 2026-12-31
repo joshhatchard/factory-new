@@ -1,6 +1,6 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
-const { readProduct } = require('../src/product');
+const { readProduct, updateMode, UPDATE_DISTRIBUTION, INTERNAL_CHANNEL } = require('../src/product');
 
 const official = readProduct({ appId: 'com.joshhatchard.factory', selfRepo: 'joshhatchard/factory-new' });
 
@@ -54,8 +54,17 @@ test('a fork recognizes its own checkouts without enabling signed updates', () =
   ], fork);
   assert.deepEqual(groupApps([upstream, checkout, other]), { factoryApps: [checkout], otherApps: [upstream, other] });
   assert.equal(fork.supportsSelfUpdate, false);
+  assert.equal(updateMode(fork), null);
+  assert.equal(updateMode(fork, UPDATE_DISTRIBUTION.channel), null);
   assert.equal(readProduct({ appId: official.appId, selfRepo: fork.selfRepo }).supportsSelfUpdate, false);
   assert.equal(readProduct({ appId: fork.appId, selfRepo: official.selfRepo }).supportsSelfUpdate, false);
+});
+
+test('official local, release and rehearsal builds select separate update routes', () => {
+  assert.equal(updateMode(official), 'local');
+  assert.equal(updateMode(official, UPDATE_DISTRIBUTION.channel), 'release');
+  assert.equal(updateMode(official, INTERNAL_CHANNEL), null);
+  assert.equal(updateMode(official, 'mac-stable-v2'), null);
 });
 
 test('misconfigured product metadata is rejected', () => {

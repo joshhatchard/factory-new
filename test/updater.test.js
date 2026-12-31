@@ -4,9 +4,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const { once } = require('node:events');
-const { eligibleRevision, stage } = require('../src/main/updater');
-const { STAMP } = require('../src/update/mac');
+const { EventEmitter, once } = require('node:events');
+const { eligibleRevision, eligibleRelease, stage, setup, updateFiles, updateSource } = require('../src/main/updater');
+const { STAMP, EXECUTABLE, verifyReleasePair } = require('../src/update/mac');
+const { UPDATE_DISTRIBUTION, releaseTag, releaseAsset } = require('../src/product');
 const { swap } = require('../src/update/transaction');
 
 const installed = 'a'.repeat(40);
@@ -46,6 +47,204 @@ test('requires the canonical main push workflow and exact successful test job', 
   await assert.rejects(eligibleRevision(installed, evidence({}, {}, { status: 'diverged' })), /ancestor/);
   await assert.rejects(eligibleRevision(installed, async () => { throw new Error('offline'); }), /offline/);
 });
+
+function release(version, options = {}, asset = {}) {
+  const tag = releaseTag(version);
+  const name = releaseAsset(version);
+  return {
+    draft: false, prerelease: false, tag_name: tag,
+    assets: [{
+      id: 10, size: 1024, state: 'uploaded', name,
+      browser_download_url: `https://github.com/${repo.full_name}/releases/download/${tag}/${name}`, ...asset,
+    }],
+    ...options,
+  };
+}
+
+test('release discovery selects the newest newer stable v1 release with a canonical arm64 download', async () => {
+  const ignored = [
+    release('9.0.0', { draft: true }),
+    release('9.0.0', { prerelease: true }),
+    release('9.0.0', { tag_name: 'mac-stable-v2-9.0.0' }),
+    release('9.0.0', { tag_name: 'mac-internal-v1-9.0.0' }),
+    release('9.0.0', { tag_name: 'mac-stable-v1-9.0.0-rc.1' }),
+    release('9.0.0', {}, { name: 'Factory-mac-stable-v1-9.0.0-x64.zip' }),
+    release('9.0.0', {}, { name: 'UPDATE-FIXTURE-UNSIGNED-Factory-mac-stable-v1-9.0.0-arm64.zip' }),
+    release('9.0.0', {}, { browser_download_url: 'https://github.com/someone/factory-new/releases/download/mac-stable-v1-9.0.0/Factory-mac-stable-v1-9.0.0-arm64.zip' }),
+    release('1.2.0'), release('1.1.9'),
+  ];
+  assert.equal(await eligibleRelease('1.2.0', async () => ignored), null);
+  const next = await eligibleRelease('1.2.0', async (page) => {
+    if (page === 1) return Array(100).fill(ignored[0]);
+    assert.equal(page, 2);
+    return [release('1.10.0'), ...ignored, release('1.3.0')];
+  });
+  assert.equal(next.version, '1.10.0');
+  assert.equal(next.url, release('1.10.0').assets[0].browser_download_url);
+});
+
+async function releaseFixture(t) {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-release-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const distribution = { ...UPDATE_DISTRIBUTION, teamId: 'EXAMPLE123' };
+  const team = distribution.teamId;
+  async function bundle(directory, version, metadata = {}, cpu = 0x0100000c) {
+    await fs.mkdir(path.join(directory, 'Contents/MacOS'), { recursive: true });
+    const header = Buffer.alloc(8);
+    header.writeUInt32LE(0xfeedfacf);
+    header.writeUInt32LE(cpu, 4);
+    await fs.writeFile(path.join(directory, EXECUTABLE), header);
+    await fs.writeFile(path.join(directory, 'Contents/Info.plist'), JSON.stringify({
+      CFBundleIdentifier: distribution.appId, CFBundleExecutable: 'Factory',
+      CFBundleVersion: version, CFBundleShortVersionString: version,
+      FactoryReleaseTag: releaseTag(version), FactoryReleaseRepository: distribution.repo,
+      publisher: team, ...metadata,
+    }));
+  }
+  const run = async (file, args) => {
+    if (file.endsWith('/plutil')) {
+      const info = JSON.parse(await fs.readFile(args.at(-1), 'utf8'));
+      return info[args[1]];
+    }
+    if (file.endsWith('/codesign')) {
+      const requirement = args[args.indexOf('-R') + 1];
+      assert.match(requirement, /anchor apple generic and identifier "com\.joshhatchard\.factory"/);
+      assert.match(requirement, /certificate 1\[field\.1\.2\.840\.113635\.100\.6\.2\.6\] exists/);
+      assert.match(requirement, /certificate leaf\[field\.1\.2\.840\.113635\.100\.6\.1\.13\] exists/);
+      assert.match(requirement, /certificate leaf\[subject\.OU\] = "EXAMPLE123"/);
+      assert.ok(args.includes('--deep') && args.includes('--strict'));
+      const info = JSON.parse(await fs.readFile(path.join(args.at(-1), 'Contents/Info.plist'), 'utf8'));
+      if (info.publisher !== team || info.tampered) throw new Error('invalid fixture signature');
+    } else {
+      assert.equal(file, '/usr/sbin/spctl');
+      assert.ok(args.includes('--assess'));
+    }
+  };
+  return { root, bundle, verify: (old, next, current, target) => verifyReleasePair(old, next, current, target, { distribution, run }) };
+}
+
+test('release verification rejects a fork copying official metadata, unsigned and tampered code, and incompatible bundles', async (t) => {
+  const { root, bundle, verify } = await releaseFixture(t);
+  const current = path.join(root, 'Factory.app');
+  const candidate = path.join(root, 'Candidate.app');
+  await bundle(current, '1.2.0');
+  await bundle(candidate, '1.2.1');
+  await verify(current, candidate, '1.2.0', '1.2.1');
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.1.0'), /must be newer/);
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.2.2'), /CFBundleShortVersionString/);
+  for (const info of [{ publisher: 'FORKTEAM12' }, { publisher: null }, { tampered: true }]) {
+    await bundle(candidate, '1.2.1', info);
+    await assert.rejects(verify(current, candidate, '1.2.0', '1.2.1'), /invalid fixture signature/);
+  }
+  await bundle(candidate, '1.2.1', { FactoryReleaseTag: 'mac-internal-v1-1.2.1' });
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.2.1'), /FactoryReleaseTag/);
+  await bundle(candidate, '1.2.1', { FactoryReleaseRepository: 'someone/factory-new' });
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.2.1'), /FactoryReleaseRepository/);
+  await bundle(candidate, '1.2.1', {}, 0x01000007);
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.2.1'), /wrong architecture/);
+  await bundle(candidate, '1.2.1');
+  await bundle(current, '1.2.0', { publisher: 'FORKTEAM12' });
+  await assert.rejects(verify(current, candidate, '1.2.0', '1.2.1'), /invalid fixture signature/);
+});
+
+for (const tampered of [false, true]) {
+  test(`release handoff rechecks the bundle and preserves the installed app on ${tampered ? 'tampering' : 'failed launch'}`, async (t) => {
+    const { root, bundle, verify } = await releaseFixture(t);
+    const destination = path.join(root, 'Factory.app');
+    const workspace = path.join(root, 'workspace');
+    const candidate = path.join(workspace, 'Candidate.app');
+    await bundle(destination, '1.2.0');
+    await bundle(candidate, '1.2.1');
+    await verify(destination, candidate, '1.2.0', '1.2.1');
+    if (tampered) await bundle(candidate, '1.2.1', { tampered: true });
+    let launched = false;
+    const result = await swap({
+      destination, workspace, revision: '1.2.1',
+      verify: (old, next, target) => verify(old, next, '1.2.0', target),
+      launch: async () => { launched = true; throw new Error('fixture launch failed'); },
+    });
+    assert.equal(launched, !tampered);
+    assert.equal(result.blocked, true);
+    assert.match(result.detail, tampered ? /invalid fixture signature/ : /fixture launch failed/);
+    const restored = JSON.parse(await fs.readFile(path.join(destination, 'Contents/Info.plist'), 'utf8'));
+    assert.equal(restored.CFBundleVersion, '1.2.0');
+  });
+}
+
+for (const route of ['local', 'release']) {
+  test(`${route} updater waits for managed apps and drains Factory jobs before handoff`, async (t) => {
+    const { root } = await releaseFixture(t);
+    const destination = path.join(root, 'Factory.app');
+    const app = new EventEmitter();
+    app.isPackaged = true;
+    const current = route === 'local' ? installed : '1.2.0';
+    const next = route === 'local' ? revision : '1.2.1';
+    if (route === 'local') {
+      await fs.mkdir(path.dirname(path.join(destination, STAMP)), { recursive: true });
+      await fs.writeFile(path.join(destination, STAMP), current);
+    }
+    let runners = true;
+    let idle = false;
+    let staged = false;
+    let held = false;
+    let quit = false;
+    let handoffs = 0;
+    app.quit = () => { quit = true; };
+    const ctx = {
+      app, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }), isQuitting: () => false,
+      updateRunnersActive: () => runners, updateRunningApps: () => runners ? ['Notes'] : [],
+      updateIdle: () => idle, setUpdateHold: (value) => { held = value; }, broadcast: () => {},
+    };
+    const source = updateSource(route, {
+      findRevision: async (value) => { assert.equal(value, current); return next; },
+      stageLocal: async () => { staged = true; return Buffer.from('local cert'); },
+      readVersion: async () => current,
+      verifyBundle: async (_destination, version) => { assert.equal(version, current); },
+      findRelease: async (value) => { assert.equal(value, current); return { version: next, id: 55 }; },
+      download: async (_release, archive) => fs.writeFile(archive, ''),
+      unpack: async (_archive, dir) => {
+        const candidate = path.join(dir, 'Factory.app');
+        await fs.mkdir(candidate, { recursive: true });
+        return candidate;
+      },
+      verifyRelease: async (_destination, _candidate, previous, version) => {
+        assert.equal(previous, current);
+        assert.equal(version, next);
+        staged = true;
+      },
+    });
+    const updater = setup(ctx, {
+      route, source, destination, platform: 'darwin', arch: 'arm64', execPath: path.join(destination, EXECUTABLE),
+      spawnHelper: (_file, [, workspace, , target]) => {
+        handoffs++;
+        assert.equal(target, next);
+        void fs.writeFile(path.join(workspace, 'ready'), '');
+        return Object.assign(new EventEmitter(), { unref() {} });
+      },
+    });
+    await updater.onSettings('selfUpdate');
+    assert.equal(staged, false);
+    assert.match(updater.state().updater.wait.headline, /Notes/);
+    runners = false;
+    const heldReady = new Promise((resolve) => {
+      ctx.broadcast = () => { if (held) resolve(); };
+    });
+    const poll = updater.onSettings('selfUpdate');
+    await heldReady;
+    assert.equal(staged, true);
+    assert.equal(handoffs, 0);
+    assert.match(updater.state().updater.wait.headline, /jobs to finish/);
+    idle = true;
+    await poll;
+    assert.equal(quit, true);
+    assert.equal(handoffs, 1);
+    const marker = JSON.parse(await fs.readFile(updateFiles(root).marker, 'utf8'));
+    assert.equal(marker.mode, route);
+    assert.equal(marker.installed, current);
+    assert.equal(marker.revision, next);
+    assert.equal(marker.certificate, route === 'local' ? Buffer.from('local cert').toString('base64') : undefined);
+  });
+}
 
 for (const outcome of ['acknowledge', 'timeout', 'commit failure', 'invalid signature']) {
   test(`isolated update integration: ${outcome}`, async (t) => {

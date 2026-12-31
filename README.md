@@ -2,13 +2,14 @@
 
 Factory is a macOS menu-bar app for developers and small teams who test their own apps and track work in GitHub. It runs a local checkout, turns on-screen feedback into GitHub issues, and uses a coding CLI on your Mac to work on approved tickets and open pull requests.
 
-**A signed public download is unavailable.** Build and install Factory from source.
+**A signed public download is unavailable.** The [macOS release runbook](docs/MAC-RELEASE.md) covers the internal Apple silicon download rehearsal and the approvals required before a public release. Install from source today.
 
 ## Requirements
 
-- A Mac running macOS 12 Monterey or later, the minimum for the bundled Electron version. The installer needs permission to write to `/Applications`.
-- Git and [Node.js](https://nodejs.org/) with npm to build Factory. `npm run install-app` requires Node.js 22.12 or later for Electron packaging. The UI build also supports Node.js 20.19 or later in the 20.x series.
-- A GitHub account with permission to file issues and push branches to the repository you register. A coding CLI such as Codex or Claude Code must be installed and signed in to draft and fix tickets.
+- A Mac running macOS 12 Monterey or later, with permission to install apps in `/Applications`. The download rehearsal targets Apple silicon.
+- Git, GitHub CLI, and a GitHub sign-in with permission to file issues and push branches to the repository you register.
+- A supported coding engine (Codex or Claude Code), installed and signed in, and the runtime and tools your target project needs.
+- For the source install below, use [Node.js](https://nodejs.org/) 22.12 or later with npm. The packaged download used in the rehearsal opens without building or signing Factory on the receiving Mac.
 
 ## Quickstart
 
@@ -38,7 +39,7 @@ Run `npm run dist` to package the fork. If you use `npm run install-app`, it rep
 ## More information
 
 - [Architecture](docs/ARCHITECTURE.md) explains app management, feedback, engine workspaces, and review.
-- [Local self-update](docs/SELF-UPDATE.md) covers the optional signed bootstrap and rollback. For a manual update, run `git pull --ff-only` and `npm run install-app` from your Factory checkout.
+- [Self-update](docs/SELF-UPDATE.md) covers personal installs, the release channel, and rollback. For a manual source update, run `git pull --ff-only` and `npm run install-app` from your Factory checkout.
 - [Troubleshooting](docs/TROUBLESHOOTING.md) covers launch, screen capture, GitHub access, and tickets.
 - [Contributing](CONTRIBUTING.md) covers development and local checks. See the [security policy](SECURITY.md) for vulnerability reporting.
 

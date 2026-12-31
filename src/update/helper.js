@@ -4,8 +4,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { DESTINATION, EXECUTABLE, STAMP, SYSTEM_ENV, SHA, verifyPair } = require('./mac');
+const { DESTINATION, EXECUTABLE, STAMP, SYSTEM_ENV, SHA, verifyPair, verifyReleasePair } = require('./mac');
 const { exists, swap, waitFor, writeJson } = require('./transaction');
+const { mode, VERSION } = require('../product');
 
 function isAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; }
@@ -32,10 +33,12 @@ async function launch(bundle, workspace) {
 
 async function runHelper([workspace, oldPid, revision], dataDir) {
   const marker = path.join(dataDir, 'factory-update-pending.json');
-  if (!/^\/Applications\/\.factory-update-[\w]+$/.test(workspace) || !SHA.test(revision) || !/^[1-9]\d*$/.test(oldPid)
+  const validRevision = mode === 'release' ? VERSION.test(revision) : SHA.test(revision);
+  if (!mode || !/^\/Applications\/\.factory-update-[\w]+$/.test(workspace) || !validRevision || !/^[1-9]\d*$/.test(oldPid)
       || process.ppid !== Number(oldPid) || process.execPath !== path.join(DESTINATION, EXECUTABLE)) throw new Error('Invalid handoff.');
   const pending = JSON.parse(await fs.readFile(marker, 'utf8'));
-  if (pending.workspace !== workspace || pending.revision !== revision || pending.pid !== Number(oldPid)) throw new Error('Invalid handoff marker.');
+  if ((pending.mode ?? 'local') !== mode || pending.workspace !== workspace
+      || pending.revision !== revision || pending.pid !== Number(oldPid)) throw new Error('Invalid handoff marker.');
   const dir = await fs.lstat(workspace);
   if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0) throw new Error('Unsafe staging directory.');
   const receipt = path.join(dataDir, 'factory-update-result.json');
@@ -48,11 +51,12 @@ async function runHelper([workspace, oldPid, revision], dataDir) {
   }
   const result = await swap({
     destination: DESTINATION, workspace, revision, launch,
-    verify: async (installed, staged, sha) => {
+    verify: async (installed, staged, target) => {
+      if (mode === 'release') return verifyReleasePair(installed, staged, pending.installed, target);
       if ((await fs.readFile(path.join(installed, STAMP), 'utf8')).trim() !== pending.installed) {
         throw new Error('The installed revision changed during handoff.');
       }
-      await verifyPair(installed, staged, sha, workspace, Buffer.from(pending.certificate, 'base64'));
+      await verifyPair(installed, staged, target, workspace, Buffer.from(pending.certificate, 'base64'));
     },
     commit: async (result) => {
       await writeJson(receipt, result);
