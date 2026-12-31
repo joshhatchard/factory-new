@@ -46,7 +46,7 @@ function setup(ctx) {
         return;
       }
       needsPermission = false;
-      for (const w of BrowserWindow.getAllWindows()) if (w.isVisible()) w.hide();
+      popup?.hide();
       const shot = await captureRegion(path.join(dataDir, 'captures'));
       openPopup(shot);
     } finally {
