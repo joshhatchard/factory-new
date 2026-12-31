@@ -22,6 +22,7 @@ class TicketService extends EventEmitter {
     this.ledger = new UsageLedger(dataDir);
     this.providerUsage = new ProviderUsage({ dataDir, ledger: this.ledger, readCodex: runEngineFn === runEngine ? readCodexQuota : null });
     this.issues = {}; // appId -> {items, error, at}
+    this.writing = new Set();
     this.pending = []; // tickets being filed: {id, appId, title, step}
     this.intakes = new Map(); // repo + normalized owner words -> one in-flight filing
     this.refreshes = new Map(); // serialize refreshes for each repo
@@ -94,6 +95,8 @@ class TicketService extends EventEmitter {
     this.emit('change');
     const step = (s) => { pendingItem.step = s; this.emit('change'); };
 
+    const controller = new AbortController();
+    const { signal } = controller;
     try {
       await this.ensureLabels(app.repo);
       // Avoid creating an indistinguishable second ticket when a client
@@ -130,16 +133,20 @@ class TicketService extends EventEmitter {
         labels: labels.withState([], 'drafting'),
       });
 
-      step('Writing up the ticket');
-      const draft = await this.writeUp(app, comment, localShot, issue.number);
+      this.pending = this.pending.filter((p) => p !== pendingItem);
+      Object.assign(pendingItem, { number: issue.number, repo: app.repo, controller });
+      this.writing.add(pendingItem);
+      this.cacheIssue(appId, issue);
+      const draft = await this.writeUp(app, comment, localShot, issue.number, false, signal);
+      signal.throwIfAborted();
 
       const state = settings.autoApprove ? 'approved' : 'draft';
       const children = [];
       let split = !!draft?.parts?.length;
       if (split) {
-        step('Splitting into smaller tickets');
         try {
           for (const part of draft.parts) {
+            signal.throwIfAborted();
             // A child whose create response is lost must stay out of the queue.
             const child = await this.gh.createIssue(app.repo, {
               title: part.title,
@@ -148,6 +155,7 @@ class TicketService extends EventEmitter {
             });
             children.push({ number: child.number, labels: labels.withSize(labels.withState([], state), part.size) });
           }
+          signal.throwIfAborted();
           await this.gh.comment(app.repo, issue.number, `Factory split this into smaller tickets: ${children.map((child) => `#${child.number}`).join(', ')}.`);
           // Persist the intended labels before GitHub can mark the parent split.
           this.saveSplitChildren(this.splitChildrenFile(app.repo, issue.number), children);
@@ -163,20 +171,28 @@ class TicketService extends EventEmitter {
         fields.title = draft.title;
         fields.body = tickets.formatBody({ comment, draft, screenshotUrl, appName: app.name, screenshotName });
       }
+      signal.throwIfAborted();
       const updated = await this.gh.updateIssue(app.repo, issue.number, fields);
+      this.cacheIssue(appId, updated);
       await this.refresh(appId);
-      return updated;
+      return signal.aborted ? null : updated;
+    } catch (err) {
+      if (signal.aborted) return null;
+      throw err;
     } finally {
+      this.writing.delete(pendingItem);
+      if (signal.aborted) void this.refresh(appId);
       this.pending = this.pending.filter((p) => p !== pendingItem);
       this.emit('change');
     }
   }
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.
-  async writeUp(app, comment, localShot, issueNumber = 0, scoped = false) {
+  async writeUp(app, comment, localShot, issueNumber = 0, scoped = false, signal) {
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.providerUsage.refresh(app.path);
       const engineId = await this.draftEngine(app);
+      signal?.throwIfAborted();
       if (!engineId) return null;
       const settings = this.getConfig().settings;
       const gate = spendGate(this.ledger.ticket(app.repo, issueNumber), settings);
@@ -187,6 +203,7 @@ class TicketService extends EventEmitter {
         const simple = String(comment || '').trim().length < 500;
         const res = await this.runEngine({
           engineId,
+          signal,
           mode: 'draft',
           prompt: tickets.draftPrompt({
             appName: app.name,
@@ -324,23 +341,47 @@ class TicketService extends EventEmitter {
     }
   }
 
+  cacheIssue(appId, issue) {
+    const data = this.issues[appId];
+    const item = summarize(issue);
+    this.issues[appId] = { ...data, items: [...(data?.items || []).filter((t) => t.number !== item.number), item] };
+    this.emit('change');
+  }
+
   async refreshApp(appId, repo) {
+    const before = new Map((this.issues[appId]?.items || []).map((item) => [item.number, item]));
     try {
       // Keep closed Factory tickets visible as completed evidence: their
       // merged usage is useful after GitHub closes a Fixes-linked issue.
       const items = (await this.gh.listIssues(repo, labels.BASE, 'all')).map(summarize);
       await this.finishSplitChildren(repo, items);
-      for (const t of items) {
+      const listed = new Map(items.map((item) => [item.number, item]));
+      // The list can lag behind issue creation or an update.
+      for (const item of before.values()) {
+        const current = listed.get(item.number);
+        if (current && !(item.closed && !current.closed) && !(Date.parse(item.updatedAt) > Date.parse(current.updatedAt))) continue;
+        if (!current && item.closed) continue;
+        const issue = await this.gh.getIssue(repo, item.number).catch((err) => {
+          if (err.status === 404) return null;
+          throw err;
+        });
+        if (labels.names(issue?.labels).includes(labels.BASE)) listed.set(item.number, summarize(issue));
+      }
+      for (const t of listed.values()) {
         // A ticket left half-written (Factory quit while writing it up) becomes a draft.
-        const pendingHere = this.pending.some((p) => p.appId === appId);
-        if (t.state === 'drafting' && !pendingHere && Date.now() - Date.parse(t.updatedAt) > 10 * 60 * 1000) {
+        const pendingHere = [...this.writing].some((p) => p.repo === repo && p.number === t.number);
+        if (!t.closed && t.state === 'drafting' && !pendingHere && Date.now() - Date.parse(t.updatedAt) > 10 * 60 * 1000) {
           await this.gh.setIssueLabels(repo, t.number, labels.withState(t.labels, 'draft'));
           t.state = 'draft';
         }
         // Show why a ticket needs help without opening GitHub.
         if (t.state === 'needsHelp') t.reason = await this.helpReason(repo, t.number);
       }
-      this.issues[appId] = { items, error: null, at: Date.now() };
+      for (const item of this.issues[appId]?.items || []) {
+        if (item !== before.get(item.number)) listed.set(item.number, item);
+      }
+      this.issues[appId] = { items: [...listed.values()], error: null, at: Date.now() };
+      this.emit('refreshed', repo, this.issues[appId].items);
     } catch (err) {
       this.issues[appId] = { items: this.issues[appId]?.items || [], error: err.message, at: Date.now() };
     }
@@ -385,10 +426,26 @@ class TicketService extends EventEmitter {
     await this.refresh(appId);
   }
 
+  stopDraft(repo, number) {
+    const writing = [...this.writing].find((item) => item.repo === repo && item.number === number);
+    writing?.controller.abort();
+    return !!writing;
+  }
+
   async close(appId, number) {
     const app = this.app(appId);
-    await this.gh.updateIssue(app.repo, number, { state: 'closed', state_reason: 'not_planned' });
-    await this.refresh(appId);
+    const signal = AbortSignal.timeout(20000);
+    let issue = await this.gh.getIssue(app.repo, number, signal);
+    if (issue?.state !== 'closed') {
+      try {
+        issue = await this.gh.updateIssue(app.repo, number, { state: 'closed', state_reason: 'not_planned' }, signal);
+      } catch (err) {
+        issue = await this.gh.getIssue(app.repo, number, signal).catch(() => null);
+        if (issue?.state !== 'closed') throw err;
+      }
+    }
+    if (issue?.state !== 'closed') throw new Error('GitHub did not confirm that the ticket was closed.');
+    this.cacheIssue(appId, issue);
   }
 
   state() {
@@ -407,6 +464,7 @@ function summarize(i) {
     labels: labels.names(i.labels),
     updatedAt: i.updated_at,
     closed: i.state === 'closed',
+    stateReason: i.state_reason,
   };
 }
 

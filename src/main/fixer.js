@@ -1,7 +1,7 @@
 // The fix loop: picks up approved tickets, has an engine fix them in a
 // separate working clone, runs checks, opens a PR, and (if Auto-merge is on)
 // merges it once checks pass.
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -208,6 +208,8 @@ class Fixer extends EventEmitter {
     Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs });
     this.installed = installed; // async () => {engineId: bool}
     this.jobs = new Map(); // `${repo}#${n}` -> {appId, number, title, engine, step, slot}
+    this.jobControllers = new WeakMap();
+    this.cancellations = new Set();
     this.inflight = new Set(); // promises of running jobs
     this.ciRepairAdmissions = new Set(); // repair keys being admitted or run
     this.als = new AsyncLocalStorage();
@@ -221,6 +223,7 @@ class Fixer extends EventEmitter {
     this.scheduler = new Scheduler();
     this.updateHeld = () => false;
     this.brain = new ProjectBrain(dataDir);
+    tickets?.on?.('refreshed', (repo, items) => this.reconcileCancellations(repo, items));
   }
 
   loadMemory() {
@@ -286,6 +289,87 @@ class Fixer extends EventEmitter {
     return p;
   }
 
+  cancellationRequested(key) {
+    return !!(this.memory[key]?.cancelRequested || this.memory[key]?.cancelled);
+  }
+
+  async runJob(key, job, run) {
+    this.jobControllers.set(job, new AbortController());
+    this.jobs.set(key, job);
+    this.emit('change');
+    try {
+      return await this.als.run(job, run);
+    } finally {
+      this.jobs.delete(key);
+      this.emit('change');
+      this.tickets?.refresh(job.appId);
+    }
+  }
+
+  workerSignal() {
+    const signal = this.jobControllers.get(this.als.getStore())?.signal;
+    signal?.throwIfAborted();
+    return signal;
+  }
+
+  workerAborted() {
+    return this.jobControllers.get(this.als.getStore())?.signal.aborted;
+  }
+
+  confirmCancellation(repo, number) {
+    this.remember(repo, number, { cancelled: true, cancelRequested: false, cancelError: null, claimed: false, blockedReason: null, reviewRepairStatus: null });
+  }
+
+  reconcileCancellations(repo, items) {
+    for (const ticket of items) {
+      const key = `${repo}#${ticket.number}`;
+      const mem = this.memory[key];
+      const job = this.jobs.get(key);
+      const drafting = ticket.closed && this.tickets?.stopDraft?.(repo, ticket.number);
+      if (ticket.closed && (job || drafting || mem?.claimed || mem?.cancelRequested)) {
+        if (job || drafting) {
+          if (!mem?.cancelRequested) {
+            const app = this.getConfig().apps.find((entry) => entry.repo === repo);
+            if (app) void this.cancel(app, ticket.number).catch(() => {});
+          }
+        } else {
+          this.confirmCancellation(repo, ticket.number);
+        }
+      } else if (mem?.cancelRequested && !mem.cancelError && !job && !this.cancellations.has(key)) {
+        this.remember(repo, ticket.number, { cancelError: 'Cancellation was interrupted. Retry cancellation to close the ticket.' });
+      }
+    }
+  }
+
+  async cancel(app, number, stopTimeoutMs = 10000) {
+    const key = `${app.repo}#${number}`;
+    if (this.cancellations.has(key)) throw new UserFacing('Cancellation is already in progress.');
+    this.cancellations.add(key);
+    const wake = () => this.emit('change');
+    this.tickets?.on?.('change', wake);
+    try {
+      this.remember(app.repo, number, { cancelRequested: true, cancelError: null });
+      this.jobControllers.get(this.jobs.get(key))?.abort();
+      this.emit('change');
+      const timeout = AbortSignal.timeout(stopTimeoutMs);
+      while (this.jobs.has(key) || this.tickets?.stopDraft?.(app.repo, number)) {
+        try { await once(this, 'change', { signal: timeout }); }
+        catch { throw new UserFacing('Timed out waiting for the worker to stop. Retry cancellation to check again.'); }
+      }
+      await this.tickets.close(app.id, number);
+      this.confirmCancellation(app.repo, number);
+    } catch (err) {
+      if (!this.memory[key]?.cancelled) {
+        this.remember(app.repo, number, { cancelError: err.message });
+        throw err;
+      }
+    } finally {
+      this.tickets?.off?.('change', wake);
+      this.cancellations.delete(key);
+      this.emit('change');
+    }
+  }
+
   // Limits for one ticket: the settings plus any allowance a person added.
   limitsFor(key, settings = this.getConfig().settings) {
     const { extraAttempts = 0, extraOutput = 0 } = this.memory[key] || {};
@@ -310,6 +394,7 @@ class Fixer extends EventEmitter {
   async runAgain(app, number) {
     const issue = await this.gh.getIssue(app.repo, number);
     const state = labels.stateOf(issue.labels);
+    if (this.cancellationRequested(`${app.repo}#${number}`)) throw new UserFacing('This ticket is being cancelled or has been cancelled.');
     if (this.jobs.has(`${app.repo}#${number}`)) throw new UserFacing('Factory is already working on this ticket.');
     if (this.getConfig().settings.fixerPaused) throw new UserFacing('Fixing is paused. Turn off "Pause fixing" first.');
     if (issue.state === 'closed' || !['approved', 'needsHelp'].includes(state)) throw new UserFacing('Only a blocked or stopped ticket can be run again.');
@@ -326,6 +411,7 @@ class Fixer extends EventEmitter {
     const key = `${app.repo}#${number}`;
     const issue = await this.gh.getIssue(app.repo, number);
     let mem = this.memory[key];
+    if (issue.state === 'closed' || this.cancellationRequested(key)) throw new UserFacing('This ticket is closed or being cancelled.');
     if (this.jobs.has(key)) throw new UserFacing('Factory is already working on this ticket.');
     if (this.getConfig().settings.fixerPaused) throw new UserFacing('Fixing is paused. Turn off "Pause fixing" first.');
     if (!mem?.pr || mem.outcomeRecorded) throw new UserFacing('This ticket has no open Factory PR.');
@@ -361,6 +447,7 @@ class Fixer extends EventEmitter {
     const checks = await this.gh.checksState(app.repo, sha);
     if (checks !== 'success') throw new UserFacing(checks === 'pending' ? 'GitHub checks are still running.' : 'GitHub checks have not passed, so this cannot be merged.');
     if (this.jobs.has(key)) throw new UserFacing('Factory is working on this ticket. Wait for it to finish.');
+    if (issue.state === 'closed' || this.cancellationRequested(key)) throw new UserFacing('This ticket is closed or being cancelled.');
     const merged = await this.gh.mergePull(app.repo, mem.pr, sha);
     if (merged?.merged !== true || !merged.sha) throw new UserFacing('GitHub did not confirm the merge. Check the PR on GitHub.');
     this.remember(app.repo, number, { mergedOverConcerns: true });
@@ -394,7 +481,11 @@ class Fixer extends EventEmitter {
   }
 
   async git(args, cwd) {
-    const r = await this.exec(args, { cwd, timeoutMs: 10 * 60 * 1000 });
+    const job = this.als.getStore();
+    if (job && args[0] === 'push') await this.openIssue(job.repo, job.number);
+    const signal = this.workerSignal();
+    const r = await this.exec(args, { cwd, signal, timeoutMs: 10 * 60 * 1000 });
+    signal?.throwIfAborted();
     if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
     return r.stdout.trim();
   }
@@ -403,7 +494,7 @@ class Fixer extends EventEmitter {
     const dir = this.workspace(app, slot, branch);
     if (!fs.existsSync(path.join(dir, '.git'))) {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
-      const r = await this.ghCli(['repo', 'clone', app.repo, dir], { timeoutMs: 15 * 60 * 1000 });
+      const r = await this.ghCli(['repo', 'clone', app.repo, dir], { signal: this.workerSignal(), timeoutMs: 15 * 60 * 1000 });
       if (r.code !== 0) throw new Error(`Could not clone ${app.repo}: ${(r.stderr || r.stdout).trim()}`);
     }
     const base = app.branch || 'main';
@@ -411,7 +502,7 @@ class Fixer extends EventEmitter {
     // Preserve an interrupted ticket's work. A later engine gets the same
     // branch and a narrow failure context instead of silently losing edits.
     await this.git(['fetch', '--quiet', 'origin', fromBranch || base], dir);
-    const exists = await this.exec(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: dir, timeoutMs: 10 * 60 * 1000 });
+    const exists = await this.exec(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: dir, signal: this.workerSignal(), timeoutMs: 10 * 60 * 1000 });
     if (exists.code === 0) await this.git(['checkout', '--quiet', branch], dir);
     else await this.git(['checkout', '--quiet', '-B', branch, start], dir);
     return dir;
@@ -441,18 +532,18 @@ class Fixer extends EventEmitter {
     const scripts = (pkg && pkg.scripts) || {};
     if (scripts.format && checks.some((c) => /format/.test(c))) {
       this.note('$ npm run format');
-      await this.shell('npm run format', { cwd: dir, timeoutMs: 5 * 60 * 1000 });
+      await this.shell('npm run format', { cwd: dir, signal: this.workerSignal(), timeoutMs: 5 * 60 * 1000 });
     }
     if (needsPlaywright(checks, pkg)) {
       this.note('$ npx playwright install chromium');
-      await this.shell('npx playwright install chromium', { cwd: dir, timeoutMs: 15 * 60 * 1000 });
+      await this.shell('npx playwright install chromium', { cwd: dir, signal: this.workerSignal(), timeoutMs: 15 * 60 * 1000 });
     }
   }
 
   async runChecks(checks, dir) {
     for (const cmd of checks) {
       this.note(`$ ${cmd}`);
-      const r = await this.shell(cmd, { cwd: dir, timeoutMs: 20 * 60 * 1000, env: { CI: '1' } });
+      const r = await this.shell(cmd, { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000, env: { CI: '1' } });
       if (r.code !== 0) return { ok: false, command: cmd, output: tail(r.stdout + '\n' + r.stderr, 80) };
     }
     return { ok: true };
@@ -560,9 +651,22 @@ class Fixer extends EventEmitter {
     return alternate ? { engineId: alternate.id, engine: alternate, available: true } : primary;
   }
 
+  async openIssue(repo, number) {
+    const issue = await this.gh.getIssue(repo, number, this.workerSignal());
+    this.workerSignal();
+    if (this.cancellationRequested(`${repo}#${number}`)) throw new UserFacing('This ticket is being cancelled.');
+    if (issue?.state === 'closed') {
+      this.reconcileCancellations(repo, [{ number, closed: true }]);
+      throw new UserFacing('This ticket is closed.');
+    }
+    return issue;
+  }
+
   async setState(app, number, state, message) {
-    const issue = await this.gh.getIssue(app.repo, number);
+    const issue = await this.openIssue(app.repo, number);
+    const signal = this.workerSignal();
     await this.gh.setIssueLabels(app.repo, number, labels.withState(issue.labels, state));
+    signal?.throwIfAborted();
     if (message) await this.gh.comment(app.repo, number, message);
   }
 
@@ -584,7 +688,8 @@ class Fixer extends EventEmitter {
         continue;
       }
       for (const issue of items) {
-        if (!this.jobs.has(`${app.repo}#${issue.number}`)) found.push({ app, issue, followUp: this.isFollowUp(app, issue) });
+        const key = `${app.repo}#${issue.number}`;
+        if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.jobs.has(key)) found.push({ app, issue, followUp: this.isFollowUp(app, issue) });
       }
     }
     found.sort((a, b) => a.issue.number - b.issue.number);
@@ -615,7 +720,7 @@ class Fixer extends EventEmitter {
         continue;
       }
       const key = `${app.repo}#${issue.number}`;
-      if (this.jobs.has(key)) continue;
+      if (this.jobs.has(key) || this.cancellationRequested(key)) continue;
       if ((this.memory[key]?.cooldownUntil || 0) > Date.now()) {
         this.remember(app.repo, issue.number, { blockedReason: 'Waiting for engine cooldown to expire' });
         continue;
@@ -656,7 +761,10 @@ class Fixer extends EventEmitter {
       const candidate = { repo: app.repo, number: issue.number, paths: pathsFromIssue(issue) };
       const reason = this.scheduler.blockedReason(candidate, active);
       if (reason) { this.remember(app.repo, issue.number, { blockedReason: reason }); continue; }
-      if (selected.length >= limit) continue;
+      if (selected.length >= limit) {
+        this.remember(app.repo, issue.number, { blockedReason: 'Waiting for a Factory worker to become available' });
+        continue;
+      }
       selected.push({ app, issue });
       active.push(candidate);
       this.remember(app.repo, issue.number, { blockedReason: null });
@@ -693,6 +801,8 @@ class Fixer extends EventEmitter {
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
       const resolved = await this.resolveEngine(app, issue, routed);
       const { engineId, engine } = resolved;
+      const latest = await this.gh.getIssue(app.repo, issue.number);
+      if (latest?.state === 'closed' || this.cancellationRequested(key)) return null;
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
       const live = this.getConfig().settings;
@@ -707,9 +817,7 @@ class Fixer extends EventEmitter {
         this.ciRepairAdmissions.add(key);
       }
       const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
-      this.jobs.set(key, job);
-      this.emit('change');
-      return await this.als.run(job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }));
+      return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }));
     } finally {
       if (ciRepairSha) this.ciRepairAdmissions.delete(key);
     }
@@ -876,6 +984,7 @@ class Fixer extends EventEmitter {
       this.emit('pr', { app, issue, pr });
       return pr;
     } catch (err) {
+      if (this.workerAborted()) return null;
       if (err instanceof ProviderCooldown) {
         if (err instanceof ProviderDeferred) {
           this.remember(app.repo, issue.number, { claimed: false, blockedReason: err.message });
@@ -897,10 +1006,6 @@ class Fixer extends EventEmitter {
       this.remember(app.repo, issue.number, { claimed: false, blockedReason: msg });
       try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
       return null;
-    } finally {
-      this.jobs.delete(key);
-      this.emit('change');
-      this.tickets?.refresh(app.id);
     }
   }
 
@@ -1008,7 +1113,9 @@ class Fixer extends EventEmitter {
     }
     // Reserve before calling the provider so a crash cannot grant another review.
     if (spend.extra) this.remember(app.repo, issue.number, { extraReviewHeads: [...(mem.extraReviewHeads || []), head] });
-    const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId });
+    const signal = this.workerSignal();
+    const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId, signal });
+    signal?.throwIfAborted();
     this.providerUsage.observe(engineOpts.engineId, res.quotaWindows);
     const error = res.stderr || res.error || res.text;
     const recorded = this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(error), durationMs: res.durationMs });
@@ -1046,7 +1153,7 @@ class Fixer extends EventEmitter {
       return false;
     }
     this.step('Installing dependencies');
-    const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, timeoutMs: 20 * 60 * 1000 });
+    const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000 });
     if (r.code !== 0) throw new UserFacing(`npm install failed in the factory's copy:\n\n\`\`\`\n${tail(r.stderr || r.stdout, 30)}\n\`\`\``);
     fs.writeFileSync(stamp, digest);
     return true;
@@ -1055,6 +1162,8 @@ class Fixer extends EventEmitter {
   async openPull(app, issue, branch, { engine, summary, checks }) {
     const owner = app.repo.split('/')[0];
     const existing = await this.gh.api(`repos/${app.repo}/pulls?state=open&head=${owner}:${encodeURIComponent(branch)}`);
+    await this.openIssue(app.repo, issue.number);
+    this.workerSignal();
     if (existing && existing.length) return existing[0];
     const parsed = parseFixSummary(summary);
     const body = [
@@ -1175,7 +1284,7 @@ class Fixer extends EventEmitter {
       if (await this.recordMerged(app, issue, pr, mem)) this.emit('merged', { app, issue, prNumber, manual: true });
       return 'merged';
     }
-    if (pr.state !== 'open' || issue.state === 'closed') {
+    if (pr.state !== 'open' || issue.state === 'closed' || this.cancellationRequested(key)) {
       if (mem.ciWait) this.remember(app.repo, issue.number, { ciWait: null });
       return 'closed';
     }
@@ -1202,9 +1311,11 @@ class Fixer extends EventEmitter {
       const retries = mem.ciRetries || 0;
       if (retries < 1 && !this.ciRepairAdmissions.has(key)) {
         const failure = await this.describeFailures(app, sha);
+        if (this.cancellationRequested(key)) return 'closed';
         // Fetching failure details can take long enough for a live capacity or
         // pause setting to change. Do not report a retry when it now defers.
         const admitted = await this.canAdmitCiRepair(app, issue);
+        if (this.cancellationRequested(key)) return 'closed';
         if (!admitted) {
           return 'waiting';
         }
@@ -1264,6 +1375,7 @@ class Fixer extends EventEmitter {
     const finalChecks = await this.gh.checksState(app.repo, sha, { details: true, base: latest.base?.ref });
     if ((finalChecks?.state ?? finalChecks) !== 'success') return 'waiting';
     const live = this.getConfig().settings;
+    if (this.cancellationRequested(key)) return 'closed';
     if (this.updateHeld() || live.fixerPaused) return 'paused';
     if (!live.autoMerge) return 'ready';
     if (!live.requireDiffReview) return 'review';
@@ -1288,7 +1400,7 @@ class Fixer extends EventEmitter {
     if (!reviewOnly && (mem.reviewRepairStatus || mem.reviewVerdict !== 'concerns' || !String(mem.reviewOutcome || '').trim())) return false;
     const busy = () => {
       const live = this.getConfig().settings;
-      return this.updateHeld() || live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
+      return issue.state === 'closed' || this.cancellationRequested(key) || this.updateHeld() || live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
     };
     if (busy()) return false;
     const manual = (blockedReason) => {
@@ -1327,9 +1439,7 @@ class Fixer extends EventEmitter {
     }
     if (!reviewOnly) this.remember(app.repo, issue.number, { reviewRepairStatus: 'running', blockedReason: null });
     const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: resolved.engine.name || resolved.engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
-    this.jobs.set(key, job);
-    this.emit('change');
-    const run = this.als.run(job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, requested, job }))
+    const run = this.runJob(key, job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, requested, job }))
       .finally(() => this.inflight.delete(run));
     this.inflight.add(run);
     return true;
@@ -1415,6 +1525,7 @@ class Fixer extends EventEmitter {
       }
       if (result.reviewVerdict === 'clean') this.note(`Review findings on PR #${prNumber} repaired and re-reviewed`);
     } catch (err) {
+      if (this.workerAborted()) return;
       if (phase === 'review') {
         // The repair is safely pushed. Only the review is retried, once the
         // cooldown, budget or pause that stopped it has cleared.
@@ -1429,10 +1540,6 @@ class Fixer extends EventEmitter {
           update({ reviewRepairStatus: null, blockedReason: 'Review repair paused; it restarts when the engine is available' });
         } catch (e) { manual(`Factory could not set aside an interrupted review repair: ${e.message}`); }
       } else manual(`Repairing the review findings failed: ${err.message}`);
-    } finally {
-      this.jobs.delete(key);
-      this.emit('change');
-      this.tickets?.refresh(app.id);
     }
   }
 
@@ -1441,6 +1548,12 @@ class Fixer extends EventEmitter {
   // merge remains in that clone for a person to repair.
   async reconcileConflict(app, issue, prNumber, sha) {
     const key = `${app.repo}#${issue.number}`;
+    if (this.cancellationRequested(key) || this.jobs.has(key)) return 'waiting';
+    const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: this.engineFor(app, issue), step: 'Reconciling the PR branch', slot: this.freeSlot(app), paths: pathsFromIssue(issue) };
+    return this.runJob(key, job, () => this.reconcileConflictInner(app, issue, prNumber, sha, key));
+  }
+
+  async reconcileConflictInner(app, issue, prNumber, sha, key) {
     const mem = this.memory[key] || {};
     const branch = mem.branch || branchFor(issue.number);
     const base = app.branch || 'main';
@@ -1455,12 +1568,12 @@ class Fixer extends EventEmitter {
       // Accept remote ticket updates only when this owned clone is clean; an
       // interrupted local edit is evidence to preserve, never to overwrite.
       if (!(await this.git(['status', '--porcelain'], dir))) {
-        const synced = await this.exec(['merge', '--ff-only', `origin/${branch}`], { cwd: dir, timeoutMs: 10 * 60 * 1000 });
+        const synced = await this.exec(['merge', '--ff-only', `origin/${branch}`], { cwd: dir, signal: this.workerSignal(), timeoutMs: 10 * 60 * 1000 });
         if (synced.code !== 0) throw new UserFacing(`Factory could not fast-forward the local ticket branch from origin. It left the owned clone untouched at ${dir}.`);
       }
       await this.git(['fetch', '--quiet', 'origin', base], dir);
       if (this.getConfig().settings.fixerPaused) return 'paused';
-      const merged = await this.exec(['merge', '--no-edit', `origin/${base}`], { cwd: dir, timeoutMs: 10 * 60 * 1000 });
+      const merged = await this.exec(['merge', '--no-edit', `origin/${base}`], { cwd: dir, signal: this.workerSignal(), timeoutMs: 10 * 60 * 1000 });
       if (merged.code !== 0) {
         let files = '';
         try { files = await this.git(['diff', '--name-only', '--diff-filter=U'], dir); } catch {}
@@ -1510,6 +1623,7 @@ class Fixer extends EventEmitter {
       await this.setState(app, issue.number, 'prOpen', `Factory merged the latest ${base} into PR #${prNumber}, ran its local checks, and completed a fresh review. GitHub is checking the reconciled branch.`);
       return 'reconciled';
     } catch (err) {
+      if (this.workerAborted()) return 'closed';
       if (err instanceof ProviderCooldown) {
         this.remember(app.repo, issue.number, { blockedReason: err.message });
         return 'waiting';
@@ -1547,7 +1661,11 @@ class Fixer extends EventEmitter {
       if (!app) continue;
       try {
         const issue = await this.gh.getIssue(repo, Number(n));
-        if (labels.stateOf(issue.labels) === 'working') {
+        if (issue.state === 'closed') {
+          this.reconcileCancellations(repo, [{ number: Number(n), closed: true }]);
+          continue;
+        }
+        if (!this.cancellationRequested(key) && labels.stateOf(issue.labels) === 'working') {
           await this.gh.setIssueLabels(repo, Number(n), labels.withState(issue.labels, 'approved'));
         }
       } catch {}
@@ -1566,7 +1684,7 @@ class Fixer extends EventEmitter {
       if (!this.updateHeld() && !this.getConfig().settings.fixerPaused) {
         const cooled = (candidate) => (this.memory[`${candidate.app.repo}#${candidate.issue.number}`]?.cooldownUntil || 0) <= Date.now();
         const free = this.parallel() - this.jobs.size;
-        if (free > 0) for (const { app, issue } of (await this.nextTickets(free)).filter(cooled)) {
+        for (const { app, issue } of (await this.nextTickets(Math.max(0, free))).filter(cooled)) {
           if (this.updateHeld()) break;
           started.push(this.launch(app, issue));
         }

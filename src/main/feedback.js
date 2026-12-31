@@ -110,6 +110,7 @@ function setup(ctx) {
     popup?.close();
     try {
       const issue = await service.file({ appId, comment, screenshotPath: shot });
+      if (!issue) return;
       const state = getConfig().settings.autoApprove ? 'approved and queued' : 'waiting for your approval';
       notify(`Ticket #${issue.number} filed`, `${issue.title} (${state})`);
     } catch (err) {
@@ -128,7 +129,7 @@ function setup(ctx) {
   ipcMain.handle('tickets:engine', ticketAction((_e, appId, n, engineId) => service.setEngine(appId, n, engineId)));
   ipcMain.handle('tickets:tidy', ticketAction((_e, appId, n) => service.tidy(appId, n)));
   ipcMain.handle('tickets:tidy-all', ticketAction((_e, appId) => service.tidyAll(appId)));
-  ipcMain.handle('tickets:close', ticketAction((_e, appId, n) => service.close(appId, n)));
+  ipcMain.handle('tickets:close', ticketAction((_e, appId, n) => ctx.cancelTicket(appId, Number(n))));
   ipcMain.handle('engines:list', async () => {
     const custom = getConfig().settings.customEngines;
     service.installedCache = null;

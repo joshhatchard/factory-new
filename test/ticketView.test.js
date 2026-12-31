@@ -53,6 +53,7 @@ test('cooldown, dependency and overlap wait in the queue by themselves', () => {
     ['claude hit its usage limit; Factory retries after Sun, 12:33 AM', /reset/i],
     ['Waiting for engine cooldown to expire', /reset/i],
     ['Engine rate limited; retrying automatically after cooldown', /reset/i],
+    ['Codex is already handling a Factory call', /Codex is already handling/],
     ['Depends on #4 to be completed', /#4/],
     ['Waiting for overlapping or unknown file scope to finish', /another ticket/i],
   ];
@@ -285,4 +286,16 @@ test('a merged ticket keeps both numbers and displays the daily follow-up limit 
   assert.equal(v.prNumber, 12);
   assert.match(v.summary, /daily follow-up limit/);
   assert.match(v.detail, /daily follow-up limit/);
+});
+
+test('cancellation shows progress, a safe retry, and closed history after refresh', () => {
+  const memory = { cancelRequested: true };
+  const jobs = [{ repo, number: 7, step: 'Codex is fixing it' }];
+  assert.equal(view({ state: 'working' }, { jobs, memory }).status, 'Cancelling');
+  const failed = view({}, { jobs, memory: { ...memory, cancelError: 'Worker stop timed out.' } });
+  assert.equal(failed.status, 'Cancellation unconfirmed');
+  assert.deepEqual(ids(failed), ['retry-cancellation']);
+  const refreshed = view({ closed: true, state: 'working' }, { memory });
+  assert.equal(refreshed.group, 'done');
+  assert.equal(refreshed.status, 'Cancelled');
 });
