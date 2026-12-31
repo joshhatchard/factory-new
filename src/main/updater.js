@@ -2,14 +2,20 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const { writeFileSync } = require('node:fs');
-const { DESTINATION, EXECUTABLE, STAMP, SHA, TOOL_PATH, SYSTEM_ENV, command, certificate, verifyPair, sign, signingIdentity } = require('../update/mac');
+const { createWriteStream, writeFileSync } = require('node:fs');
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const {
+  DESTINATION, EXECUTABLE, STAMP, SHA, TOOL_PATH, SYSTEM_ENV, command, certificate, verifyPair, sign, signingIdentity,
+  bundleVersion, verifyReleaseBundle, verifyReleasePair, unpackRelease,
+} = require('../update/mac');
 const { exists, waitFor, writeJson } = require('../update/transaction');
-const { product, UPDATE_DISTRIBUTION } = require('../product');
+const { mode, UPDATE_DISTRIBUTION, VERSION, releaseTag, releaseAsset, newerVersion } = require('../product');
 
-const { repo: REPO } = UPDATE_DISTRIBUTION;
+const { repo: REPO, channel: CHANNEL, arch: ARCH } = UPDATE_DISTRIBUTION;
 const API = `repos/${REPO}`;
 const POLL_MS = 5 * 60 * 1000;
+const MAX_DOWNLOAD = 512 * 1024 * 1024;
 
 function github(args, options) {
   return command('gh', ['api', '--hostname', 'github.com', ...args], {
@@ -46,7 +52,7 @@ async function eligibleRevision(installed, request = api) {
 }
 
 async function verifyBootstrap(revision) {
-  if (!product.supportsSelfUpdate) throw new Error('Signed bootstrap requires the official Factory build.');
+  if (mode !== 'local') throw new Error('Signed bootstrap requires the official Factory source build.');
   if (revision !== await canonicalMain(api)) throw new Error('Bootstrap checkout must match the canonical main tip.');
   await verifyCI(revision, api);
 }
@@ -119,6 +125,110 @@ async function stage({ revision, root, workspace, destination, buildBundle = bui
   return cert;
 }
 
+async function releasePage(page) {
+  const response = await fetch(`https://api.github.com/${API}/releases?per_page=100&page=${page}`, {
+    headers: { Accept: 'application/vnd.github+json' }, redirect: 'error', signal: AbortSignal.timeout(30000),
+  });
+  if (!response.ok) throw new Error('The official Factory release list is unavailable.');
+  return response.json();
+}
+
+async function eligibleRelease(installed, request = releasePage) {
+  let next = null;
+  for (let page = 1; ; page++) {
+    const releases = await request(page);
+    if (!Array.isArray(releases)) throw new Error('GitHub returned an invalid Factory release list.');
+    for (const release of releases) {
+      if (release?.draft !== false || release.prerelease !== false || typeof release.tag_name !== 'string'
+          || !release.tag_name.startsWith(CHANNEL + '-')) continue;
+      const version = release.tag_name.slice(CHANNEL.length + 1);
+      if (!newerVersion(version, next?.version || installed)) continue;
+      const name = releaseAsset(version);
+      const url = `https://github.com/${REPO}/releases/download/${releaseTag(version)}/${name}`;
+      const matches = Array.isArray(release.assets) ? release.assets.filter((asset) => asset?.name === name) : [];
+      const [asset] = matches;
+      if (matches.length !== 1 || asset.state !== 'uploaded' || asset.browser_download_url !== url
+          || !Number.isSafeInteger(asset.id) || asset.id <= 0
+          || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_DOWNLOAD) continue;
+      next = { version, url, id: asset.id, size: asset.size };
+    }
+    if (releases.length < 100) return next;
+  }
+}
+
+async function downloadRelease(release, archive) {
+  const response = await fetch(release.url, { signal: AbortSignal.timeout(180000) });
+  if (!response.ok || !response.body || !response.url.startsWith('https://')) {
+    throw new Error('The official Factory download is unavailable.');
+  }
+  let bytes = 0;
+  await pipeline(response.body, new Transform({
+    transform(chunk, _encoding, done) {
+      bytes += chunk.length;
+      done(bytes > release.size ? new Error('Factory download exceeds the expected size.') : null, chunk);
+    },
+  }), createWriteStream(archive, { flags: 'wx', mode: 0o600 }));
+  if (bytes !== release.size) throw new Error('Factory download does not match the expected size.');
+}
+
+function updateSource(route, {
+  readVersion = bundleVersion, verifyBundle = verifyReleaseBundle, findRelease = eligibleRelease,
+  download = downloadRelease, unpack = unpackRelease, verifyRelease = verifyReleasePair,
+  findRevision = eligibleRevision, stageLocal = stage,
+} = {}) {
+  if (route === 'release') return {
+    checking: 'Checking the official Factory release channel.',
+    preparing: 'Downloading and verifying the signed Factory release.',
+    async installed(destination) {
+      const version = await readVersion(destination);
+      await verifyBundle(destination, version);
+      return version;
+    },
+    async find(installed) {
+      const release = await findRelease(installed);
+      return release && { revision: release.version, id: release.id, release };
+    },
+    async stage({ installed, update, workspace, destination }) {
+      const archive = path.join(workspace, 'release.zip');
+      const unpacked = path.join(workspace, 'release');
+      await download(update.release, archive);
+      const candidate = await unpack(archive, unpacked);
+      await verifyRelease(destination, candidate, installed, update.revision);
+      await fs.rename(candidate, path.join(workspace, 'Candidate.app'));
+      await fs.rm(unpacked, { recursive: true, force: true });
+      await fs.unlink(archive);
+      return {};
+    },
+  };
+  if (route === 'local') return {
+    checking: 'Checking canonical main and required CI.',
+    preparing: 'Building and verifying the signed update.',
+    async installed(destination) {
+      const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8')).trim();
+      if (!SHA.test(installed)) throw new Error('Installed revision is unknown. Run the signed bootstrap.');
+      return installed;
+    },
+    async find(installed) {
+      const revision = await findRevision(installed);
+      return revision && { revision };
+    },
+    async stage({ update, workspace, destination }) {
+      const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-'));
+      try {
+        const cert = await stageLocal({
+          revision: update.revision, root, workspace, destination,
+          copy: (from, to) => command('/usr/bin/ditto', [from, to], { timeout: 120000, message: 'Could not stage the Factory bundle.' }),
+          readCertificate: certificate, signBundle: sign, verify: verifyPair,
+        });
+        return { certificate: cert.toString('base64') };
+      } finally {
+        await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+  };
+  return null;
+}
+
 function updateFiles(dataDir) {
   return {
     marker: path.join(dataDir, 'factory-update-pending.json'),
@@ -150,13 +260,16 @@ function updateWait(phase, apps, idle) {
   };
 }
 
-function setup(ctx) {
-  const available = product.supportsSelfUpdate && ctx.app.isPackaged && process.platform === 'darwin'
-    && process.execPath === path.join(DESTINATION, EXECUTABLE);
+function setup(ctx, {
+  route = mode, source = updateSource(route), destination = DESTINATION, platform = process.platform,
+  arch = process.arch, execPath = process.execPath, spawnHelper = spawn,
+} = {}) {
+  const available = !!source && ctx.app.isPackaged && platform === 'darwin'
+    && (route !== 'release' || arch === ARCH) && execPath === path.join(destination, EXECUTABLE);
   const { marker, receipt } = updateFiles(ctx.dataDir);
   const enabled = () => available && ctx.getConfig().settings.selfUpdate === true;
-  let message = available ? 'Waiting to check canonical main.' : 'Requires Factory installed in /Applications.';
-  if (!product.supportsSelfUpdate) message = 'This build uses manual Factory updates.';
+  let message = available ? 'Waiting to check for Factory updates.' : 'Requires Factory installed in /Applications.';
+  if (!source) message = 'This build uses manual Factory updates.';
   let revision = null;
   let error = false;
   let running = false;
@@ -176,16 +289,15 @@ function setup(ctx) {
     const attempt = generation;
     const permitted = () => enabled() && attempt === generation && !ctx.isQuitting();
     let workspace;
-    let root;
     let sealed = false;
     let ownsMarker = false;
     let helper;
     try {
-      if (await exists(marker)) throw new Error('An update handoff needs attention. See the bootstrap guide.');
-      const installed = (await fs.readFile(path.join(DESTINATION, STAMP), 'utf8')).trim();
-      if (!SHA.test(installed)) throw new Error('Installed revision is unknown. Run the signed bootstrap.');
-      status('Checking canonical main and required CI.');
-      revision = await eligibleRevision(installed);
+      if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
+      status(source.checking);
+      const installed = await source.installed(destination);
+      const update = await source.find(installed);
+      revision = update?.revision ?? null;
       const previous = await readReceipt(receipt);
       if (!revision) {
         status(previous?.revision === installed ? previous.message : 'Factory is up to date.');
@@ -200,19 +312,12 @@ function setup(ctx) {
         status('Update available.', false, 'available');
         return;
       }
-      status('Building and verifying the signed update.');
-      workspace = await fs.mkdtemp('/Applications/.factory-update-').catch(() => {
+      status(source.preparing);
+      workspace = await fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')).catch(() => {
         throw new Error('Cannot stage in /Applications. Check directory write access and App Management permission.');
       });
       await fs.chmod(workspace, 0o700);
-      root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-'));
-      const cert = await stage({
-        revision, root, workspace, destination: DESTINATION,
-        copy: (from, to) => command('/usr/bin/ditto', [from, to], { timeout: 120000, message: 'Could not stage the Factory bundle.' }),
-        readCertificate: certificate, signBundle: sign, verify: verifyPair,
-      });
-      await fs.rm(root, { recursive: true, force: true });
-      root = null;
+      const proof = await source.stage({ installed, update, workspace, destination });
       if (!permitted()) return;
       sealed = true;
       ctx.setUpdateHold(true);
@@ -226,11 +331,12 @@ function setup(ctx) {
         }
         throw new Error('Factory jobs did not finish in time. The update will retry later.');
       }
-      if (await eligibleRevision(installed) !== revision) throw new Error('Main changed while staging. The update will retry.');
+      const latest = await source.find(installed);
+      if (latest?.revision !== revision || latest.id !== update.id) throw new Error('The available update changed while staging. Factory will retry.');
       if (!permitted()) return;
-      await writeJson(marker, { workspace, revision, installed, pid: process.pid, certificate: cert.toString('base64') }, { flag: 'wx' });
+      await writeJson(marker, { workspace, revision, installed, pid: process.pid, mode: route, ...proof }, { flag: 'wx' });
       ownsMarker = true;
-      helper = spawn(process.execPath, ['--factory-update-helper', workspace, String(process.pid), revision], {
+      helper = spawnHelper(execPath, ['--factory-update-helper', workspace, String(process.pid), revision], {
         env: SYSTEM_ENV, detached: true, stdio: 'ignore',
       });
       helper.on('error', () => {});
@@ -243,7 +349,7 @@ function setup(ctx) {
       ctx.app.quit();
     } catch (err) {
       if (err instanceof UpdateCiPending) status(`${err.message} Factory checks again automatically.`);
-      else status(err.code ? 'Update could not access its files. Check the signed bootstrap and macOS permissions.' : err.message, true);
+      else status(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message, true);
     } finally {
       if (!handedOff) {
         helper?.kill();
@@ -251,7 +357,6 @@ function setup(ctx) {
         if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
         if (workspace) await fs.rm(workspace, { recursive: true, force: true }).catch(() => {});
       }
-      if (root) await fs.rm(root, { recursive: true, force: true }).catch(() => {});
       running = false;
     }
   }
@@ -260,7 +365,7 @@ function setup(ctx) {
     state: () => {
       const active = enabled();
       const wait = active && waitPhase ? updateWait(waitPhase, ctx.updateRunningApps(), ctx.updateIdle()) : null;
-      return { updater: { available, revision, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
+      return { updater: { available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
     },
     start() {
       if (!available) return;
@@ -269,7 +374,7 @@ function setup(ctx) {
       ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); });
     },
     onSettings(key) {
-      if (key === 'selfUpdate') { generation++; void poll(); }
+      if (key === 'selfUpdate') { generation++; return poll(); }
     },
   };
 }
@@ -283,10 +388,17 @@ async function startupTrial(dataDir) {
     return null;
   }
   const pending = JSON.parse(await fs.readFile(marker, 'utf8'));
+  const route = pending.mode ?? 'local'; // Older local helpers have no mode field.
   if (!trial || trial !== pending.workspace || !/^\/Applications\/\.factory-update-[\w]+$/.test(trial)
       || process.execPath !== path.join(DESTINATION, EXECUTABLE)
-      || (await fs.readFile(path.join(DESTINATION, STAMP), 'utf8')).trim() !== pending.revision) {
-    throw new Error('Factory has a pending update handoff. See the bootstrap guide if it does not finish.');
+      || !mode || route !== mode) {
+    throw new Error('Factory has a pending update handoff. See the self-update guide if it does not finish.');
+  }
+  if (route === 'release') {
+    if (!VERSION.test(pending.revision)) throw new Error('Invalid Factory release handoff.');
+    await verifyReleaseBundle(DESTINATION, pending.revision);
+  } else if ((await fs.readFile(path.join(DESTINATION, STAMP), 'utf8')).trim() !== pending.revision) {
+    throw new Error('Installed Factory does not match the pending update revision.');
   }
   return async () => {
     await fs.writeFile(path.join(trial, 'ack'), '', { flag: 'wx' });
@@ -296,4 +408,4 @@ async function startupTrial(dataDir) {
   };
 }
 
-module.exports = { setup, startupTrial, updateFiles, eligibleRevision, verifyBootstrap, stage, updateWait };
+module.exports = { setup, startupTrial, updateFiles, eligibleRevision, eligibleRelease, verifyBootstrap, stage, updateSource, updateWait };

@@ -11,6 +11,7 @@
     "check": "node scripts/check.js",
     "trial:local": "node scripts/trial-local.js",
     "dist": "npm run ui:build && electron-builder --mac dir",
+    "mac:release": "node scripts/release-mac.js",
     "install-app": "bash scripts/install-mac.sh",
     "ui:build": "tsc --noEmit && vite build",
     "ui:dev": "vite"
