@@ -192,6 +192,7 @@ export interface FactoryState {
   fixer?: {
     cooldowns: Record<string, number>;
     jobs: Job[];
+    processingTicket?: boolean;
     workerFull?: boolean;
     updateHeld?: boolean;
     ciStatus?: Record<string, CiStatus>;

@@ -3,7 +3,7 @@ import { Sidebar, type Tab } from '@/components/sidebar';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { factory, useEngines, useFactoryState } from '@/lib/factory';
-import { AppView } from '@/views/app';
+import { AppView, FactoryView } from '@/views/app';
 import { SettingsView } from '@/views/settings';
 import { SetupView, type SetupEngine } from '@/views/setup';
 import { TicketsView } from '@/views/tickets';
@@ -30,6 +30,10 @@ export function App() {
   // Hold on to the app on screen, so starting another one from the menu bar
   // does not switch away from something half typed.
   if (app && app.id !== picked) setPicked(app.id);
+  const selectApp = (id: string) => {
+    setPicked(id);
+    if (tab === 'factory') setTab('app');
+  };
   const addApp = async (engine?: SetupEngine) => {
     const added = await factory().addApp(engine);
     if (added) {
@@ -42,17 +46,18 @@ export function App() {
   return (
     <TooltipProvider>
       <div className="flex h-screen overflow-hidden select-none">
-        <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={async () => { if (app) await addApp(); else setTab('app'); }} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
+        <Sidebar state={state} engines={engines} appId={tab === 'factory' ? null : app?.id ?? null} tab={tab} onSelectApp={selectApp} onAddApp={async () => { if (app) await addApp(); else setTab('app'); }} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
         <main className="flex min-w-0 flex-1">
           {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} usageLimitsRequest={usageLimitsRequest} />}
-          {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} />}
+          {tab === 'factory' && <FactoryView state={state} />}
+          {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} state={state} />}
           {/* Stays mounted so scroll, selection and typed text survive a visit elsewhere. */}
           {app && (
             <div className={tab === 'tickets' ? 'flex min-w-0 flex-1' : 'hidden'}>
               <TicketsView state={state} app={app} engines={engines} active={tab === 'tickets'} onOpenSettings={() => setTab('settings')} />
             </div>
           )}
-          {!app && tab !== 'settings' && <SetupView onAddApp={addApp} />}
+          {!app && (tab === 'app' || tab === 'tickets') && <SetupView onAddApp={addApp} />}
         </main>
       </div>
       <Toaster theme="dark" />

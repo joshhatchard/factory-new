@@ -70,7 +70,7 @@ function saveConfig() {
 function state() {
   const base = {
     apps: cfg.apps.map((a) => ({
-      ...a, isFactory: product.isSelfRepo(a.repo), status: manager.status(a.id), check: manager.checks[a.id] || null,
+      ...a, status: a.isFactory ? 'running' : manager.status(a.id), check: manager.checks[a.id] || null,
     })),
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
@@ -117,6 +117,7 @@ function updateTray() {
   if (!tray) return;
   tray.setTitle(trayGlyph());
   const appItems = cfg.apps.map((a) => {
+    if (a.isFactory) return { label: `${a.name}  ·  running`, click: showWindow };
     const status = manager.status(a.id);
     return {
       label: `${a.name}  ·  ${status}`,
