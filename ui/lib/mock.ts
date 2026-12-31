@@ -137,10 +137,12 @@ export function install() {
   const channels: Record<string, (...args: any[]) => unknown> = {
     'engines:list': () => [...engines, ...state.settings.customEngines.map((c) => ({ id: c.id, name: c.name || c.id, builtIn: false, canDraft: true, installed: true }))],
     'engines:gh': () => ({ login: 'demo' }),
-    // Open feedback.html#permission to review the notice.
+    'setup:check': () => ({ git: 'ready', github: { status: 'login' }, engines: { claude: 'missing', codex: 'ready' }, engine: null }),
+    // Open feedback.html#permission or feedback.html#capture to review the notices.
     'feedback:init': () => ({
       screenshot: null, apps: state.apps, defaultAppId: state.selectedAppId,
-      autoApprove: state.settings.autoApprove, needsPermission: location.hash === '#permission',
+      autoApprove: state.settings.autoApprove,
+      screenNotice: location.hash === '#permission' ? 'blocked' : location.hash === '#capture' ? 'intro' : null,
     }),
     'feedback:pretty': () => '⌃⌥F',
     'tickets:approve': (appId, n) => editTicket(appId, n, { state: 'approved' }),

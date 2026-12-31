@@ -8,7 +8,7 @@ export interface FactoryApi {
   state(): Promise<FactoryState>;
   rendered?(): void;
   logs(appId: string): Promise<LogEntry[]>;
-  addApp(): Promise<AppInfo | null>;
+  addApp(engine?: 'claude' | 'codex'): Promise<AppInfo | null>;
   updateApp(appId: string, patch: Partial<AppInfo>): Promise<void>;
   removeApp(appId: string): Promise<void>;
   selectApp(appId: string): Promise<void>;

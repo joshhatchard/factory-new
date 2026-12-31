@@ -26,14 +26,14 @@ function setup(ctx) {
     try { return await fn(...args); } finally { actions--; }
   };
   let shortcutError = null;
-  let needsPermission = false;
+  let screenNotice = null;
   let trustScreenAccess = false; // set when the user says it's on; macOS can report it late
 
   function notify(title, body) {
     if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
   }
 
-  async function startFeedback() {
+  async function startFeedback({ requestAccess = false } = {}) {
     if (ctx.updateHeld() || capturing) return;
     capturing = true;
     try {
@@ -41,13 +41,19 @@ function setup(ctx) {
       console.log(`Feedback started (screen recording: ${permission})`);
       if (!canCapture(permission) && !trustScreenAccess) {
         // Asking again would only bring back the macOS prompt; offer the fix instead.
-        needsPermission = true;
+        screenNotice = 'blocked';
         openPopup(null);
         return;
       }
-      needsPermission = false;
+      if (permission === 'not-determined' && !requestAccess && !trustScreenAccess) {
+        screenNotice = 'intro';
+        openPopup(null);
+        return;
+      }
+      screenNotice = null;
       popup?.hide();
       const shot = await captureRegion(path.join(dataDir, 'captures'));
+      if (!shot && !trustScreenAccess && !canCapture(screenPermission(systemPreferences))) screenNotice = 'blocked';
       openPopup(shot);
     } finally {
       capturing = false;
@@ -59,7 +65,7 @@ function setup(ctx) {
     if (popup && !popup.isDestroyed()) popup.close();
     popup = new BrowserWindow({
       width: 520,
-      height: shot ? 620 : needsPermission ? 460 : 360,
+      height: shot ? 620 : screenNotice ? 460 : 360,
       title: 'Give feedback',
       alwaysOnTop: true,
       resizable: true,
@@ -101,7 +107,7 @@ function setup(ctx) {
       apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, repo: a.repo })),
       defaultAppId: running?.id || cfg.selectedAppId,
       autoApprove: cfg.settings.autoApprove,
-      needsPermission,
+      screenNotice,
     };
   });
   ipcMain.handle('feedback:submit', ticketAction(async (_e, { appId, comment, includeScreenshot }) => {
@@ -137,6 +143,7 @@ function setup(ctx) {
     return engines.list(custom).map((e) => ({ ...e, installed: !!have[e.id] }));
   });
   ipcMain.handle('feedback:screen-settings', () => shell.openExternal(SCREEN_SETTINGS_URL));
+  ipcMain.handle('feedback:request-screen', () => startFeedback({ requestAccess: true }));
   ipcMain.handle('feedback:try-anyway', async () => {
     trustScreenAccess = true;
     popup?.close();

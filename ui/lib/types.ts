@@ -170,7 +170,7 @@ export interface FeedbackInit {
   apps: { id: string; name: string; repo: string | null }[];
   defaultAppId: string | null;
   autoApprove: boolean;
-  needsPermission: boolean;
+  screenNotice: 'intro' | 'blocked' | null;
 }
 
 export type ProviderUsage = Record<string, {

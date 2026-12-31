@@ -38,6 +38,21 @@ function Permission() {
   );
 }
 
+function CaptureIntro({ onContinue }: { onContinue: () => void }) {
+  return (
+    <main className="flex h-screen flex-col items-start justify-center gap-3 p-5">
+      <h1 className="text-lg font-semibold">Attach a screenshot</h1>
+      <p className="text-sm text-secondary-foreground">
+        macOS may ask for Screen Recording access so Factory can capture the area you choose.
+      </p>
+      <div className="flex gap-2">
+        <CallButton callKey="feedback:request-screen" call={() => factory().invoke('feedback:request-screen')}>Take screenshot</CallButton>
+        <Button size="sm" variant="outline" onClick={onContinue}>Continue with text</Button>
+      </div>
+    </main>
+  );
+}
+
 function FeedbackForm({ init }: { init: FeedbackInit }) {
   const appSelect = useId();
   const attach = useId();
@@ -92,7 +107,7 @@ function FeedbackForm({ init }: { init: FeedbackInit }) {
         </Select>
       </header>
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-px">
-        {init.needsPermission && <Permission />}
+        {init.screenNotice === 'blocked' && <Permission />}
         {init.screenshot && (
           <>
             <img src={fileUrl(init.screenshot)} alt="Your screenshot" className={cn('min-h-24 w-full flex-1 basis-0 rounded-xl border bg-card object-contain', !include && 'opacity-40')} />
@@ -134,7 +149,9 @@ export function FeedbackView() {
   }, []);
   return (
     <>
-      {init && <FeedbackForm init={init} />}
+      {init?.screenNotice === 'intro'
+        ? <CaptureIntro onContinue={() => setInit({ ...init, screenNotice: null })} />
+        : init && <FeedbackForm init={init} />}
       {error && <p role="alert" className="p-4 text-failed">Feedback could not open. {error}</p>}
       <Toaster theme="dark" />
     </>
