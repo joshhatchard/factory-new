@@ -34,16 +34,18 @@ export function TicketRow({ view, engine, hint, selected, onOpen, appId, checkpo
           <TooltipContent side="bottom" align="start">{hint}</TooltipContent>
         </Tooltip>
         <p className="break-words text-xs text-muted-foreground">{view.summary}</p>
-        {view.ciNotice && <p className="break-words text-xs text-muted-foreground">{view.ciNotice}</p>}
+        {view.waiting && <p className="break-words text-xs text-muted-foreground">{view.detail}</p>}
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {view.size && <Badge variant="outline" className="text-muted-foreground">{view.size}</Badge>}
           <span>{engine}</span>
         </div>
-        <div className="mt-2">
-          {view.actions.length
-            ? <TicketActions view={view} appId={appId} checkpointHead={checkpointHead} onOpenSettings={onOpenSettings} primaryOnly />
-            : <Button size="sm" onClick={onOpen}>View ticket</Button>}
-        </div>
+        {(view.actions.length > 0 || !view.waiting) && (
+          <div className="mt-2">
+            {view.actions.length
+              ? <TicketActions view={view} appId={appId} checkpointHead={checkpointHead} onOpenSettings={onOpenSettings} primaryOnly />
+              : <Button size="sm" onClick={onOpen}>View ticket</Button>}
+          </div>
+        )}
       </div>
     </div>
   );

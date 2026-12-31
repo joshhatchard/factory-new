@@ -76,15 +76,15 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
           {view.size && <span>Size: {view.size}</span>}
         </div>
 
-        <section aria-label="What's happening" className={cn('flex flex-col gap-2 rounded-xl border p-3', NOTICE[view.tone])}>
+        <section aria-label={view.waiting ? 'Why am I waiting?' : "What's happening"} className={cn('flex flex-col gap-2 rounded-xl border p-3', NOTICE[view.tone])}>
           <div>
+            {view.waiting && <h3 className="text-xs text-muted-foreground">Why am I waiting?</h3>}
             <p className="font-semibold">{view.headline}</p>
             <p className="break-words text-secondary-foreground">{view.detail}</p>
-            {view.ciNotice && <p className="break-words text-secondary-foreground">{view.ciNotice}</p>}
           </div>
           {view.actions.length
             ? <TicketActions view={view} appId={appId} checkpointHead={memory?.checkpointHead} onOpenSettings={onOpenSettings} />
-            : <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
+            : !view.waiting && <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
         </section>
 
         {view.notes && (

@@ -108,8 +108,10 @@ class ProviderUsage {
     const threshold = settings.conserveUsage ? Math.max(reserve, settings.conserveReservePercent ?? 30) : reserve;
     const windows = this.status(engine);
     const manualGate = capacityGate(engine, { ...manual, usageReservePercent: threshold });
-    if (windows.some((window) => window.fresh && window.remaining <= threshold)) {
-      return { ok: false, reason: `${name} capacity reached Factory's ${threshold}% reserve` };
+    const limited = windows.filter((window) => window.fresh && window.remaining <= threshold);
+    if (limited.length) {
+      const resetsAt = limited.every((window) => window.resetsAt) ? Math.max(...limited.map((window) => window.resetsAt)) : null;
+      return { ok: false, reason: `${name} capacity reached Factory's ${threshold}% reserve`, resetsAt };
     }
     const hasFresh = windows.some((window) => window.fresh);
     if (!hasFresh && !manualGate.ok) return manualGate;
