@@ -221,11 +221,11 @@ test('requeue after a post-push capacity block resumes the verified checkpoint w
   s.cfg.settings.requireDiffReview = true;
   s.cfg.settings.ticketAttemptLimit = 1;
   await s.fixer.tick();
-  assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
   assert.ok(s.fixer.memory['josh/app#7'].checkpointHead);
   assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1);
   s.cfg.settings.engineRemainingPercent = {};
-  await s.fixer.work(s.cfg.apps[0], s.issues[7]);
+  await s.fixer.tick();
   assert.equal(s.engineRuns.filter((run) => run.mode === 'fix').length, 1, 'does not regenerate implementation');
   assert.equal(s.engineRuns.filter((run) => run.mode === 'draft').length, 1, 'reviews the checkpoint exactly once');
   assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
@@ -564,17 +564,29 @@ test('Merge anyway accepts concerns only for the commit shown and only with pass
   await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /no open Factory PR/);
 });
 
-test('Run again gives a capped ticket a fresh allowance and starts it', async () => {
+test('Run again gives a capped ticket a fresh allowance and starts it after the provider cooldown', async (t) => {
   const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'x.txt'), 'x'); return { ok: true, text: 'done' }; } });
+  const key = 'josh/app#7';
   for (let i = 0; i < 5; i++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', engine: 'claude', outcome: 'failed', usage: {} });
-  setProviderCooldown(s.fixer.dataDir, 'claude', Date.now() + 60_000);
+  const until = Date.now() + 60_000;
+  setProviderCooldown(s.fixer.dataDir, 'claude', until);
   assert.equal((await s.fixer.nextTickets(1)).length, 0);
-  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /attempt limit/);
+  assert.match(s.fixer.memory[key].blockedReason, /attempt limit/);
+  const tick = t.mock.method(s.fixer, 'tick');
   await s.fixer.runAgain(s.cfg.apps[0], 7);
-  while (!s.fixer.memory['josh/app#7'].pr) await new Promise((r) => setTimeout(r, 20));
-  await s.fixer.drain();
+  assert.equal(tick.mock.callCount(), 1);
+  await tick.mock.calls[0].result;
+  assert.equal(s.fixer.state().fixer.usage[key].limits.attempts, 10);
+  assert.equal(s.fixer.state().fixer.cooldowns.claude, until);
+  assert.match(s.fixer.memory[key].blockedReason, /usage limit/);
+  assert.equal(s.engineRuns.length, 0);
+  assert.equal(s.fixer.memory[key].pr, undefined);
+
+  // Advance the provider clock without waiting for the quota reset in real time.
+  s.fixer.providerUsage.now = () => until;
+  await s.fixer.tick();
   assert.equal(s.engineRuns.length, 1);
-  assert.equal(s.fixer.state().fixer.usage['josh/app#7'].limits.attempts, 10);
+  assert.ok(s.fixer.memory[key].pr);
 });
 
 test('a GPT usage limit costs no attempts and waits for the stated reset', async () => {
@@ -758,7 +770,7 @@ test('needsPlaywright spots e2e scripts', () => {
   assert.equal(needsPlaywright(['npx playwright test x'], null), true);
 });
 
-test('two tickets run side by side in separate copies of the repo', async () => {
+test('tickets using different providers run side by side in separate copies of the repo', async () => {
   let active = 0;
   let peak = 0;
   const s = setup({
@@ -770,11 +782,13 @@ test('two tickets run side by side in separate copies of the repo', async () => 
       return { ok: true, text: `PR_TITLE: Ticket ${o.issue}\nSUMMARY:\n- done` };
     },
   });
-  s.issues[8] = { number: 8, title: 'Second', body: 'Change `src/second.js`', labels: [{ name: 'factory' }, { name: 'factory:approved' }] };
+  s.issues[8] = { number: 8, title: 'Second', body: 'Change `src/second.js`', labels: [{ name: 'factory' }, { name: 'factory:approved' }, { name: 'engine:codex' }] };
+  s.fixer.installed = async () => ({ claude: true, codex: true });
   s.issues[7].body = 'Change `src/first.js`';
   s.cfg.settings.parallelTickets = 2;
   await s.fixer.tick();
   assert.equal(peak, 2);
+  assert.deepEqual(s.engineRuns.map((run) => run.engineId).sort(), ['claude', 'codex']);
   const dirs = s.engineRuns.map((r) => r.cwd);
   assert.notEqual(dirs[0], dirs[1]);
   assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
@@ -1247,4 +1261,76 @@ test('overlap clears in the same poll when the blocking PR merges or closes, or 
     await s.fixer.tick();
     assert.deepEqual(started, [8], end);
   }
+});
+
+test('an automatic local retry waits at the live provider reserve and resumes only the repair', async () => {
+  const s = setup({ checkCommand: 'test -f fixed.txt', engine: (opts) => {
+    if (opts.repairOf) {
+      fs.writeFileSync(path.join(opts.cwd, 'fixed.txt'), 'checked');
+      return { ok: true, text: 'repaired' };
+    }
+    fs.writeFileSync(path.join(opts.cwd, 'change.txt'), 'implementation');
+    return { ok: true, text: 'implemented', quotaWindows: [{ name: 'five_hour', remaining: 8, resetsAt: Date.now() + 60_000 }] };
+  } });
+  s.cfg.settings.providerReservePercent = { claude: 20 };
+  await s.fixer.tick();
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 1);
+  assert.equal(s.engineRuns.length, 1);
+  assert.equal(s.gh.calls.some(([kind]) => kind === 'pr'), false);
+
+  s.fixer.providerUsage.observe('claude', [{ name: 'five_hour', remaining: 95, resetsAt: Date.now() + 120_000 }]);
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map((opts) => opts.repairOf || 'fix'), ['fix', 'local-check-failure']);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+});
+
+test('fallback checks both provider reserves and budgets and preserves explicit engines', async () => {
+  const s = setup({ engine: (opts) => {
+    fs.writeFileSync(path.join(opts.cwd, 'fallback.txt'), 'done');
+    return { ok: true, text: 'done' };
+  } });
+  s.fixer.installed = async () => ({ claude: true, codex: true });
+  s.cfg.settings.allowAlternateEngine = true;
+  s.cfg.settings.providerReservePercent = { claude: 30, codex: 10 };
+  s.cfg.settings.engineRemainingPercent = { claude: 25, codex: 10 };
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 0);
+  s.cfg.settings.engineRemainingPercent.codex = 25;
+  s.cfg.settings.providerOutputBudget = { codex: 10 };
+  s.fixer.ledger.record({ repo: 'another/app', issue: 1, engine: 'codex', stage: 'review', usage: { outputTokens: 10 } });
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 0);
+  s.cfg.settings.providerOutputBudget.codex = 20;
+  s.issues[7].labels.push({ name: 'engine:claude' });
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 0);
+  s.issues[7].labels.pop();
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map((opts) => opts.engineId), ['codex']);
+});
+
+test('the rolling provider budget still gates an extra review after ticket reauthorization', async () => {
+  const s = setup({ engine: (opts) => {
+    if (opts.mode === 'draft') return { ok: true, text: 'REVIEW: clean' };
+    fs.writeFileSync(path.join(opts.cwd, 'budget.txt'), 'review me');
+    return { ok: true, text: 'implemented', usage: { outputTokens: 110 } };
+  } });
+  s.cfg.settings.requireDiffReview = true;
+  s.cfg.settings.ticketAttemptLimit = 1;
+  s.cfg.settings.providerOutputBudget = { claude: 100 };
+  await s.fixer.tick();
+  const key = 'josh/app#7';
+  assert.ok(s.fixer.memory[key].checkpointHead);
+  assert.deepEqual(s.fixer.memory[key].extraReviewHeads || [], []);
+  assert.equal(s.engineRuns.length, 1);
+  s.fixer.grantAllowance(s.cfg.apps[0], s.issues[7]);
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 1);
+  assert.equal(s.gh.calls.some(([kind]) => kind === 'merge' || kind === 'pr'), false);
+
+  s.cfg.settings.providerOutputBudget.claude = 200;
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map((opts) => opts.mode), ['fix', 'draft']);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
 });

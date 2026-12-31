@@ -110,6 +110,9 @@ function approved(mem: Memory, engineId: string, ctx: TicketContext): Outcome {
   const duplicate = blocked.match(/^Duplicate of #(\d+)/);
   if (duplicate) return needs('Duplicate', `This looks like a copy of #${duplicate[1]}.`, 'Close it, or edit the text if it is a different job.', [], { reason: `Duplicate of #${duplicate[1]}` });
   if (CAPACITY.test(blocked)) return needs('Held back', 'Factory is saving the rest of this engine.', 'Update its remaining capacity in Settings, or pick another engine.', ['open-settings'], { reason: 'Capacity reserve reached' });
+  if (/capacity.*reserve|quota is unavailable or stale|rolling 24-hour allowance/i.test(blocked)) {
+    return queued('Waiting for provider capacity.', 'Factory checks again automatically.', { icon: 'waiting', actions: ['open-settings'], reason: plain(blocked) });
+  }
   if (ctx.settings.fixerPaused) return queued('Fixing is paused.', 'Resume fixing to start this ticket.', { reason: 'Paused', actions: ['resume'] });
   const dependency = blocked.match(/^Depends on #(\d+)/);
   if (dependency) return queued(`Waiting for #${dependency[1]} to be finished.`, 'It starts by itself after that.', { icon: 'waiting', reason: `Waiting for #${dependency[1]}` });

@@ -11,6 +11,7 @@ function setup(ctx) {
     dataDir,
     tickets: ctx.tickets,
     ledger: ctx.tickets.ledger,
+    providerUsage: ctx.tickets.providerUsage,
     installed: () => ctx.tickets.engineInstalled(),
     // ProjectBrain in Fixer is updated from changed files; do not spend an
     // agent run on periodic whole-repository summaries.

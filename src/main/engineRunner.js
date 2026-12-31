@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { run } = require('./shell');
 const engines = require('./engines');
+const { quotaWindow } = require('./providerUsage');
 const { parseUsage } = require('./efficiency');
 
 function tempFile(dir, name, content) {
@@ -44,28 +45,44 @@ async function runEngine(opts) {
       onLine: (line) => { observed.push(String(line)); },
       timeoutMs: opts.timeoutMs || 30 * 60 * 1000,
     });
-    const raw = `${observed.join('\n')}\n${res.stdout || ''}\n${res.stderr || ''}`;
+    const raw = `${res.stdout || observed.join('\n')}\n${res.stderr || ''}`;
     const decoded = parseEngineOutput(opts.engineId, raw);
-    let text = decoded.text || res.stdout || '';
+    let text = decoded.text || (opts.engineId === 'claude' ? '' : res.stdout) || '';
     if (inv.outputFile && fs.existsSync(inv.outputFile)) {
       const fileText = fs.readFileSync(inv.outputFile, 'utf8');
       if (fileText.trim()) text = fileText;
     }
     // Include stdout/stderr because some CLI versions emit the final JSON there
     // rather than through the line callback. This is parsed, never persisted raw.
-    return { ok: res.code === 0, code: res.code, text, stderr: res.stderr || '', command: inv.command, usage: decoded.usage, durationMs: Date.now() - startedAt };
+    return { ok: res.code === 0 && !decoded.failed, code: res.code, text, stderr: res.stderr || '', command: inv.command, usage: decoded.usage, quotaWindows: decoded.quotaWindows, durationMs: Date.now() - startedAt };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 }
 
 function parseEngineOutput(engineId, raw) {
-  const usage = parseUsage(raw);
+  let usage = parseUsage(raw);
+  const quotaWindows = new Map();
   let text = '';
+  let claudeResult = false;
+  let failed = false;
   for (const line of String(raw || '').split('\n')) {
     let event; try { event = JSON.parse(line); } catch { continue; }
     if (engineId === 'claude') {
-      text ||= event.result || contentText(event.message?.content) || '';
+      const info = event.type === 'rate_limit_event' ? event.rate_limit_info : null;
+      if (info) {
+        const type = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'seven_day_fable'].find((name) => name === info.rateLimitType);
+        const window = quotaWindow(type || 'Reported limit', info.status === 'rejected' ? 100 : info.utilization * 100, info.resetsAt);
+        if (window && (info.status === 'rejected' || Number.isFinite(info.utilization))) {
+          quotaWindows.set(`${window.name}:${type ? '' : window.resetsAt}`, window);
+        }
+      }
+      if (event.type === 'result' || typeof event.result === 'string') {
+        claudeResult = true;
+        failed = event.is_error === true;
+        text = event.result || event.errors?.join('\n') || text;
+        usage = parseUsage(line);
+      } else if (!claudeResult) text ||= contentText(event.message?.content);
       const models = event.modelUsage || {};
       for (const value of Object.values(models)) {
         usage.inputTokens ??= value.inputTokens ?? value.input_tokens ?? null;
@@ -85,7 +102,7 @@ function parseEngineOutput(engineId, raw) {
       }
     }
   }
-  return { text, usage };
+  return { text, usage, failed, quotaWindows: [...quotaWindows.values()] };
 }
 
 function contentText(content) {

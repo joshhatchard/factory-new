@@ -25,9 +25,9 @@ const BUILT_IN = {
     name: 'Claude Code',
     bin: 'claude',
     draft: ({ promptFile, addDirs, model, sessionId }) =>
-      `claude -p --output-format json${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --allowedTools Read,Glob,Grep ${addDirs.map((d) => `--add-dir ${q(d)}`).join(' ')} < ${q(promptFile)}`,
+      `claude -p --output-format stream-json --verbose${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --allowedTools Read,Glob,Grep ${addDirs.map((d) => `--add-dir ${q(d)}`).join(' ')} < ${q(promptFile)}`,
     fix: ({ promptFile, addDirs, model, sessionId }) =>
-      `claude -p --output-format json${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
+      `claude -p --output-format stream-json --verbose${workerSession(sessionId) ? ` --resume ${q(sessionId)}` : ''}${model ? ` --model ${q(model)}` : ''} --permission-mode acceptEdits --allowedTools ${q(CLAUDE_FIX_TOOLS)} ${addDirs
         .map((d) => `--add-dir ${q(d)}`)
         .join(' ')} < ${q(promptFile)}`,
   },
