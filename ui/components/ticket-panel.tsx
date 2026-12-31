@@ -5,6 +5,7 @@ import { Markdown } from '@/components/markdown';
 import { StatusIcon } from '@/components/status-icon';
 import { TicketActions } from '@/components/ticket-actions';
 import { TicketReference } from '@/components/ticket-reference';
+import { TicketTimeline } from '@/components/ticket-timeline';
 import { TicketBody } from '@/components/ticket-body';
 import { UsageMeters } from '@/components/usage-meters';
 import { Button } from '@/components/ui/button';
@@ -86,6 +87,8 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
             ? <TicketActions view={view} appId={appId} checkpointHead={memory?.checkpointHead} onOpenSettings={onOpenSettings} />
             : !view.waiting && <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
         </section>
+
+        <TicketTimeline memory={memory} workerLive={!!view.liveEngine && !memory?.cancelRequested && !ticket.closed} />
 
         {view.notes && (
           <section className="flex flex-col gap-2" aria-label={view.notesTitle}>

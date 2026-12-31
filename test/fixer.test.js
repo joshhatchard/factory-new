@@ -167,6 +167,10 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
   assert.equal(labels.stateOf(issues[7].labels), 'prOpen');
   assert.equal(fixer.memory['josh/app#7'].pr, 101);
   assert.equal(fixer.current, null);
+  const timeline = fixer.memory['josh/app#7'].timeline;
+  assert.deepEqual(timeline.map(({ stage }) => stage), ['queued', 'coding', 'local-checks', 'publishing', 'pr']);
+  assert.equal(timeline[2].detail, 'Check 1 of 1 passed');
+  assert.ok(timeline.every(({ startedAt, progressAt, endedAt }) => startedAt <= progressAt && progressAt <= endedAt));
 });
 
 test('a ticket label picks the engine', async () => {
@@ -326,12 +330,25 @@ test('auto-merge merges only when on and checks pass', async () => {
   s.gh.pulls.checks = 'pending';
   await s.fixer.mergeTick();
   assert.ok(!s.gh.calls.some((c) => c[0] === 'merge'), 'waits for pending checks');
+  const waiting = s.fixer.memory['josh/app#7'].timeline.at(-1);
+  assert.equal(waiting.detail, 'Waiting for GitHub checks to finish');
+  assert.equal(waiting.endedAt, null);
+  const saved = { ...waiting };
+  await s.fixer.mergeTick();
+  assert.deepEqual(s.fixer.memory['josh/app#7'].timeline.at(-1), saved, 'an unchanged poll does not count as progress');
 
   s.gh.pulls.checks = 'success';
   const merged = new Promise((res) => s.fixer.once('merged', res));
   await s.fixer.mergeTick();
   await merged;
   assert.ok(s.gh.calls.some((c) => c[0] === 'merge' && c[1] === prNumber));
+  const restarted = new Fixer({ getConfig: () => s.cfg, gh: s.gh, dataDir: s.fixer.dataDir });
+  const history = restarted.memory['josh/app#7'].timeline;
+  assert.equal(history.at(-2).startedAt, saved.startedAt);
+  assert.equal(history.at(-2).detail, 'GitHub checks passed');
+  assert.equal(history.at(-1).stage, 'completed');
+  assert.ok(history.every((stage) => stage.endedAt != null));
+  assert.equal(s.engineRuns.length, 1);
 });
 
 test('auto-merge requires an explicit clean review for the exact PR head and sends expected SHA', async () => {
@@ -496,6 +513,7 @@ test('reviewer concerns go back to the worker, get a fresh review, then merge th
   await s.tick();
   assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
   assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  assert.deepEqual(s.mem().timeline.filter(({ stage }) => ['review', 'repair'].includes(stage)).map(({ stage }) => stage), ['review', 'repair', 'review']);
 });
 
 test('a repaired PR is not merged when auto-merge is off', async () => {
@@ -1375,7 +1393,7 @@ function cancellationFixture(engine) {
     .map((issue) => ({ ...issue }));
   s.tickets = new TicketService({ getConfig: () => s.cfg, gh: s.gh, dataDir: s.fixer.dataDir });
   s.fixer.tickets = s.tickets;
-  s.tickets.on('refreshed', (repo, items) => s.fixer.reconcileCancellations(repo, items));
+  s.tickets.on('refreshed', (repo, items) => s.fixer.observeTickets(repo, items));
   return s;
 }
 
@@ -1434,7 +1452,40 @@ test('refresh reconciles stale cancellation and claim for an externally closed t
   assert.equal(restarted.memory['josh/app#7'].cancelRequested, false);
   assert.equal(restarted.memory['josh/app#7'].claimed, false);
   assert.equal(restarted.memory['josh/app#7'].cancelled, true);
+  assert.equal(restarted.memory['josh/app#7'].timeline.at(-1).stage, 'cancelled');
   assert.equal(await restarted.nextTicket(), null);
+});
+
+test('timeline survives refresh and restart with the last observed worker activity', async (t) => {
+  const { fixer, tickets, gh, cfg } = cancellationFixture();
+  const key = 'josh/app#7';
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await tickets.refresh('a');
+  const queuedAt = now;
+  now += 60_000;
+  await tickets.refresh('a');
+  assert.equal(fixer.state().fixer.memory[key].timeline[0].startedAt, queuedAt);
+
+  const job = { appId: 'a', repo: 'josh/app', number: 7, step: 'Starting' };
+  await fixer.runJob(key, job, async () => {
+    fixer.step('Running local checks', 'local-checks');
+    const startedAt = now;
+    now += 30_000;
+    fixer.workerActivity(job);
+    await tickets.refresh('a');
+    assert.equal(fixer.state().fixer.memory[key].timeline.at(-1).progressAt, now);
+    const progressAt = now;
+    now += 600_000;
+    const restarted = new Fixer({ getConfig: () => cfg, gh, dataDir: fixer.dataDir });
+    const history = restarted.state().fixer.memory[key].timeline;
+    assert.deepEqual(history.map(({ stage }) => stage), ['queued', 'coding', 'local-checks']);
+    assert.deepEqual(history.at(-1), {
+      stage: 'local-checks', detail: 'Running local checks', local: true,
+      startedAt, progressAt, endedAt: progressAt, interrupted: true,
+    });
+    assert.equal(restarted.jobs.size, 0);
+  });
 });
 
 test('uncertain closure keeps the ticket blocked and allows cancellation to be retried', async () => {

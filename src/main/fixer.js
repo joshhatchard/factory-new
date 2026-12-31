@@ -224,11 +224,40 @@ class Fixer extends EventEmitter {
     this.ciStatus = {};
     this.updateHeld = () => false;
     this.brain = new ProjectBrain(dataDir);
-    tickets?.on?.('refreshed', (repo, items) => this.reconcileCancellations(repo, items));
+    tickets?.on?.('refreshed', (repo, items) => this.observeTickets(repo, items));
+  }
+
+  observeTickets(repo, items) {
+    this.reconcileCancellations(repo, items);
+    for (const ticket of items) {
+      const key = `${repo}#${ticket.number}`;
+      if (!ticket.closed && ticket.state === 'approved' && !this.jobs.has(key) && !this.cancellationRequested(key)) {
+        this.recordStage(key, 'queued', 'Approved for work');
+      } else {
+        this.finishStage(key, 'queued');
+      }
+      if (ticket.closed) {
+        this.finishStage(key, 'ci');
+        if (ticket.stateReason === 'not_planned' && !this.cancellationRequested(key) && !this.jobs.has(key)) {
+          this.recordStage(key, 'cancelled', 'GitHub closed the ticket as not planned', { ended: true });
+        }
+      }
+    }
   }
 
   loadMemory() {
-    try { return JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); } catch { return {}; }
+    try {
+      const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      for (const mem of Object.values(memory)) {
+        for (const stage of mem.timeline || []) {
+          if (stage.local && stage.endedAt == null) {
+            stage.endedAt = stage.progressAt;
+            stage.interrupted = true;
+          }
+        }
+      }
+      return memory;
+    } catch { return {}; }
   }
 
   saveMemory() {
@@ -242,8 +271,57 @@ class Fixer extends EventEmitter {
     const key = `${repo}#${number}`;
     if ('checkpointHead' in patch || patch.cancelRequested || patch.outcomeRecorded) delete this.ciStatus[key];
     const wait = 'blockedReason' in patch ? { blockedAt: Date.now(), blockedEngine: null, blockedResetAt: null } : {};
-    this.memory[key] = { ...(this.memory[key] || {}), ...wait, ...patch };
+    const previous = this.memory[key] || {};
+    this.memory[key] = { ...previous, ...wait, ...patch };
+    if (patch.pr && patch.pr !== previous.pr) {
+      this.finishStage(key, 'local');
+      this.recordStage(key, 'pr', `PR #${patch.pr} opened`, { ended: true });
+    }
+    if ((patch.cancelled && !previous.cancelled) || (patch.outcomeRecorded && !previous.outcomeRecorded)) {
+      for (const lane of ['local', 'queued', 'ci']) this.finishStage(key, lane);
+      this.recordStage(key, patch.outcomeRecorded ? 'completed' : 'cancelled', patch.outcomeRecorded ? 'Pull request merged' : 'Cancellation confirmed', { ended: true });
+    }
     this.saveMemory();
+  }
+
+  finishStage(key, lane) {
+    const stage = this.memory[key]?.timeline?.findLast((row) => (row.local ? 'local' : row.stage) === lane && row.endedAt == null);
+    if (!stage) return;
+    stage.endedAt = Date.now();
+    this.saveMemory();
+  }
+
+  recordStage(key, stage, detail, { local = false, head, ended = false } = {}) {
+    const mem = this.memory[key] ||= {};
+    const timeline = mem.timeline ||= [];
+    const lane = local ? 'local' : stage;
+    const previous = timeline.findLast((row) => (row.local ? 'local' : row.stage) === lane);
+    const now = Date.now();
+    const same = previous?.stage === stage && previous.head === head;
+    if (same && !local && previous.detail === detail && (previous.endedAt != null) === ended) return;
+    if (same && previous.endedAt == null) {
+      Object.assign(previous, { detail, progressAt: now, endedAt: ended ? now : null });
+    } else {
+      if (previous && previous.endedAt == null) previous.endedAt = now;
+      timeline.push({ stage, detail, local, head, startedAt: now, progressAt: now, endedAt: ended ? now : null });
+    }
+    this.saveMemory();
+  }
+
+  workerActivity(job, detail) {
+    if (!job) return;
+    const key = `${job.repo}#${job.number}`;
+    if (this.jobs.get(key) !== job) return;
+    const stage = this.memory[key]?.timeline?.findLast((row) => row.local && row.endedAt == null);
+    if (!stage) return;
+    stage.progressAt = Date.now();
+    if (detail) stage.detail = detail;
+    // Keep output private and avoid writing the state file for every line.
+    if (detail || stage.progressAt - (job.activitySavedAt || 0) >= 5000) {
+      this.saveMemory();
+      job.activitySavedAt = stage.progressAt;
+      this.emit('change');
+    }
   }
 
   note(line) {
@@ -258,9 +336,12 @@ class Fixer extends EventEmitter {
     return this.jobs.values().next().value || null;
   }
 
-  step(s, phase = null) {
+  step(s, phase = null, stage = phase) {
     const job = this.als.getStore();
-    if (job) Object.assign(job, { step: s, phase });
+    if (job) {
+      Object.assign(job, { step: s, phase });
+      this.recordStage(`${job.repo}#${job.number}`, stage || job.workStage, s, { local: true });
+    }
     this.note(job ? `· #${job.number}: ${s}` : `· ${s}`);
     this.emit('change');
   }
@@ -296,7 +377,10 @@ class Fixer extends EventEmitter {
     return !!(this.memory[key]?.cancelRequested || this.memory[key]?.cancelled);
   }
 
-  async runJob(key, job, run) {
+  async runJob(key, job, run, workStage = 'coding') {
+    job.workStage = workStage;
+    this.finishStage(key, 'queued');
+    this.recordStage(key, workStage, job.step, { local: true });
     this.jobControllers.set(job, new AbortController());
     this.jobs.set(key, job);
     this.emit('change');
@@ -304,6 +388,7 @@ class Fixer extends EventEmitter {
       return await this.als.run(job, run);
     } finally {
       this.jobs.delete(key);
+      this.finishStage(key, 'local');
       this.emit('change');
       this.tickets?.refresh(job.appId);
     }
@@ -536,22 +621,26 @@ class Fixer extends EventEmitter {
 
   // Runs the formatter and browser setup the checks depend on.
   async prepareChecks(checks, dir) {
+    const job = this.als.getStore();
     const pkg = this.readPkg(dir);
     const scripts = (pkg && pkg.scripts) || {};
     if (scripts.format && checks.some((c) => /format/.test(c))) {
       this.note('$ npm run format');
-      await this.shell('npm run format', { cwd: dir, signal: this.workerSignal(), timeoutMs: 5 * 60 * 1000 });
+      await this.shell('npm run format', { cwd: dir, signal: this.workerSignal(), timeoutMs: 5 * 60 * 1000, onLine: () => this.workerActivity(job) });
     }
     if (needsPlaywright(checks, pkg)) {
       this.note('$ npx playwright install chromium');
-      await this.shell('npx playwright install chromium', { cwd: dir, signal: this.workerSignal(), timeoutMs: 15 * 60 * 1000 });
+      await this.shell('npx playwright install chromium', { cwd: dir, signal: this.workerSignal(), timeoutMs: 15 * 60 * 1000, onLine: () => this.workerActivity(job) });
     }
   }
 
   async runChecks(checks, dir) {
-    for (const cmd of checks) {
+    const job = this.als.getStore();
+    for (const [index, cmd] of checks.entries()) {
       this.note(`$ ${cmd}`);
-      const r = await this.shell(cmd, { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000, env: { CI: '1' } });
+      this.workerActivity(job, `Running check ${index + 1} of ${checks.length}`);
+      const r = await this.shell(cmd, { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000, env: { CI: '1' }, onLine: () => this.workerActivity(job) });
+      this.workerActivity(job, `Check ${index + 1} of ${checks.length} ${r.code === 0 ? 'passed' : 'failed'}`);
       if (r.code !== 0) return { ok: false, command: cmd, output: tail(r.stdout + '\n' + r.stderr, 80) };
     }
     return { ok: true };
@@ -697,7 +786,10 @@ class Fixer extends EventEmitter {
       }
       for (const issue of items) {
         const key = `${app.repo}#${issue.number}`;
-        if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.jobs.has(key)) found.push({ app, issue, followUp: this.isFollowUp(app, issue) });
+        if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.jobs.has(key)) {
+          this.recordStage(key, 'queued', 'Approved for work');
+          found.push({ app, issue, followUp: this.isFollowUp(app, issue) });
+        }
       }
     }
     found.sort((a, b) => a.issue.number - b.issue.number);
@@ -831,7 +923,8 @@ class Fixer extends EventEmitter {
         this.ciRepairAdmissions.add(key);
       }
       const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
-      return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }));
+      if (!ciFailure && labels.stateOf(latest?.labels) === 'approved') this.recordStage(key, 'queued', 'Approved for work');
+      return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }), ciFailure ? 'repair' : 'coding');
     } finally {
       if (ciRepairSha) this.ciRepairAdmissions.delete(key);
     }
@@ -934,7 +1027,7 @@ class Fixer extends EventEmitter {
         await this.prepareChecks(checks, dir);
         checkResult = await this.runChecks(checks, dir);
         if (!checkResult.ok) {
-          this.step(`Local checks failed, asking ${engine.name} to fix them`, 'local-checks');
+          this.step(`Local checks failed, asking ${engine.name} to fix them`, 'local-checks', 'repair');
           this.remember(app.repo, issue.number, { pendingLocalRetry: { ticket: ticketFingerprint(issue), baseSha } });
           res = await this.runTrackedEngine(app, issue, { ...engineOpts, repairOf: 'local-check-failure' }, `${activePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`, 'retry');
           if (res.ok) summary = res.text;
@@ -945,7 +1038,7 @@ class Fixer extends EventEmitter {
       }
 
       this.remember(app.repo, issue.number, { pendingLocalRetry: null });
-      this.step('Committing and pushing');
+      this.step('Committing and pushing', null, ciFailure ? 'repair' : 'publishing');
       await this.git(['add', '-A'], dir);
       const subject = ciFailure ? `Fix failing checks for #${issue.number}` : `Fix #${issue.number}: ${issue.title}`;
       await this.git(['commit', '--quiet', '-m', `${subject}\n\nMade by ${engine.name} via Factory.`], dir);
@@ -970,7 +1063,7 @@ class Fixer extends EventEmitter {
       // when settings enable the merge gate and the diff is meaningful.
       const gate = reviewGate({ changedFiles, head: pushedHead, reviewedHead: null, incomplete: !review.complete });
       if (settings.requireDiffReview && gate.required && review.complete && engine.canDraft) {
-        this.step(`${engine.name} is reviewing the diff`);
+        this.step(`${engine.name} is reviewing the diff`, null, 'review');
         try {
           const reviewed = await this.runTrackedEngine(app, issue, { ...engineOpts, mode: 'draft', model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', pushedHead);
           this.remember(app.repo, issue.number, reviewResult(reviewed, pushedHead));
@@ -990,7 +1083,7 @@ class Fixer extends EventEmitter {
         return { number: prNumber };
       }
 
-      this.step('Opening a pull request');
+      this.step('Opening a pull request', null, 'publishing');
       const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary, checks });
       this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
       await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
@@ -1049,7 +1142,7 @@ class Fixer extends EventEmitter {
       const checkResult = await this.runChecks(checks, dir);
       if (!checkResult.ok) throw new UserFacing(`The verified checkpoint still fails \`${checkResult.command}\`; Factory did not start a CI repair or regenerate implementation.`);
     }
-    this.step('Verifying the saved change');
+    this.step('Verifying the saved change', null, 'publishing');
     const base = app.branch || 'main';
     const mergeBase = await this.git(['merge-base', `origin/${base}`, 'HEAD'], dir);
     const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
@@ -1057,11 +1150,11 @@ class Fixer extends EventEmitter {
     this.remember(app.repo, issue.number, { changedFiles, checkpointHead: localHead, reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
     const gate = reviewGate({ changedFiles, head: localHead, reviewedHead: null, incomplete: !review.complete });
     if (settings.requireDiffReview && gate.required && review.complete && engine.canDraft) {
-      this.step(`${engine.name} is reviewing the diff`);
+      this.step(`${engine.name} is reviewing the diff`, null, 'review');
       const reviewed = await this.runTrackedEngine(app, issue, { engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines, workDir: path.join(this.dataDir, 'runs'), model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', localHead);
       this.remember(app.repo, issue.number, reviewResult(reviewed, localHead));
     }
-    this.step('Opening a pull request');
+    this.step('Opening a pull request', null, 'publishing');
     const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks });
     this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
     await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
@@ -1097,7 +1190,7 @@ class Fixer extends EventEmitter {
       throw error;
     }
     try {
-      if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`);
+      if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`, this.als.getStore()?.phase, stage === 'review' ? 'review' : stage === 'retry' ? 'repair' : null);
       return await this.invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key });
     } finally {
       admission.release();
@@ -1134,8 +1227,10 @@ class Fixer extends EventEmitter {
     // Reserve before calling the provider so a crash cannot grant another review.
     if (spend.extra) this.remember(app.repo, issue.number, { extraReviewHeads: [...(mem.extraReviewHeads || []), head] });
     const signal = this.workerSignal();
-    const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId, signal });
+    const job = this.als.getStore();
+    const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId, signal, onActivity: () => this.workerActivity(job) });
     signal?.throwIfAborted();
+    this.workerActivity(job);
     this.providerUsage.observe(engineOpts.engineId, res.quotaWindows);
     const error = res.stderr || res.error || res.text;
     const recorded = this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(error), durationMs: res.durationMs });
@@ -1173,7 +1268,8 @@ class Fixer extends EventEmitter {
       return false;
     }
     this.step('Installing dependencies');
-    const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000 });
+    const job = this.als.getStore();
+    const r = await this.shell('npm install --no-audit --no-fund', { cwd: dir, signal: this.workerSignal(), timeoutMs: 20 * 60 * 1000, onLine: () => this.workerActivity(job) });
     if (r.code !== 0) throw new UserFacing(`npm install failed in the factory's copy:\n\n\`\`\`\n${tail(r.stderr || r.stdout, 30)}\n\`\`\``);
     fs.writeFileSync(stamp, digest);
     return true;
@@ -1292,6 +1388,17 @@ class Fixer extends EventEmitter {
     this.tickets?.refresh(app.id);
   }
 
+  observeCi(key, pr, head, report) {
+    const state = report?.state ?? report;
+    const notStarted = report?.notStarted || state === 'none';
+    this.ciStatus[key] = { pr, head, at: Date.now(), state, notStarted, unknown: report?.unknown };
+    const detail = report?.unknown ? 'GitHub could not confirm check status'
+      : state === 'success' ? 'GitHub checks passed'
+      : state === 'failure' ? 'GitHub reported failed checks'
+      : notStarted ? 'Waiting for GitHub checks to start' : 'Waiting for GitHub checks to finish';
+    this.recordStage(key, 'ci', detail, { head, ended: state === 'success' || state === 'failure' });
+  }
+
   // Looks after one open factory PR: fixes failed GitHub checks once, flags
   // conflicts, and merges when Auto-merge is on and everything passes.
   async tryMerge(app, issue, prNumber) {
@@ -1306,11 +1413,14 @@ class Fixer extends EventEmitter {
       return 'merged';
     }
     if (pr.state !== 'open' || issue.state === 'closed' || this.cancellationRequested(key)) {
+      this.finishStage(key, 'ci');
       if (mem.ciWait) this.remember(app.repo, issue.number, { ciWait: null });
       return 'closed';
     }
     const sha = pr.head?.sha;
     if (typeof sha !== 'string' || !sha) return 'waiting';
+    const ci = mem.timeline?.findLast((row) => row.stage === 'ci' && row.endedAt == null);
+    if (ci && ci.head !== sha) this.finishStage(key, 'ci');
 
     // Review repairs are productive work, not merging: keep them enabled when
     // Auto-merge is off, but never make them a way around the merge toggle.
@@ -1319,7 +1429,7 @@ class Fixer extends EventEmitter {
     const report = await this.gh.checksState(app.repo, sha, { details: true, base: pr.base?.ref });
     const checks = report?.state ?? report;
     const waitingToStart = report?.notStarted || checks === 'none';
-    this.ciStatus[key] = { pr: prNumber, head: sha, at: Date.now(), state: checks, notStarted: waitingToStart, unknown: report?.unknown };
+    this.observeCi(key, prNumber, sha, report);
     if (waitingToStart) {
       const now = Date.now();
       const since = Math.min(now, report?.queuedAt ?? now, mem.ciWait?.head === sha ? mem.ciWait.since : now);
@@ -1391,14 +1501,16 @@ class Fixer extends EventEmitter {
       if (await this.recordMerged(app, issue, latest, mem)) this.emit('merged', { app, issue, prNumber, manual: true });
       return 'merged';
     }
-    if (latest.head?.sha !== sha) delete this.ciStatus[key];
+    if (latest.head?.sha !== sha) {
+      delete this.ciStatus[key];
+      this.finishStage(key, 'ci');
+    }
     if (latest.state !== 'open' || latest.head?.sha !== sha || latest.mergeable !== true) return 'waiting';
     // The final check and settings read happen after the last remote PR read;
     // only this exact, still-reviewed head is ever sent in the merge PUT.
     const finalChecks = await this.gh.checksState(app.repo, sha, { details: true, base: latest.base?.ref });
     if ((finalChecks?.state ?? finalChecks) !== 'success') {
-      const state = finalChecks?.state ?? finalChecks;
-      this.ciStatus[key] = { pr: prNumber, head: sha, at: Date.now(), state, notStarted: finalChecks?.notStarted || state === 'none', unknown: finalChecks?.unknown };
+      this.observeCi(key, prNumber, sha, finalChecks);
       return 'waiting';
     }
     const live = this.getConfig().settings;
@@ -1466,7 +1578,7 @@ class Fixer extends EventEmitter {
     }
     if (!reviewOnly) this.remember(app.repo, issue.number, { reviewRepairStatus: 'running', blockedReason: null });
     const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: resolved.engine.name || resolved.engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
-    const run = this.runJob(key, job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, requested, job }))
+    const run = this.runJob(key, job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha: pr.head.sha, branch, resolved, routed, reviewOnly, requested, job }), reviewOnly ? 'review' : 'repair')
       .finally(() => this.inflight.delete(run));
     this.inflight.add(run);
     return true;
@@ -1539,7 +1651,7 @@ class Fixer extends EventEmitter {
       });
       if (!review.complete || review.highRisk) return manual('The repaired diff needs manual review');
       phase = 'review';
-      this.step(`${engine.name} is reviewing the repaired diff`);
+      this.step(`${engine.name} is reviewing the repaired diff`, null, 'review');
       const reviewed = await this.runTrackedEngine(app, issue, { ...engineOpts, mode: 'draft', model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', head);
       if (!reviewed.ok) {
         const spend = this.reviewSpend(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key), this.memory[key], head);
@@ -1578,7 +1690,7 @@ class Fixer extends EventEmitter {
     const key = `${app.repo}#${issue.number}`;
     if (this.cancellationRequested(key) || this.jobs.has(key)) return 'waiting';
     const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: this.engineFor(app, issue), step: 'Reconciling the PR branch', slot: this.freeSlot(app), paths: pathsFromIssue(issue) };
-    return this.runJob(key, job, () => this.reconcileConflictInner(app, issue, prNumber, sha, key));
+    return this.runJob(key, job, () => this.reconcileConflictInner(app, issue, prNumber, sha, key), 'repair');
   }
 
   async reconcileConflictInner(app, issue, prNumber, sha, key) {
@@ -1633,6 +1745,7 @@ class Fixer extends EventEmitter {
       if (!reviewData.complete) throw new UserFacing(`Factory reconciled PR #${prNumber}, but its full diff is binary or too large for a complete automated review. The reconciled work is preserved at ${dir}; review it manually.`);
       if (!engine?.canDraft) throw new UserFacing(`Factory reconciled PR #${prNumber}, but no read-only review engine is available. The reconciled work is preserved at ${dir}; review it and push normally.`);
       if (this.installed && !(await this.installed())[engineId]) throw new UserFacing(`Factory reconciled PR #${prNumber}, but ${engine.name} is unavailable for the required fresh review. The reconciled work is preserved at ${dir}; review it and push normally.`);
+      this.step(`${engine.name} is reviewing the reconciled diff`, null, 'review');
       const review = await this.runTrackedEngine(app, issue, {
         engineId, mode: 'draft', cwd: dir, customEngines: this.getConfig().settings.customEngines,
         issue: issue.number, repo: app.repo, workDir: path.join(this.dataDir, 'runs'), model: null,

@@ -15,7 +15,7 @@ function tempFile(dir, name, content) {
 }
 
 // opts: {engineId, mode, prompt, cwd, screenshot, addDirs, customEngines, issue, repo,
-//        onLine, timeoutMs, workDir, runner}
+//        onLine, onActivity, timeoutMs, workDir, runner}
 async function runEngine(opts) {
   const startedAt = Date.now();
   const observed = [];
@@ -43,7 +43,10 @@ async function runEngine(opts) {
       env: inv.env,
       // CLI JSONL commonly includes prompts and tool inputs. Keep it only in
       // process memory for parsing; never mirror it to the UI log.
-      onLine: (line) => { observed.push(String(line)); },
+      onLine: (line) => {
+        observed.push(String(line));
+        if (String(line).trim()) opts.onActivity?.();
+      },
       timeoutMs: opts.timeoutMs || 30 * 60 * 1000,
     });
     const raw = `${res.stdout || observed.join('\n')}\n${res.stderr || ''}`;
