@@ -10,22 +10,39 @@ const STAGES = new Map([
   ['review', 'Review'], ['repair', 'Repair'], ['completed', 'Completed'], ['cancelled', 'Cancelled'],
 ]);
 const ERROR_TYPES = new Set(['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError']);
+const PR_POLL_OPERATION = 'Checking the open PR';
+// Only fixed Factory operations can identify an incident. Timeline details
+// can also contain engine names or other project data.
+const OPERATIONS = new Set([
+  'Starting', 'Preparing a clean copy of the repo', 'Installing dependencies',
+  'Creating a bounded implementation plan', 'Running local checks', 'Running local checks again',
+  'Committing changes', 'Pushing changes to GitHub', 'Opening a pull request', 'Verifying the saved change',
+  'Preparing the PR branch', 'Reconciling the PR branch', 'Verifying the reconciled change', PR_POLL_OPERATION,
+]);
 
 function reportIncident(memory, workerLive, now) {
   if (memory?.cancelRequested || memory?.cancelled || memory?.outcomeRecorded) return null;
   const timeline = memory?.timeline || [];
   if (memory?.reportFailure) {
-    const { stage, type } = memory.reportFailure;
-    return { kind: 'internal-error', stage: STAGES.has(stage) ? stage : null, type: ERROR_TYPES.has(type) ? type : null };
+    const { stage, type, operation } = memory.reportFailure;
+    return {
+      kind: 'internal-error', stage: STAGES.has(stage) ? stage : null, type: ERROR_TYPES.has(type) ? type : null,
+      operation: OPERATIONS.has(operation) ? operation : null,
+    };
   }
   const quiet = workerLive && timeline.findLast((row) => row.local && row.endedAt == null
     && Number.isFinite(row.progressAt) && now - row.progressAt >= QUIET_MS);
   return quiet ? { kind: 'quiet-stage', stage: STAGES.has(quiet.stage) ? quiet.stage : null, quietAt: quiet.progressAt } : null;
 }
 
-function recordableFailure(memory, error) {
-  const stage = memory?.timeline?.findLast((row) => row.local || ['pushing', 'pr-opening'].includes(row.stage))?.stage;
-  return { stage: STAGES.has(stage) ? stage : null, type: ERROR_TYPES.has(error?.name) ? error.name : null };
+function recordableFailure(memory, error, context) {
+  const row = memory?.timeline?.findLast((row) => row.local || ['pushing', 'pr-opening'].includes(row.stage));
+  const stage = context?.stage ?? row?.stage;
+  const operation = context?.operation ?? row?.detail;
+  return {
+    stage: STAGES.has(stage) ? stage : null, type: ERROR_TYPES.has(error?.name) ? error.name : null,
+    ...(OPERATIONS.has(operation) ? { operation } : {}),
+  };
 }
 
 const issueLink = (number) => ({ number, url: `https://github.com/${REPO}/issues/${number}` });
@@ -44,7 +61,7 @@ class FactoryReports {
     if (!incident) throw new Error('Factory has no internal error or quiet local stage to report for this ticket.');
     if (this.drafts.get(owner)?.submitting) throw new Error('A Factory ticket is already being submitted.');
 
-    const { kind, stage, type, quietAt } = incident;
+    const { kind, stage, type, quietAt, operation } = incident;
     const stageName = STAGES.get(stage);
     const title = `Factory ${quietAt == null ? 'internal error' : 'may be stalled'}${stageName ? ` during ${stageName.toLowerCase()}` : ''}`;
     const location = stageName ? ` during ${stageName.toLowerCase()}` : '';
@@ -58,23 +75,27 @@ class FactoryReports {
         + (row.progressAt != null && Number.isFinite(row.progressAt) ? ` (last progress ${new Date(row.progressAt).toISOString()})` : ''));
     const body = [
       `Factory version: ${this.version}\nAffected repository and ticket: \`${repo}#${number}\``,
-      `### Observed behavior\n${observed}`,
+      `### Observed behavior\n${observed}${operation ? `\n\nOperation: ${operation}` : ''}`,
       '### Expected behavior\nFactory should finish the stage or stop with an actionable status.',
       ...(timeline.length ? [`### Ticket timeline (UTC)\n${timeline.join('\n')}`] : []),
     ].join('\n\n');
 
     const id = randomUUID();
-    const signature = `<!-- factory-bug-report: ${kind}/${stage || 'unknown'}/${type || 'generic'} `;
+    const operationKey = kind === 'internal-error' ? `/${operation?.toLowerCase().replaceAll(' ', '-') || 'unknown'}` : '';
+    const signature = `<!-- factory-bug-report: ${kind}/${stage || 'unknown'}/${type || 'generic'}${operationKey} `;
     this.drafts.set(owner, { id, signature });
     let duplicate = null;
     let lookupFailed = false;
-    try {
-      // GitHub can omit requested labels when a reporter lacks write access.
-      const issues = await this.gh.listIssues(REPO, '', 'all');
-      const match = issues.find((issue) => Number.isSafeInteger(issue.number) && issue.body?.includes(signature));
-      if (match) duplicate = issueLink(match.number);
-    } catch {
-      lookupFailed = true;
+    // An internal error without a known operation is too broad to match.
+    if (kind !== 'internal-error' || operation) {
+      try {
+        // GitHub can omit requested labels when a reporter lacks write access.
+        const issues = await this.gh.listIssues(REPO, '', 'all');
+        const match = issues.find((issue) => Number.isSafeInteger(issue.number) && issue.body?.includes(signature));
+        if (match) duplicate = issueLink(match.number);
+      } catch {
+        lookupFailed = true;
+      }
     }
     return { id, repo: REPO, title, body, duplicate, lookupFailed };
   }
@@ -104,4 +125,4 @@ class FactoryReports {
   }
 }
 
-module.exports = { FactoryReports, recordableFailure };
+module.exports = { FactoryReports, PR_POLL_OPERATION, recordableFailure };

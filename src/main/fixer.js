@@ -13,7 +13,7 @@ const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings } = require('./reviewTriage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
-const { recordableFailure } = require('./factoryReports');
+const { PR_POLL_OPERATION, recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
@@ -251,7 +251,7 @@ class Fixer extends EventEmitter {
     try {
       const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       for (const mem of Object.values(memory)) {
-        if (!mem.reportFailure && typeof mem.blockedReason === 'string' && mem.blockedReason.startsWith('Factory hit an error: ')) {
+        if (mem.reportFailure === undefined && typeof mem.blockedReason === 'string' && mem.blockedReason.startsWith('Factory hit an error: ')) {
           mem.reportFailure = recordableFailure(mem);
         }
         for (const stage of mem.timeline || []) {
@@ -1349,12 +1349,24 @@ class Fixer extends EventEmitter {
       try { items = await this.gh.listIssues(app.repo, labels.STATES.prOpen, 'all'); } catch { continue; }
       for (const issue of items) {
         if (this.updateHeld()) return;
-        const mem = this.memory[`${app.repo}#${issue.number}`];
+        const key = `${app.repo}#${issue.number}`;
+        const mem = this.memory[key];
         if (!mem || !mem.pr || mem.outcomeRecorded) continue; // only unsettled PRs this factory opened
         try {
           await this.tryMerge(app, issue, mem.pr);
+          if (mem.reportFailure?.operation === PR_POLL_OPERATION && this.memory[key]?.reportFailure === mem.reportFailure) {
+            this.remember(app.repo, issue.number, { reportFailure: null });
+          }
         } catch (err) {
           this.note(`Auto-merge check for #${issue.number} failed: ${err.message}`);
+          if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.memory[key]?.outcomeRecorded
+            && !(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+            const reportFailure = recordableFailure(null, err, { stage: 'review', operation: PR_POLL_OPERATION });
+            const previous = this.memory[key]?.reportFailure;
+            if (previous?.operation !== reportFailure.operation || previous.type !== reportFailure.type) {
+              this.remember(app.repo, issue.number, { reportFailure });
+            }
+          }
         }
       }
     }

@@ -75,6 +75,27 @@ test('suggests a matching past report even if closed and unlabelled', async () =
   assert.equal(writes.length, 1);
 });
 
+test('a newer dependency failure does not hide the matching clone failure in the same stage', async () => {
+  const { reports, issues, owner } = setup();
+  const incident = (detail) => {
+    const memory = { timeline: [{ ...row, detail, endedAt: now }] };
+    memory.reportFailure = recordableFailure(memory, new Error('Private details'));
+    return { ...source, memory, workerLive: false };
+  };
+  const clone = incident('Preparing a clean copy of the repo');
+  const install = incident('Installing dependencies');
+  const cloneDraft = await reports.preview(owner, clone, now);
+  const first = await reports.submit(owner, { ...cloneDraft, confirmed: true });
+  const installDraft = await reports.preview(owner, install, now);
+  assert.equal(installDraft.duplicate, null);
+  const second = await reports.submit(owner, { ...installDraft, confirmed: true });
+  issues.reverse(); // GitHub lists newer reports first.
+
+  assert.deepEqual((await reports.preview(owner, clone, now)).duplicate, first);
+  assert.deepEqual((await reports.preview(owner, install, now)).duplicate, second);
+  assert.equal((await reports.preview(owner, incident('/Users/alice/private'), now)).duplicate, null);
+});
+
 test('a lost submission response can be retried without opening a second issue', async () => {
   const { reports, gh, writes, owner } = setup();
   const createIssue = gh.createIssue;

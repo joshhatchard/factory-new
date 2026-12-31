@@ -5,6 +5,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { runFile } = require('../src/main/shell');
 const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview, parseReview } = require('../src/main/fixer');
+const { FactoryReports } = require('../src/main/factoryReports');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
@@ -143,6 +144,39 @@ test('an internal failure stored before bug reports can still be reported after 
   fixer.memory[key] = { blockedReason: 'Factory hit an error: Private details' };
   fixer.saveMemory();
   assert.deepEqual(fixer.loadMemory()[key].reportFailure, { stage: null, type: null });
+});
+
+test('a failing open PR poll is reportable without a worker until polling recovers', async () => {
+  const { fixer, cfg, gh, issues } = setup();
+  const { repo } = cfg.apps[0];
+  const key = `${repo}#7`;
+  issues[7].labels = labels.withState([], 'prOpen');
+  issues[8] = { number: 8, labels: labels.withState([], 'prOpen') };
+  fixer.remember(repo, 7, { pr: 101 });
+  fixer.remember(repo, 8, { pr: 102 });
+  gh.pulls[101] = { state: 'open', mergeable: true, head: { sha: 'failing' } };
+  gh.pulls[102] = { state: 'open', mergeable: true, head: { sha: 'healthy' } };
+  let failing = true;
+  gh.checksState = async (_repo, sha) => {
+    if (failing && sha === 'failing') throw new TypeError('Private details');
+    return 'pending';
+  };
+
+  await fixer.mergeTick();
+  await fixer.mergeTick();
+  const { memory, jobs } = fixer.state().fixer;
+  assert.equal(jobs.length, 0);
+  assert.equal(memory[`${repo}#8`].reportFailure, undefined);
+  assert.deepEqual(fixer.loadMemory()[key].reportFailure, { stage: 'review', type: 'TypeError', operation: 'Checking the open PR' });
+  const reports = new FactoryReports({ gh, version: '0.1.0' });
+  const draft = await reports.preview({}, { repo, number: 7, memory: memory[key], workerLive: false });
+  assert.match(draft.body, /Operation: Checking the open PR/);
+  assert.doesNotMatch(draft.body, /Private details/);
+  assert.deepEqual(gh.calls, []);
+
+  failing = false;
+  await fixer.mergeTick();
+  await assert.rejects(reports.preview({}, { repo, number: 7, memory: fixer.memory[key], workerLive: false }), /no internal error/);
 });
 
 test('fixPrompt tells the engine not to commit and which checks must pass', () => {
