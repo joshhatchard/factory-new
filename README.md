@@ -42,4 +42,4 @@ The installer builds, locally signs, and opens `/Applications/Factory.app`. Look
 
 Factory's first-party code is available under the [MIT License](LICENSE). Third-party materials remain subject to their own licenses and notices. Factory's artwork, icons, and branding are outside this MIT grant.
 
-Redistribution clearance is pending for the tray assets `assets/tray.svg`, `assets/trayTemplate.png`, and `assets/trayTemplate@2x.png`, and the app icon files `build/icon.svg` and `build/icon.png`. Obtain clearance before publishing these assets or distributing builds that include them.
+Redistribution clearance is pending for the tray assets `assets/tray.svg`, `assets/trayTemplate.png`, and `assets/trayTemplate@2x.png`, the app icon files `build/icon.svg` and `build/icon.png`, and the logo artwork embedded in `ui/components/logo.tsx`. Obtain clearance before redistributing this artwork, including in builds that contain it.

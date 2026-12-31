@@ -1,5 +1,5 @@
 # Security policy
 
-Please keep suspected vulnerabilities and sensitive evidence out of public issues, discussions, and pull requests.
+Report suspected vulnerabilities using Factory's [private vulnerability reporting form](https://github.com/joshhatchard/factory-new/security/advisories/new). Sign in to GitHub to submit the report privately to the maintainers.
 
-GitHub private vulnerability reporting is currently disabled for Factory. A private reporting channel has yet to be verified. Hold report details until the maintainers publish a verified channel here. Ordinary bugs can go through the [contribution process](CONTRIBUTING.md).
+Keep vulnerability details and sensitive evidence out of public issues, discussions, and pull requests. For ordinary bugs, follow the [contribution process](CONTRIBUTING.md).
