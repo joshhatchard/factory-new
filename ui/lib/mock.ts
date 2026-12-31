@@ -103,6 +103,16 @@ export function install() {
     pendingTickets: [{ id: 'p1', appId: 'notes', title: 'The header overlaps the search box', step: 'Writing up the ticket' }],
     fixer: {
       cooldowns: { codex: new Date(now).setHours(24, 33, 0, 0) },
+      providers: {
+        claude: { output: 14200, windows: [
+          { name: 'five_hour', remaining: 62.5, at: now, resetsAt: now + 7_200_000, fresh: true },
+          { name: 'seven_day', remaining: 23, at: now, resetsAt: now + 172_800_000, fresh: true },
+          { name: 'seven_day_sonnet', remaining: 65, at: now, resetsAt: now + 172_800_000, fresh: true },
+        ] },
+        codex: { output: 0, windows: [
+          { name: 'codex · 300 min', remaining: 80, at: now - 180_000, resetsAt: null, fresh: false },
+        ] },
+      },
       jobs: [{ appId: 'notes', repo: REPO, number: 10, title: 'Paste images into a note', engine: 'Claude Code', step: 'Running the same checks as GitHub' }],
       lastError: null,
       log,

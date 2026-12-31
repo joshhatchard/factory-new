@@ -1,6 +1,7 @@
 import { Box, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
 import { Logo } from '@/components/logo';
+import { ProviderQuota } from '@/components/provider-quota';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
@@ -36,7 +37,7 @@ function SettingSwitch({ name, label, checked }: { name: 'autoApprove' | 'autoMe
   );
 }
 
-export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onTab }: {
+export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onTab, onOpenUsageLimits }: {
   state: FactoryState;
   engines: Engine[];
   appId: string | null;
@@ -44,6 +45,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
   onSelectApp: (id: string) => void;
   onAddApp: () => Promise<unknown>;
   onTab: (tab: Tab) => void;
+  onOpenUsageLimits: () => void;
 }) {
   const { settings } = state;
   const shortcut = usePrettyShortcut(settings.shortcut);
@@ -118,6 +120,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
           );
         })}
       </ul>
+      <ProviderQuota providers={state.fixer?.providers} onOpen={onOpenUsageLimits} />
       <div>
         <SettingSwitch name="autoApprove" label="Auto-approve" checked={settings.autoApprove} />
         <SettingSwitch name="autoMerge" label="Auto-merge" checked={settings.autoMerge} />
