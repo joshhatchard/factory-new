@@ -291,19 +291,26 @@ class Fixer extends EventEmitter {
     this.saveMemory();
   }
 
-  recordStage(key, stage, detail, { local = false, head, ended = false } = {}) {
+  recordStage(key, stage, detail, { local = false, head, ended = false, startedAt } = {}) {
     const mem = this.memory[key] ||= {};
     const timeline = mem.timeline ||= [];
     const lane = local ? 'local' : stage;
     const previous = timeline.findLast((row) => (row.local ? 'local' : row.stage) === lane);
     const now = Date.now();
+    const start = Number.isFinite(startedAt) ? Math.min(startedAt, now) : null;
     const same = previous?.stage === stage && previous.head === head;
-    if (same && !local && previous.detail === detail && (previous.endedAt != null) === ended) return;
+    if (same && !local && previous.detail === detail && (previous.endedAt != null) === ended) {
+      if (!ended && start != null && start < previous.startedAt) {
+        previous.startedAt = start;
+        this.saveMemory();
+      }
+      return;
+    }
     if (same && previous.endedAt == null) {
-      Object.assign(previous, { detail, progressAt: now, endedAt: ended ? now : null });
+      Object.assign(previous, { detail, startedAt: Math.min(previous.startedAt, start ?? previous.startedAt), progressAt: now, endedAt: ended ? now : null });
     } else {
       if (previous && previous.endedAt == null) previous.endedAt = now;
-      timeline.push({ stage, detail, local, head, startedAt: now, progressAt: now, endedAt: ended ? now : null });
+      timeline.push({ stage, detail, local, head, startedAt: start ?? now, progressAt: now, endedAt: ended ? now : null });
     }
     this.saveMemory();
   }
@@ -1396,7 +1403,7 @@ class Fixer extends EventEmitter {
       : state === 'success' ? 'GitHub checks passed'
       : state === 'failure' ? 'GitHub reported failed checks'
       : notStarted ? 'Waiting for GitHub checks to start' : 'Waiting for GitHub checks to finish';
-    this.recordStage(key, 'ci', detail, { head, ended: state === 'success' || state === 'failure' });
+    this.recordStage(key, 'ci', detail, { head, startedAt: report?.queuedAt, ended: state === 'success' || state === 'failure' });
   }
 
   // Looks after one open factory PR: fixes failed GitHub checks once, flags
