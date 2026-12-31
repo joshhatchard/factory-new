@@ -151,6 +151,7 @@ function approved(mem: Memory, ctx: TicketContext): Outcome {
     if (blocked.endsWith('(unknown)')) return wait(`The status of dependency ${ref} is unknown.`);
     return wait(`Waiting for dependency ${ref} to be completed.`);
   }
+  if (/^Waiting for #\d+ because /.test(blocked)) return wait(blocked);
   if (/overlapping|file scope/i.test(blocked)) return wait('Waiting for another ticket that may change the same files.');
   if (blocked.startsWith('Waiting for normal tickets')) return wait(blocked);
   const provider = providerWait(mem, ctx);
@@ -206,7 +207,8 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
   }
   if (concerns || status === 'manual') {
     if (blocked.startsWith('A reviewer found a real bug')) {
-      return held(blocked, 'Open the PR to see the change and the review findings.', blocked);
+      const reason = 'The automatic repair round limit was reached. The review still has findings.';
+      return held(reason, 'Open the PR to see the change and the review findings.', reason);
     }
     if (/^(The review could not be classified|Factory could not (tell whether|verify blocker identities))/.test(blocked)) {
       return needs('Held', blocked, 'Read the review before deciding what to do.', ['open-pr', ...heldActions.filter((action) => action !== 'open-pr')], { ...found, reason: blocked });

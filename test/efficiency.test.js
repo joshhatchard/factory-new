@@ -85,12 +85,18 @@ test('a failed call with cache writes is paid work even when input, output, and 
 test('stage 2: scheduler blocks overlapping unknown work but permits independent paths', () => {
   assert.equal(scopesOverlap(['src/a.js'], ['src/b.js']), false);
   assert.equal(scopesOverlap([], ['src/b.js']), true);
+  assert.equal(scopesOverlap(['LICENSE'], ['license']), true);
+  assert.equal(scopesOverlap(['LICENSE'], ['docs/LICENSE']), false);
+  assert.equal(scopesOverlap(['docs'], ['docs/LICENSE']), true);
   const scheduler = new Scheduler();
   assert.equal(scheduler.canRun({ repo: 'me/app', number: 2, paths: ['src/b.js'] }, [{ repo: 'me/app', number: 1, paths: ['src/a.js'] }]), true);
   assert.equal(scheduler.canRun({ repo: 'me/app', number: 2, paths: [] }, [{ repo: 'me/app', number: 1, paths: ['src/a.js'] }]), false);
 });
 
 test('issue scope accepts explicit paths but treats screenshot links and prose as unknown', () => {
+  assert.deepEqual(pathsFromIssue({ body: 'Edit `README.md`, `LICENSE`, `Dockerfile`, `./gradlew` and `./.gitignore`' }), ['README.md', 'LICENSE', 'Dockerfile', 'gradlew', '.gitignore']);
+  assert.deepEqual(pathsFromIssue({ body: 'Edit `README.md` and `src/../LICENSE`' }), []);
+  assert.deepEqual(pathsFromIssue({ body: Array.from({ length: 33 }, (_, i) => '`file-' + i + '.md`').join(' ') }), []);
   assert.deepEqual(pathsFromIssue({ title: 'Update `src/a.js`', body: 'See https://example.test/screenshots/a.png' }), ['src/a.js']);
   assert.deepEqual(pathsFromIssue({ title: 'Screenshot', body: '![Screenshot](https://example.test/screenshots/a.png)\nApp: Demo\nPlease improve the page.' }), []);
 });

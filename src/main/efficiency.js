@@ -130,21 +130,41 @@ function setProviderCooldown(dataDir, engineId, until) {
 function normalizePaths(paths) { return [...new Set((paths || []).map((p) => String(p).replace(/^\.\//, '')).filter(Boolean))]; }
 function scopesOverlap(a, b) {
   a = normalizePaths(a); b = normalizePaths(b); if (!a.length || !b.length) return true;
-  return a.some((x) => b.some((y) => x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)));
+  // The owned clone may be on a case-insensitive filesystem.
+  const fold = (p) => p.normalize('NFD').toLowerCase();
+  const other = b.map(fold);
+  return a.map(fold).some((x) => other.some((y) => x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)));
+}
+function validScopePath(value) {
+  return typeof value === 'string' && value.length <= 240 && /^[\w.@-]+(?:\/[\w.@-]+)*$/.test(value)
+    && value.split('/').every((part) => !/^(?:\.{1,2}|\.git)$/i.test(part));
 }
 function pathsFromIssue(issue) {
   // A URL, markdown image, metadata field, or prose with a slash is not a
   // trustworthy ownership declaration. Unknown scope intentionally serializes
   // work rather than guessing that two tickets are independent.
   const text = `${issue.title || ''}\n${issue.body || ''}`;
-  return normalizePaths([...text.matchAll(/`([^`\n]+)`/g)].map((m) => m[1].trim())
-    .filter((value) => /^(?!https?:\/\/)(?!\/)[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)+$/.test(value)));
+  const paths = new Set();
+  for (const [, value] of text.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
+    if (!value.includes('/') && !value.includes('.') && !/^[A-Z][A-Za-z0-9_-]*$/.test(value)) continue;
+    const rel = value.replace(/^\.\//, '');
+    if (!validScopePath(rel) || rel === 'unknown') return [];
+    paths.add(rel);
+    if (paths.size > 32) return [];
+  }
+  return [...paths];
 }
 class Scheduler {
   canRun(candidate, active) {
-    return !(active || []).some((job) => job.repo === candidate.repo && job.number !== candidate.number && scopesOverlap(candidate.paths, job.paths));
+    return !this.blockedReason(candidate, active);
   }
-  blockedReason(candidate, active) { return this.canRun(candidate, active) ? null : 'Waiting for overlapping or unknown file scope to finish'; }
+  blockedReason(candidate, active = []) {
+    const job = active.find((job) => job.repo === candidate.repo && job.number !== candidate.number && scopesOverlap(candidate.paths, job.paths));
+    if (!job) return null;
+    const reason = job.scopeError || (!candidate.paths?.length ? 'this ticket’s file scope is unknown'
+      : !job.paths?.length ? 'its file scope is unknown' : 'file scopes are overlapping');
+    return `Waiting for #${job.number} because ${reason}`;
+  }
 }
 
 class ProjectBrain {
@@ -262,4 +282,4 @@ function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved =
   return { required: true, ok: true };
 }
 
-module.exports = { UsageLedger, parseUsage, scopesOverlap, pathsFromIssue, Scheduler, ProjectBrain, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt };
+module.exports = { UsageLedger, parseUsage, scopesOverlap, validScopePath, pathsFromIssue, Scheduler, ProjectBrain, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt };

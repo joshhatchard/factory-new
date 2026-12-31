@@ -2,6 +2,7 @@
 // No tokens are read or stored by the factory.
 const fs = require('node:fs');
 const { runFile } = require('./shell');
+const { validScopePath } = require('./efficiency');
 
 const SCREENSHOT_BRANCH = 'factory-screenshots';
 
@@ -95,6 +96,31 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   const getPull = (repo, number) => api(`repos/${repo}/pulls/${number}`);
 
+  async function pullPaths(repo, pr) {
+    const base = pr.base?.sha;
+    const head = pr.head?.sha;
+    const count = pr.changed_files;
+    const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
+    // Compare immutable commits. GitHub returns the full file list on page
+    // one, up to 300 entries. The PR count must confirm it is complete.
+    if (!sha(base) || !sha(head) || !Number.isInteger(count) || count < 1 || count > 300) return null;
+    const files = (await api(`repos/${repo}/compare/${base}...${head}?per_page=1&page=1`))?.files;
+    if (!Array.isArray(files) || files.length !== count) return null;
+    const names = new Set();
+    const paths = new Set();
+    for (const file of files) {
+      if (!validScopePath(file?.filename) || names.has(file.filename)
+        || !['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(file.status)) return null;
+      names.add(file.filename);
+      paths.add(file.filename);
+      if (file.status === 'renamed' || file.status === 'copied' || file.previous_filename != null) {
+        if (!validScopePath(file.previous_filename)) return null;
+        paths.add(file.previous_filename);
+      }
+    }
+    return [...paths];
+  }
+
   // Squash if the repo allows it, otherwise fall back to the methods it does allow.
   async function mergePull(repo, number, expectedSha) {
     let lastErr;
@@ -172,7 +198,7 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   return {
     failedChecks, api, login, ensureLabels, createIssue, updateIssue, getIssue, setIssueLabels, comment, listIssues,
-    uploadScreenshot, createPull, getPull, mergePull, updatePull, checksState,
+    uploadScreenshot, createPull, getPull, pullPaths, mergePull, updatePull, checksState,
   };
 }
 
