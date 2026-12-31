@@ -422,6 +422,10 @@ class Fixer extends EventEmitter {
     return this.jobControllers.get(this.als.getStore())?.signal.aborted;
   }
 
+  recordableWorkerFailure(key, err) {
+    return recordableFailure(this.memory[key], err, { engineOperation: this.als.getStore()?.failedEngineOperation });
+  }
+
   confirmCancellation(repo, number) {
     this.remember(repo, number, { cancelled: true, cancelRequested: false, cancelError: null, claimed: false, blockedReason: null, reviewRepairStatus: null });
   }
@@ -1147,7 +1151,7 @@ class Fixer extends EventEmitter {
       this.note(msg);
       this.remember(app.repo, issue.number, {
         claimed: false, blockedReason: msg,
-        ...(err instanceof UserFacing ? {} : { reportFailure: recordableFailure(this.memory[key], err) }),
+        ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
       });
       try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
       return null;
@@ -1230,6 +1234,13 @@ class Fixer extends EventEmitter {
     try {
       if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`, this.als.getStore()?.phase, stage === 'review' ? 'review' : stage === 'retry' ? 'repair' : null);
       return await this.invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key });
+    } catch (err) {
+      const job = this.als.getStore();
+      if (job && !(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+        const operation = stage === 'fix' && engineOpts.ciRepair ? 'ci-repair' : stage;
+        job.failedEngineOperation = stage === 'retry' && engineOpts.reviewRepair ? 'review-repair' : operation;
+      }
+      throw err;
     } finally {
       admission.release();
     }
@@ -1723,7 +1734,7 @@ class Fixer extends EventEmitter {
     } catch (err) {
       if (this.workerAborted()) return;
       if (!(err instanceof UserFacing || err instanceof ProviderCooldown)) {
-        update({ reportFailure: recordableFailure(this.memory[key], err) });
+        update({ reportFailure: this.recordableWorkerFailure(key, err) });
       }
       if (phase === 'review') {
         // The repair is safely pushed. Only the review is retried, once the
@@ -1836,7 +1847,7 @@ class Fixer extends EventEmitter {
       const reason = `Factory stopped while reconciling PR #${prNumber}: ${err.message}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
       this.remember(app.repo, issue.number, {
         handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null,
-        ...(err instanceof UserFacing ? {} : { reportFailure: recordableFailure(this.memory[key], err) }),
+        ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
       });
       await this.setState(app, issue.number, 'needsHelp', reason);
       return 'conflict';

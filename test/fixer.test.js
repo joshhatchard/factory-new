@@ -128,13 +128,39 @@ test('detectChecks ignores the npm placeholder test script', () => {
   assert.deepEqual(detectChecks(null), []);
 });
 
-test('an unexpected worker failure is reportable until the ticket runs again', async () => {
-  const { fixer, cfg, issues } = setup({ engine: () => { throw new TypeError('Private details'); } });
+test('a repeat worker failure suggests the first report using a sanitized operation', async () => {
+  let attempts = 0;
+  const { fixer, cfg, issues } = setup({ engine: () => { throw new TypeError(`Private details ${++attempts}`); } });
   const app = cfg.apps[0];
   const key = `${app.repo}#7`;
+  const filed = [];
+  const reports = new FactoryReports({
+    version: '0.1.0',
+    gh: {
+      listIssues: async () => filed,
+      createIssue: async (_repo, fields) => {
+        const issue = { number: 34, ...fields };
+        filed.push(issue);
+        return issue;
+      },
+    },
+  });
+  const owner = {};
+  const preview = () => reports.preview(owner, { repo: app.repo, number: 7, memory: fixer.memory[key], workerLive: false });
+
   await fixer.work(app, issues[7]);
-  assert.deepEqual(fixer.memory[key].reportFailure, { stage: 'coding', type: 'TypeError' });
+  assert.deepEqual(fixer.memory[key].reportFailure, { stage: 'coding', type: 'TypeError', operation: 'Implementing the ticket' });
   assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  const draft = await preview();
+  assert.equal(draft.duplicate, null);
+  assert.match(draft.body, /Operation: Implementing the ticket/);
+  assert.doesNotMatch(draft.body, /Private details/);
+  const first = await reports.submit(owner, { ...draft, confirmed: true });
+
+  await fixer.work(app, issues[7]);
+  assert.equal(attempts, 2);
+  assert.deepEqual((await preview()).duplicate, first);
+  assert.equal(filed.length, 1);
   await fixer.runJob(key, { appId: app.id, step: 'Starting' }, () => assert.equal(fixer.memory[key].reportFailure, undefined));
 });
 

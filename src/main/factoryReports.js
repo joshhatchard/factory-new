@@ -11,13 +11,19 @@ const STAGES = new Map([
 ]);
 const ERROR_TYPES = new Set(['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError']);
 const PR_POLL_OPERATION = 'Checking the open PR';
+const ENGINE_OPERATIONS = new Map([
+  ['plan', 'Creating a bounded implementation plan'], ['fix', 'Implementing the ticket'],
+  ['ci-repair', 'Repairing GitHub checks'], ['retry', 'Repairing local checks'],
+  ['review-repair', 'Repairing review findings'], ['review', 'Reviewing the diff'],
+]);
 // Only fixed Factory operations can identify an incident. Timeline details
 // can also contain engine names or other project data.
 const OPERATIONS = new Set([
   'Starting', 'Preparing a clean copy of the repo', 'Installing dependencies',
-  'Creating a bounded implementation plan', 'Running local checks', 'Running local checks again',
+  'Running local checks', 'Running local checks again',
   'Committing changes', 'Pushing changes to GitHub', 'Opening a pull request', 'Verifying the saved change',
   'Preparing the PR branch', 'Reconciling the PR branch', 'Verifying the reconciled change', PR_POLL_OPERATION,
+  ...ENGINE_OPERATIONS.values(),
 ]);
 
 function reportIncident(memory, workerLive, now) {
@@ -38,7 +44,7 @@ function reportIncident(memory, workerLive, now) {
 function recordableFailure(memory, error, context) {
   const row = memory?.timeline?.findLast((row) => row.local || ['pushing', 'pr-opening'].includes(row.stage));
   const stage = context?.stage ?? row?.stage;
-  const operation = context?.operation ?? row?.detail;
+  const operation = context?.operation ?? ENGINE_OPERATIONS.get(context?.engineOperation) ?? row?.detail;
   return {
     stage: STAGES.has(stage) ? stage : null, type: ERROR_TYPES.has(error?.name) ? error.name : null,
     ...(OPERATIONS.has(operation) ? { operation } : {}),
