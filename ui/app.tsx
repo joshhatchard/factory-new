@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react';
-import { CallButton } from '@/components/call-button';
 import { Sidebar, type Tab } from '@/components/sidebar';
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { factory, useEngines, useFactoryState } from '@/lib/factory';
 import { AppView } from '@/views/app';
 import { SettingsView } from '@/views/settings';
+import { SetupView, type SetupEngine } from '@/views/setup';
 import { TicketsView } from '@/views/tickets';
 
 // The main process names tabs "apps", "tickets" or "settings".
@@ -31,15 +30,19 @@ export function App() {
   // Hold on to the app on screen, so starting another one from the menu bar
   // does not switch away from something half typed.
   if (app && app.id !== picked) setPicked(app.id);
-  const addApp = async () => {
-    const added = await factory().addApp();
-    if (added) setPicked(added.id);
+  const addApp = async (engine?: SetupEngine) => {
+    const added = await factory().addApp(engine);
+    if (added) {
+      setPicked(added.id);
+      if (!app) setTab('app');
+      if (engine) void checkEngines().catch(() => {});
+    }
   };
 
   return (
     <TooltipProvider>
       <div className="flex h-screen overflow-hidden select-none">
-        <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={addApp} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
+        <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={async () => { if (app) await addApp(); else setTab('app'); }} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
         <main className="flex min-w-0 flex-1">
           {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} usageLimitsRequest={usageLimitsRequest} />}
           {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} />}
@@ -49,15 +52,7 @@ export function App() {
               <TicketsView state={state} app={app} engines={engines} active={tab === 'tickets'} onOpenSettings={() => setTab('settings')} />
             </div>
           )}
-          {!app && tab !== 'settings' && (
-            <Empty className="drag">
-              <EmptyHeader>
-                <EmptyTitle>Add an app to get started</EmptyTitle>
-                <EmptyDescription>Factory runs it and fixes the feedback you give on it.</EmptyDescription>
-              </EmptyHeader>
-              <EmptyContent><CallButton callKey="add-app" call={addApp}>Add app</CallButton></EmptyContent>
-            </Empty>
-          )}
+          {!app && tab !== 'settings' && <SetupView onAddApp={addApp} />}
         </main>
       </div>
       <Toaster theme="dark" />

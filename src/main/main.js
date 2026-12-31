@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const config = require('./config');
 const git = require('./git');
 const { loadShellPath } = require('./shell');
+const { HELP, checkSetup, projectBranch } = require('./setup');
 const { AppManager } = require('./appManager');
 const { setup: setupUpdater, startupTrial, updateFiles } = require('./updater');
 const { product } = require('../product');
@@ -184,16 +185,21 @@ function showWindow(tab) {
   return loaded;
 }
 
-async function addApp() {
+async function addApp(engine) {
+  const guided = !cfg.apps.length && (engine === 'claude' || engine === 'codex');
   const res = await dialog.showOpenDialog({ title: 'Choose an app folder', properties: ['openDirectory'] });
   if (res.canceled || !res.filePaths[0]) return null;
   const dir = res.filePaths[0];
   let pkg = null;
   try { pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch {}
+  const repo = await git.repoSlug(dir);
+  const branch = guided ? await projectBranch(repo) : undefined;
   const entry = config.normalizeApp({
     path: dir,
     name: (pkg && pkg.productName) || path.basename(dir),
-    repo: await git.repoSlug(dir),
+    repo,
+    branch,
+    engine: guided && engine !== cfg.settings.defaultEngine ? engine : null,
     runCommand: config.guessRunCommand(pkg),
   });
   cfg.apps.push(entry);
@@ -205,7 +211,15 @@ async function addApp() {
 function registerIpc() {
   ipcMain.handle('state', () => state());
   ipcMain.handle('logs', (_e, id) => manager.runner(id)?.logs || []);
-  ipcMain.handle('app:add', appAction(() => addApp()));
+  ipcMain.handle('app:add', appAction((_e, engine) => addApp(engine)));
+  ipcMain.handle('setup:check', async () => {
+    if (!cfg.apps.length && process.platform === 'darwin') await loadShellPath().catch(() => false);
+    return checkSetup(cfg);
+  });
+  ipcMain.handle('setup:help', (_e, tool) => {
+    const url = HELP.get(tool);
+    if (url) return shell.openExternal(url);
+  });
   ipcMain.handle('app:update', (_e, id, patch) => {
     const a = cfg.apps.find((x) => x.id === id);
     if (!a) return;
