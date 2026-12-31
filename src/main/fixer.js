@@ -293,7 +293,7 @@ class Fixer extends EventEmitter {
     this.saveMemory();
   }
 
-  recordStage(key, stage, detail, { local = false, head, ended = false, startedAt } = {}) {
+  recordStage(key, stage, detail, { local = false, head, ended = false, startedAt, confirmed = true } = {}) {
     const mem = this.memory[key] ||= {};
     const timeline = mem.timeline ||= [];
     const lane = local ? 'local' : stage;
@@ -309,10 +309,10 @@ class Fixer extends EventEmitter {
       return;
     }
     if (same && previous.endedAt == null) {
-      Object.assign(previous, { detail, startedAt: Math.min(previous.startedAt, start ?? previous.startedAt), progressAt: now, endedAt: ended ? now : null });
+      Object.assign(previous, { detail, startedAt: Math.min(previous.startedAt, start ?? previous.startedAt), progressAt: confirmed ? now : previous.progressAt, endedAt: ended ? now : null });
     } else {
       if (previous && previous.endedAt == null) previous.endedAt = now;
-      timeline.push({ stage, detail, local, head, startedAt: start ?? now, progressAt: now, endedAt: ended ? now : null });
+      timeline.push({ stage, detail, local, head, startedAt: start ?? now, progressAt: confirmed ? now : null, endedAt: ended ? now : null });
     }
     this.saveMemory();
   }
@@ -1422,8 +1422,12 @@ class Fixer extends EventEmitter {
     const state = report?.state ?? report;
     const notStarted = report?.notStarted || state === 'none';
     this.ciStatus[key] = { pr, head, at: Date.now(), state, notStarted, unknown: report?.unknown };
-    // The current wait can be unknown while the timeline keeps the last confirmed status.
-    if (report?.unknown) return;
+    if (report?.unknown) {
+      // Start the wait history on its first observation, then preserve confirmed updates.
+      const previous = this.memory[key]?.timeline?.findLast((row) => row.stage === 'ci');
+      if (previous?.head !== head) this.recordStage(key, 'ci', 'GitHub CI status is unknown', { head, confirmed: false });
+      return;
+    }
     const detail = state === 'success' ? 'GitHub checks passed'
       : state === 'failure' ? 'GitHub reported failed checks'
       : notStarted ? 'Waiting for GitHub checks to start' : 'Waiting for GitHub checks to finish';

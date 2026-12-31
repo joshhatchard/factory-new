@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { runFile } = require('../src/main/shell');
 const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview, parseReview } = require('../src/main/fixer');
 const labels = require('../src/main/labels');
@@ -339,6 +340,39 @@ test('pause stops new work', async () => {
   assert.equal(engineRuns.length, 0);
 });
 
+test('legacy cancellation milestones render after ticket refresh and restart', async () => {
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const dataDir = tmpdir();
+  const repo = 'josh/app';
+  const existing = { stage: 'cancelled', detail: 'Cancellation confirmed', startedAt: 100, progressAt: 100, endedAt: 100 };
+  // Seed the format written before cancellation timelines were introduced.
+  fs.writeFileSync(path.join(dataDir, 'fixer.json'), JSON.stringify({
+    [`${repo}#1`]: { cancelled: true },
+    [`${repo}#2`]: { cancelRequested: true },
+    [`${repo}#3`]: { cancelRequested: true, cancelError: 'Close failed' },
+    [`${repo}#4`]: { cancelled: true, timeline: [existing] },
+  }));
+  const tickets = new EventEmitter();
+  const open = () => new Fixer({ getConfig: () => ({ apps: [], settings: {} }), dataDir, tickets });
+  const fixer = open();
+  tickets.emit('refreshed', repo, [
+    { number: 1, closed: true, stateReason: 'not_planned' },
+    { number: 2, closed: false },
+    { number: 3, closed: false },
+    { number: 4, closed: true, stateReason: 'not_planned' },
+  ]);
+
+  for (const [instance, now] of [[fixer, 200], [open(), 300]]) {
+    const rows = (number) => timelineRows(instance.state().fixer.memory[`${repo}#${number}`], false, now);
+    assert.deepEqual(rows(1).map(({ stage, startedAt, progressAt, elapsed }) => ({ stage, startedAt, progressAt, elapsed })), [
+      { stage: 'cancelled', startedAt: null, progressAt: null, elapsed: null },
+    ]);
+    assert.deepEqual(rows(2), []);
+    assert.deepEqual(rows(3), []);
+    assert.deepEqual(rows(4), [{ ...existing, elapsed: 0, quiet: false }]);
+  }
+});
+
 test('auto-merge merges only when on and checks pass', async (t) => {
   const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'z.txt'), '1'); return { ok: true, text: '' }; } });
   await s.fixer.tick();
@@ -384,6 +418,55 @@ test('auto-merge merges only when on and checks pass', async (t) => {
   assert.equal(history.at(-1).stage, 'completed');
   assert.ok(history.every((stage) => stage.endedAt != null));
   assert.equal(s.engineRuns.length, 1);
+});
+
+test('the first unknown GitHub CI observation survives restart without counting as progress', async (t) => {
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const { fixer, cfg, gh, issues } = setup();
+  const [app] = cfg.apps;
+  const key = `${app.repo}#7`;
+  const pr = 5;
+  let now = Date.now();
+  const firstSeen = now;
+  t.mock.method(Date, 'now', () => now);
+  gh.pulls[pr] = { number: pr, state: 'open', mergeable: true, head: { sha: 'head-1' } };
+  fixer.remember(app.repo, 7, { pr });
+  const poll = (instance, report) => {
+    gh.pulls.checks = report;
+    return instance.tryMerge(app, issues[7], pr);
+  };
+  const reopen = () => new Fixer({ getConfig: () => cfg, gh, dataDir: fixer.dataDir });
+  const ciRows = (instance) => instance.state().fixer.memory[key].timeline.filter(({ stage }) => stage === 'ci');
+  const unknown = { state: 'pending', unknown: true };
+
+  assert.equal(await poll(fixer, unknown), 'waiting');
+  const restarted = reopen();
+  const [initial] = ciRows(restarted);
+  assert.ok(initial, 'the first unknown poll must save a CI timeline event');
+  assert.equal(initial.startedAt, firstSeen);
+  assert.equal(initial.progressAt, null);
+  assert.equal(initial.endedAt, null);
+  assert.match(timelineRows(restarted.memory[key], false, now).at(-1).detail, /unknown/i);
+
+  now += 60_000;
+  assert.equal(await poll(restarted, unknown), 'waiting');
+  assert.deepEqual(ciRows(reopen()), [initial]);
+  now += 60_000;
+  assert.equal(await poll(restarted, 'pending'), 'waiting');
+  const [pending] = ciRows(reopen());
+  assert.equal(pending.startedAt, firstSeen);
+  assert.equal(pending.progressAt, now);
+  assert.match(pending.detail, /finish/);
+
+  now += 60_000;
+  assert.equal(await poll(restarted, unknown), 'waiting');
+  now += 60_000;
+  assert.equal(await poll(restarted, 'pending'), 'waiting');
+  assert.deepEqual(ciRows(reopen()), [pending]);
+
+  now += 60_000;
+  assert.equal(await poll(restarted, 'success'), 'ready');
+  assert.deepEqual(ciRows(reopen()), [{ ...pending, detail: 'GitHub checks passed', progressAt: now, endedAt: now }]);
 });
 
 test('auto-merge requires an explicit clean review for the exact PR head and sends expected SHA', async () => {

@@ -57,7 +57,9 @@ export function TicketTimeline({ memory, workerLive }: { memory?: Memory; worker
               <span className="font-medium">{LABELS[row.stage]}</span>
               {row.elapsed != null && <span className="text-muted-foreground tabular-nums">{duration(row.elapsed)}</span>}
             </div>
-            <p className="text-muted-foreground">{row.startedAt == null ? 'Opening time unknown' : <>Started <Time at={row.startedAt} /></>}</p>
+            <p className="text-muted-foreground">{row.startedAt == null
+              ? (row.stage === 'cancelled' ? 'Cancellation time unknown' : 'Opening time unknown')
+              : <>Started <Time at={row.startedAt} /></>}</p>
             <p className="text-muted-foreground">
               {row.detail}{row.progressAt != null && <> · Last progress <Time at={row.progressAt} /></>}
             </p>

@@ -109,7 +109,7 @@ export interface TimelineStage {
   local?: boolean;
   detail: string;
   startedAt: number;
-  progressAt: number;
+  progressAt: number | null;
   endedAt: number | null;
   interrupted?: boolean;
 }
