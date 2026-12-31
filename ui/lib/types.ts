@@ -58,6 +58,10 @@ export interface Settings {
   ticketOutputBudget: number;
   ticketAttemptLimit: number;
   usageReservePercent: number;
+  providerReservePercent: Record<string, number>;
+  providerOutputBudget: Record<string, number>;
+  conserveUsage: boolean;
+  conserveReservePercent: number;
   engineRemainingPercent: Record<string, number | ''>;
   allowAlternateEngine: boolean;
   requireDiffReview: boolean;
@@ -131,6 +135,11 @@ export interface FeedbackInit {
   needsPermission: boolean;
 }
 
+export type ProviderUsage = Record<string, {
+  windows: { name: string; remaining: number; resetsAt: number | null; at: number; fresh: boolean }[];
+  output: number;
+}>;
+
 export interface FactoryState {
   apps: AppInfo[];
   selectedAppId: string | null;
@@ -147,6 +156,7 @@ export interface FactoryState {
     lastError: string | null;
     log: LogEntry[];
     usage: Record<string, Usage>;
+    providers?: ProviderUsage;
     memory: Record<string, Memory>;
   };
 }

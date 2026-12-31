@@ -67,7 +67,7 @@ const settings: Settings = {
   openAtLogin: false, showInDock: false, parallelTickets: 2, fullLocalChecks: false, fastModel: 'haiku', normalModel: 'sonnet',
   complexModel: '', plannerModel: 'opus', codexFastModel: '', codexNormalModel: '', codexPlannerModel: '',
   codexEffort: 'medium', ticketOutputBudget: 20000, ticketAttemptLimit: 5,
-  usageReservePercent: 15, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, followUpDailyLimit: 3, customEngines: [],
+  usageReservePercent: 15, providerReservePercent: {}, providerOutputBudget: { claude: 40000, codex: 40000 }, conserveUsage: false, conserveReservePercent: 30, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, followUpDailyLimit: 3, customEngines: [],
 };
 
 const appInfo = (id: string, name: string, repo: string, status: AppInfo['status']): AppInfo => ({

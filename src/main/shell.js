@@ -21,7 +21,7 @@ function loginShell() {
   return process.env.SHELL || '/bin/zsh';
 }
 
-function collect(child, { input, timeoutMs } = {}) {
+function collect(child, { input, timeoutMs } = {}, processGroup = false) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -39,7 +39,14 @@ function collect(child, { input, timeoutMs } = {}) {
     if (timeoutMs) {
       timer = setTimeout(() => {
         stderr += `\nTimed out after ${Math.round(timeoutMs / 1000)}s`;
-        try { child.kill('SIGKILL'); } catch {}
+        try {
+          if (processGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch {}
+        // A descendant can hold a pipe open after the shell has exited.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve({ code: 124, stdout, stderr });
       }, timeoutMs);
     }
     if (input != null) child.stdin.end(input);
@@ -55,9 +62,10 @@ function runFile(file, args, opts = {}) {
 
 // Run a command line through the user's login shell, so PATH matches Terminal.
 function run(cmd, opts = {}) {
-  const child = spawn(loginShell(), ['-lc', cmd], { cwd: opts.cwd, env: env(opts.env) });
+  const processGroup = !!opts.timeoutMs && process.platform !== 'win32';
+  const child = spawn(loginShell(), ['-lc', cmd], { cwd: opts.cwd, env: env(opts.env), detached: processGroup });
   if (opts.onLine) lineStream(child, opts.onLine);
-  return collect(child, opts);
+  return collect(child, opts, processGroup);
 }
 
 function lineStream(child, onLine) {

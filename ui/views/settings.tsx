@@ -19,7 +19,7 @@ export function SettingsView({ state, engines, onCheckEngines }: {
     { id: 'automation', title: 'Automation', body: <Automation settings={settings} /> },
     { id: 'engines', title: 'Engines', body: <EngineSettings settings={settings} apps={state.apps} engines={engines} onCheckAgain={onCheckEngines} /> },
     { id: 'models', title: 'Models and speed', body: <Models settings={settings} /> },
-    { id: 'limits', title: 'Usage limits', body: <Limits settings={settings} engines={engines} /> },
+    { id: 'limits', title: 'Usage limits', body: <Limits settings={settings} engines={engines} providers={state.fixer?.providers} /> },
     { id: 'feedback', title: 'Feedback', body: <FeedbackSettings state={state} /> },
     { id: 'general', title: 'General', body: <General state={state} /> },
   ];

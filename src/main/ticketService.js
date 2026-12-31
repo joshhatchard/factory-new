@@ -7,7 +7,9 @@ const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
 const { runEngine, installed } = require('./engineRunner');
-const { UsageLedger, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
+const { UsageLedger, spendGate, setProviderCooldown, quotaResetAt } = require('./efficiency');
+
+const { ProviderUsage, readCodexQuota, PROVIDERS } = require('./providerUsage');
 
 class TicketService extends EventEmitter {
   constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed }) {
@@ -18,6 +20,7 @@ class TicketService extends EventEmitter {
     this.runEngine = runEngineFn;
     this.installedFn = installedFn;
     this.ledger = new UsageLedger(dataDir);
+    this.providerUsage = new ProviderUsage({ dataDir, ledger: this.ledger, readCodex: runEngineFn === runEngine ? readCodexQuota : null });
     this.issues = {}; // appId -> {items, error, at}
     this.pending = []; // tickets being filed: {id, appId, title, step}
     this.intakes = new Map(); // repo + normalized owner words -> one in-flight filing
@@ -51,14 +54,14 @@ class TicketService extends EventEmitter {
     const preferred = [explicit || settings.defaultEngine].filter(Boolean);
     for (const id of preferred) {
       const e = engines.find(id, custom);
-      if (e && e.canDraft && have[id] && capacityGate(id, settings).ok && providerCooldown(this.dataDir, id).ok) return id;
+      if (e && e.canDraft && have[id] && this.providerUsage.gate(id, settings).ok) return id;
       // An app selection is explicit even when that CLI cannot draft. Never
       // silently send owner text to another provider.
       if (explicit) return null;
     }
     if (explicit) return null;
     if (!settings.allowAlternateEngine && !explicit) return null;
-    for (const e of engines.list(custom)) if (e.canDraft && have[e.id] && capacityGate(e.id, settings).ok && providerCooldown(this.dataDir, e.id).ok) return e.id;
+    for (const e of engines.list(custom)) if (e.canDraft && have[e.id] && this.providerUsage.gate(e.id, settings).ok && (!PROVIDERS.includes(preferred[0]) || PROVIDERS.includes(e.id))) return e.id;
     return null;
   }
 
@@ -171,43 +174,49 @@ class TicketService extends EventEmitter {
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.
   async writeUp(app, comment, localShot, issueNumber = 0, scoped = false) {
-    const settings = this.getConfig().settings;
-    const engineId = await this.draftEngine(app);
-    if (!engineId) return null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      await this.providerUsage.refresh(app.path);
+      const engineId = await this.draftEngine(app);
+      if (!engineId) return null;
+      const settings = this.getConfig().settings;
       const gate = spendGate(this.ledger.ticket(app.repo, issueNumber), settings);
-      const capacity = capacityGate(engineId, settings);
-      const cooldown = providerCooldown(this.dataDir, engineId);
-      if (!gate.ok || !capacity.ok || !cooldown.ok) return null;
-      const simple = String(comment || '').trim().length < 500;
-      const res = await this.runEngine({
-        engineId,
-        mode: 'draft',
-        prompt: tickets.draftPrompt({
-          appName: app.name,
-          comment,
-          screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
-          economical: simple,
-          scoped,
-        }),
-        cwd: app.path,
-        screenshot: localShot,
-        addDirs: localShot ? [this.screensDir()] : [],
-        customEngines: settings.customEngines,
-        workDir: path.join(this.dataDir, 'runs'),
-        timeoutMs: 5 * 60 * 1000,
-        model: engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null)) : null,
-      });
-      const prior = this.ledger.ticket(app.repo, issueNumber);
-      const error = res.stderr || res.error || res.text || '';
-      const limited = !res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error);
-      this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
-      if (limited) {
-        setProviderCooldown(this.dataDir, engineId, quotaResetAt(error));
-        return null;
+      if (!gate.ok) return null;
+      const admission = this.providerUsage.admit(engineId, settings);
+      if (!admission.ok) return null;
+      try {
+        const simple = String(comment || '').trim().length < 500;
+        const res = await this.runEngine({
+          engineId,
+          mode: 'draft',
+          prompt: tickets.draftPrompt({
+            appName: app.name,
+            comment,
+            screenshotPath: localShot ? engines.screenshotRef(engineId, localShot) : null,
+            economical: simple,
+            scoped,
+          }),
+          cwd: app.path,
+          screenshot: localShot,
+          addDirs: localShot ? [this.screensDir()] : [],
+          customEngines: settings.customEngines,
+          workDir: path.join(this.dataDir, 'runs'),
+          timeoutMs: 5 * 60 * 1000,
+          model: engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null)) : null,
+        });
+        this.providerUsage.observe(engineId, res.quotaWindows);
+        const prior = this.ledger.ticket(app.repo, issueNumber);
+        const error = res.stderr || res.error || res.text || '';
+        const limited = !res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error);
+        this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
+        if (limited) {
+          setProviderCooldown(this.dataDir, engineId, quotaResetAt(error));
+          continue;
+        }
+        const draft = res.ok ? tickets.parseDraft(res.text) : null;
+        if (draft) return draft;
+      } finally {
+        admission.release();
       }
-      const draft = res.ok ? tickets.parseDraft(res.text) : null;
-      if (draft) return draft;
     }
     return null;
   }
@@ -223,7 +232,7 @@ class TicketService extends EventEmitter {
     const localShot = this.localScreenshot(issue);
     const parent = tickets.partParent(issue.body);
     const scope = parent ? `${issue.title}\n\n${tickets.partDetails(issue.body)}` : comment;
-    const draft = await this.writeUp(app, scope, localShot, number, !!parent);
+    const draft = await this.writeUp({ ...app, engine: labels.engineOf(issue.labels) || app.engine }, scope, localShot, number, !!parent);
     if (!draft) throw new Error('The engine could not write this ticket up. Try again in a moment.');
     await this.gh.updateIssue(app.repo, number, {
       title: draft.title,

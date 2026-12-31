@@ -16,7 +16,7 @@ test('built-in engines are listed with draft support', () => {
 
 test('claude draft is read-only, honors its model, and fix accepts edits', () => {
   const d = engines.invocation('claude', 'draft', { ...opts, model: 'sonnet' }).command;
-  assert.match(d, /^claude -p --output-format json --model sonnet --allowedTools Read,Glob,Grep --add-dir \/s < \/tmp\/p\.md$/);
+  assert.match(d, /^claude -p --output-format stream-json --verbose --model sonnet --allowedTools Read,Glob,Grep --add-dir \/s < \/tmp\/p\.md$/);
   assert.match(d, /--model sonnet/);
   const f = engines.invocation('claude', 'fix', opts).command;
   assert.match(f, /--permission-mode acceptEdits/);
@@ -27,7 +27,7 @@ test('claude draft is read-only, honors its model, and fix accepts edits', () =>
 test('built-in agents request structured output and resume only an owned worker session', () => {
   const session = '11111111-1111-4111-8111-111111111111';
   const claude = engines.invocation('claude', 'fix', { ...opts, sessionId: session }).command;
-  assert.match(claude, /--output-format json/);
+  assert.match(claude, /--output-format stream-json --verbose/);
   assert.match(claude, new RegExp(`--resume ${session}`));
   const codex = engines.invocation('codex', 'fix', { ...opts, sessionId: session }).command;
   assert.match(codex, new RegExp(`^codex exec --sandbox workspace-write resume ${session} --json`));

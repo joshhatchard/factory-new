@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { loadShellPath, shellQuote } = require('../src/main/shell');
+const { loadShellPath, run, shellQuote } = require('../src/main/shell');
 
 test('loadShellPath merges the login shell PATH in front', async () => {
   const before = process.env.PATH;
@@ -23,4 +23,11 @@ test('loadShellPath leaves PATH alone when the shell gives nothing', async () =>
 test('shellQuote quotes only when needed', () => {
   assert.equal(shellQuote('/a/b.png'), '/a/b.png');
   assert.equal(shellQuote("it's here"), `'it'\\''s here'`);
+});
+
+test('a timed shell command fails even if the shell exits and a descendant keeps stdout open', { timeout: 5000 }, async () => {
+  const result = await run("printf 'started\\n'; (sleep 2; printf 'survived\\n') & exit 0", { timeoutMs: 750 });
+  assert.equal(result.code, 124);
+  assert.equal(result.stdout, 'started\n');
+  assert.match(result.stderr, /Timed out/);
 });

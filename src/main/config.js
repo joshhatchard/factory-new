@@ -25,6 +25,10 @@ const DEFAULT_SETTINGS = {
   ticketOutputBudget: 20000,
   ticketAttemptLimit: 5,
   usageReservePercent: 15,
+  providerReservePercent: {},
+  providerOutputBudget: { claude: 40000, codex: 40000 },
+  conserveUsage: false,
+  conserveReservePercent: 30,
   engineRemainingPercent: {},
   allowAlternateEngine: false,
   requireDiffReview: true,
@@ -58,6 +62,18 @@ function normalize(raw) {
     const n = Number(remaining);
     cfg.settings.engineRemainingPercent[engine] = Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : '';
   }
+  const bounded = (value, max, fallback) => Number.isInteger(value) && value >= 0 && value <= max ? value : fallback;
+  const reserves = cfg.settings.providerReservePercent;
+  const budgets = cfg.settings.providerOutputBudget;
+  cfg.settings.providerReservePercent = {};
+  cfg.settings.providerOutputBudget = {};
+  for (const id of ['claude', 'codex']) {
+    const reserve = bounded(reserves?.[id], 100);
+    if (reserve != null) cfg.settings.providerReservePercent[id] = reserve;
+    cfg.settings.providerOutputBudget[id] = bounded(budgets?.[id], Number.MAX_SAFE_INTEGER, DEFAULT_SETTINGS.providerOutputBudget[id]);
+  }
+  cfg.settings.conserveUsage = cfg.settings.conserveUsage === true;
+  cfg.settings.conserveReservePercent = bounded(cfg.settings.conserveReservePercent, 100, DEFAULT_SETTINGS.conserveReservePercent);
   // The first default (Cmd+Shift+.) clashes with Finder and other apps.
   if (!cfg.settings.shortcut || cfg.settings.shortcut === 'CommandOrControl+Shift+.') cfg.settings.shortcut = DEFAULT_SETTINGS.shortcut;
   return cfg;

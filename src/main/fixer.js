@@ -12,7 +12,8 @@ const engines = require('./engines');
 const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings } = require('./reviewTriage');
-const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, capacityGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
+const { ProviderUsage, PROVIDERS } = require('./providerUsage');
+const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
 
@@ -110,6 +111,7 @@ function ticketFingerprint(issue) {
 }
 
 class ProviderCooldown extends Error {}
+class ProviderDeferred extends ProviderCooldown {}
 
 function fixPrompt({ issue, screenshot, checks, brief, planTask = null }) {
   return [
@@ -200,7 +202,7 @@ class Fixer extends EventEmitter {
     ghCli = (args, opts) => runFile('gh', args, opts),
     runEngineFn = runEngine,
     installed = null,
-    briefs = null, ledger = null,
+    briefs = null, ledger = null, providerUsage = null,
   }) {
     super();
     Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs });
@@ -215,6 +217,7 @@ class Fixer extends EventEmitter {
     this.stateFile = path.join(dataDir, 'fixer.json');
     this.memory = this.loadMemory(); // `${repo}#${n}` -> {branch, pr, claimed}
     this.ledger = ledger || new UsageLedger(dataDir);
+    this.providerUsage = providerUsage || new ProviderUsage({ dataDir, ledger: this.ledger });
     this.scheduler = new Scheduler();
     this.brain = new ProjectBrain(dataDir);
   }
@@ -300,7 +303,6 @@ class Fixer extends EventEmitter {
     const used = this.ledger.ticket(app.repo, issue.number);
     const reset = reviewOnly ? {} : { failureFingerprints: {}, cooldownUntil: 0 };
     this.remember(app.repo, issue.number, { extraAttempts: used.paidAttempts, extraOutput: used.totals.outputTokens || 0, blockedReason: null, ...reset });
-    if (!reviewOnly) setProviderCooldown(this.dataDir, this.engineFor(app, issue), 0);
   }
 
   // The Tickets tab's "Run again": restart a blocked or stopped ticket.
@@ -377,14 +379,13 @@ class Fixer extends EventEmitter {
     const prior = this.ledger.ticket(app.repo, issue.number);
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
     const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
-    const resolved = await this.resolveEngine(app, issue, routed, settings);
+    const resolved = await this.resolveEngine(app, issue, routed);
     // resolveEngine may await an installation probe, so do not trust gates
     // calculated before that await.
     const live = this.getConfig().settings;
     const spend = spendGate(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key, live));
-    const capacity = capacityGate(resolved.engineId, live);
-    const cooldown = providerCooldown(this.dataDir, resolved.engineId);
-    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && cooldown.ok && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
+    const capacity = this.providerUsage.gate(resolved.engineId, live);
+    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
   }
 
   async drain() {
@@ -540,24 +541,22 @@ class Fixer extends EventEmitter {
     }
   }
 
-  async resolveEngine(app, issue, routed, settings) {
+  async resolveEngine(app, issue, routed, mode = 'fix') {
     const explicit = !!(labels.engineOf(issue.labels) || app.engine);
-    let engineId = routed.engineId;
-    let engine = engines.find(engineId, settings.customEngines);
-    const capacity = capacityGate(engineId, settings);
-    let available = true;
-    let have = null;
-    if (this.installed) {
-      have = await this.installed();
-      available = !!have[engineId];
-    }
-    if ((available && capacity.ok) || explicit || !settings.allowAlternateEngine) return { engineId, engine, explicit, capacity, available };
-    const alternate = engines.list(settings.customEngines).find((candidate) => candidate.id !== engineId && have?.[candidate.id] && capacityGate(candidate.id, settings).ok);
-    if (!alternate) return { engineId, engine, explicit, capacity, available };
-    this.note(`Using installed alternate ${alternate.name}; no app or ticket engine was selected`);
-    engineId = alternate.id;
-    engine = engines.find(engineId, settings.customEngines);
-    return { engineId, engine, explicit, capacity: capacityGate(engineId, settings), available: true };
+    const engineId = routed.engineId;
+    const have = this.installed ? await this.installed() : null;
+    const settings = this.getConfig().settings;
+    const engine = engines.find(engineId, settings.customEngines);
+    const available = !have || !!have[engineId];
+    const capacity = this.providerUsage.gate(engineId, settings);
+    const primary = { engineId, engine, explicit, available };
+    if (explicit || !settings.allowAlternateEngine || (available && capacity.ok && (mode !== 'draft' || engine?.canDraft))) return primary;
+    const alternate = engines.list(settings.customEngines).find((candidate) =>
+      candidate.id !== engineId && have?.[candidate.id]
+      && (!PROVIDERS.includes(engineId) || PROVIDERS.includes(candidate.id))
+      && (mode !== 'draft' || candidate.canDraft)
+      && this.providerUsage.gate(candidate.id, settings).ok);
+    return alternate ? { engineId: alternate.id, engine: alternate, available: true } : primary;
   }
 
   async setState(app, number, state, message) {
@@ -647,10 +646,10 @@ class Fixer extends EventEmitter {
       const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
       const spend = this.workSpend(prior, key, settings);
-      const capacity = capacityGate(routed.engineId, settings);
-      const cooldown = providerCooldown(this.dataDir, routed.engineId);
-      if (!spend.ok || !capacity.ok || !cooldown.ok) {
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason || cooldown.reason });
+      const resolved = await this.resolveEngine(app, issue, routed);
+      const capacity = this.providerUsage.gate(resolved.engineId, this.getConfig().settings);
+      if (!spend.ok || !capacity.ok) {
+        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason });
         continue;
       }
       const candidate = { repo: app.repo, number: issue.number, paths: pathsFromIssue(issue) };
@@ -691,22 +690,20 @@ class Fixer extends EventEmitter {
       const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
       const prior = this.ledger.ticket(app.repo, issue.number);
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
-      const resolved = await this.resolveEngine(app, issue, routed, settings);
+      const resolved = await this.resolveEngine(app, issue, routed);
       const { engineId, engine } = resolved;
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
       const live = this.getConfig().settings;
       const spend = this.workSpend(this.ledger.ticket(app.repo, issue.number), key, live, ciFailure);
-      const capacity = capacityGate(engineId, live);
-      const cooldown = providerCooldown(this.dataDir, engineId);
-      if (this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok || !cooldown.ok) {
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason || cooldown.reason });
+      const capacity = this.providerUsage.gate(engineId, live);
+      if (this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok) {
+        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason });
         return null;
       }
       if (ciRepairSha) {
         if (this.ciRepairAdmissions.has(key)) return null;
         this.ciRepairAdmissions.add(key);
-        this.remember(app.repo, issue.number, { ciRetries: (this.memory[key]?.ciRetries || 0) + 1, handledSha: ciRepairSha, ciFailure });
       }
       const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
       this.jobs.set(key, job);
@@ -720,7 +717,7 @@ class Fixer extends EventEmitter {
   async workInner(app, issue, opts, { ciFailure, settings, engineId, engine, routed, job, key }) {
     const branch = branchFor(issue.number);
     try {
-      this.remember(app.repo, issue.number, { claimed: true, branch, blockedReason: null, ...(ciFailure ? {} : { reviewRepairStatus: null }), taskClass: taskClass({ ...issue, size: labels.sizeOf(issue.labels) }), engine: engineId, attempts: (this.memory[key]?.attempts || 0) + 1 });
+      this.remember(app.repo, issue.number, { claimed: true, branch, blockedReason: null, ...(ciFailure ? {} : { reviewRepairStatus: null }), taskClass: taskClass({ ...issue, size: labels.sizeOf(issue.labels) }), engine: engineId });
 
       if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in Factory.\n\nWhat you can do: pick another engine for this ticket in Factory, then click **Run again**.`);
       if (this.installed) {
@@ -774,7 +771,7 @@ class Fixer extends EventEmitter {
       const engineOpts = {
         engineId, mode: 'fix', cwd: dir, screenshot: shot, addDirs: shot ? [path.dirname(shot)] : [],
         customEngines: settings.customEngines, issue: issue.number, repo: app.repo,
-        workDir: path.join(this.dataDir, 'runs'), onLine: (l) => this.note(l), model, effort: codexEffort, ciRepair: !!ciFailure,
+        workDir: path.join(this.dataDir, 'runs'), onLine: (l) => this.note(l), model, effort: codexEffort, ciRepair: !!ciFailure, ciRepairSha: opts.ciRepairSha, ciFailure,
       };
 
       const basePrompt = ciFailure
@@ -784,14 +781,17 @@ class Fixer extends EventEmitter {
       const tasks = ciFailure ? [null] : (plan?.tasks?.length ? plan.tasks : [null]);
       const progress = this.memory[key]?.planProgress;
       const startAt = !ciFailure && progress?.baseSha === baseSha && progress?.issueKey === plan?.issueKey ? Math.min(progress.nextTask || 0, tasks.length) : 0;
-      const remainingTasks = tasks.slice(startAt);
+      const pendingRetry = this.memory[key]?.pendingLocalRetry;
+      const resumeRetry = pendingRetry?.ticket === ticketFingerprint(issue) && pendingRetry.baseSha === baseSha;
+      if (resumeRetry && !(await this.git(['status', '--porcelain'], dir))) throw new UserFacing('Factory could not find the saved work for the pending local repair.');
+      const remainingTasks = resumeRetry ? [] : tasks.slice(startAt);
       const usedOutput = this.ledger.ticket(app.repo, issue.number).totals?.outputTokens || 0;
       const remainingBudget = Math.max(0, Number(this.limitsFor(key, settings).ticketOutputBudget || 20000) - Number(usedOutput));
       const remainingAttempts = Math.max(0, this.limitsFor(key, settings).ticketAttemptLimit - this.ledger.ticket(app.repo, issue.number).paidAttempts);
       const requiredReviewCalls = settings.requireDiffReview && engine.canDraft ? 1 : 0;
       const combined = remainingTasks.length > 1 && (remainingBudget < remainingTasks.length * 5000 || remainingAttempts < remainingTasks.length + requiredReviewCalls);
       const runs = combined ? [[{ id: 'combined', paths: remainingTasks.flatMap((t) => t.paths), acceptance: remainingTasks.flatMap((t) => t.acceptance) }]] : remainingTasks.map((task) => [task]);
-      let res; let summary = ''; let activePrompt = basePrompt;
+      let res; let summary = ''; let activePrompt = basePrompt || fixPrompt({ issue, screenshot: shotRef, checks, brief });
       for (const [planTask] of runs) {
         const prompt = basePrompt || fixPrompt({ issue, screenshot: shotRef, checks, brief, planTask });
         activePrompt = prompt;
@@ -812,6 +812,7 @@ class Fixer extends EventEmitter {
         checkResult = await this.runChecks(checks, dir);
         if (!checkResult.ok) {
           this.step(`Checks failed, asking ${engine.name} to fix them`);
+          this.remember(app.repo, issue.number, { pendingLocalRetry: { ticket: ticketFingerprint(issue), baseSha } });
           res = await this.runTrackedEngine(app, issue, { ...engineOpts, repairOf: 'local-check-failure' }, `${activePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`, 'retry');
           if (res.ok) summary = res.text;
           this.step('Running checks again');
@@ -820,6 +821,7 @@ class Fixer extends EventEmitter {
         }
       }
 
+      this.remember(app.repo, issue.number, { pendingLocalRetry: null });
       this.step('Committing and pushing');
       await this.git(['add', '-A'], dir);
       const subject = ciFailure ? `Fix failing checks for #${issue.number}` : `Fix #${issue.number}: ${issue.title}`;
@@ -830,7 +832,7 @@ class Fixer extends EventEmitter {
       // rely on the pre-stage working-tree diff for a safety decision.
       const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
       const review = reviewInput(await this.git(['diff', '--no-ext-diff', '--unified=3', `${mergeBase}..HEAD`], dir));
-      this.remember(app.repo, issue.number, { changedFiles, checkpointHead: pushedHead, reviewedSha: null, reviewVerdict: null, reviewMinors: [], reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
+      this.remember(app.repo, issue.number, { changedFiles, checkpointHead: pushedHead, checkpointTicket: ticketFingerprint(issue), reviewedSha: null, reviewVerdict: null, reviewMinors: [], reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
       // Do not overwrite a newer remote branch. A non-fast-forward is kept
       // locally for reconciliation instead of force-pushing stale work.
       await this.git(['push', '--quiet', '-u', 'origin', branch], dir);
@@ -846,17 +848,23 @@ class Fixer extends EventEmitter {
       const gate = reviewGate({ changedFiles, head: pushedHead, reviewedHead: null, incomplete: !review.complete });
       if (settings.requireDiffReview && gate.required && review.complete && engine.canDraft) {
         this.step(`${engine.name} is reviewing the diff`);
-        const reviewed = await this.runTrackedEngine(app, issue, { ...engineOpts, mode: 'draft', model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', pushedHead);
-        this.remember(app.repo, issue.number, reviewResult(reviewed, pushedHead));
+        try {
+          const reviewed = await this.runTrackedEngine(app, issue, { ...engineOpts, mode: 'draft', model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', pushedHead);
+          this.remember(app.repo, issue.number, reviewResult(reviewed, pushedHead));
+        } catch (err) {
+          if (!ciFailure || !(err instanceof ProviderCooldown)) throw err;
+          this.remember(app.repo, issue.number, { reviewRepairStatus: 'review-pending', blockedReason: err.message });
+        }
       }
 
       if (ciFailure) {
         // This error was repaired and pushed. It must not hijack a later,
         // unrelated manual retry of the same ticket.
         this.remember(app.repo, issue.number, { ciFailure: null });
-        await this.setState(app, issue.number, 'prOpen', `Factory pushed a fix for the failed checks to PR #${opts.prNumber}. GitHub is running the checks again.`);
-        this.note(`Pushed a fix for the failed checks on PR #${opts.prNumber}`);
-        return { number: opts.prNumber };
+        const prNumber = opts.prNumber || this.memory[key].pr;
+        await this.setState(app, issue.number, 'prOpen', `Factory pushed a fix for the failed checks to PR #${prNumber}. GitHub is running the checks again.`);
+        this.note(`Pushed a fix for the failed checks on PR #${prNumber}`);
+        return { number: prNumber };
       }
 
       this.step('Opening a pull request');
@@ -868,11 +876,16 @@ class Fixer extends EventEmitter {
       return pr;
     } catch (err) {
       if (err instanceof ProviderCooldown) {
+        if (err instanceof ProviderDeferred) {
+          this.remember(app.repo, issue.number, { claimed: false, blockedReason: err.message });
+          try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
+          return null;
+        }
         const msg = 'Engine capacity was exhausted; Factory requeued this ticket after the provider cooldown.';
         this.lastError = msg;
         this.note(msg);
         this.remember(app.repo, issue.number, { claimed: false, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });
-        try { await this.setState(app, issue.number, 'approved'); } catch {}
+        try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
         return null;
       }
       const msg = err instanceof UserFacing
@@ -896,7 +909,8 @@ class Fixer extends EventEmitter {
   async resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key }) {
     const memory = this.memory[key] || {};
     const session = memory.workerSession;
-    const unchangedTicket = session && session.repo === app.repo && session.issue === issue.number && session.ticket === ticketFingerprint(issue);
+    const unchangedTicket = memory.checkpointTicket === ticketFingerprint(issue)
+      || (session && session.repo === app.repo && session.issue === issue.number && session.ticket === ticketFingerprint(issue));
     if (!unchangedTicket || memory.pr || memory.ciFailure) throw new UserFacing('Factory found a checkpoint that cannot be safely resumed because its ticket, PR, or repair state changed. No implementation was regenerated.');
     const [localHead, remoteHead, currentBranch, dirty] = await Promise.all([
       this.git(['rev-parse', 'HEAD'], dir),
@@ -936,15 +950,35 @@ class Fixer extends EventEmitter {
   }
 
   async runTrackedEngine(app, issue, engineOpts, prompt, stage, head) {
-    if (this.getConfig().settings.fixerPaused) throw new UserFacing('Factory is paused; it did not start a paid engine job.');
+    await this.providerUsage.refresh(engineOpts.cwd);
+    const preferred = engineOpts.engineId;
+    let settings = this.getConfig().settings;
+    if (!this.providerUsage.gate(preferred, settings).ok && settings.allowAlternateEngine && !app.engine && !labels.engineOf(issue.labels)) {
+      const alternate = await this.resolveEngine(app, issue, { engineId: preferred }, engineOpts.mode);
+      settings = this.getConfig().settings;
+      if (settings.allowAlternateEngine && alternate.engineId !== preferred) {
+        // Model names and continuation sessions are provider-specific.
+        engineOpts = { ...engineOpts, engineId: alternate.engineId, model: null, effort: null, sessionId: null };
+      }
+    }
+    if (settings.fixerPaused) throw new ProviderDeferred('Factory is paused; it did not start a paid engine job.');
     const history = this.ledger.ticket(app.repo, issue.number);
     const key = `${app.repo}#${issue.number}`;
     const mem = this.memory[key] || {};
     const limits = this.limitsFor(key);
     const spend = stage === 'review' ? this.reviewSpend(history, limits, mem, head) : spendGate(history, limits);
-    const capacity = capacityGate(engineOpts.engineId, this.getConfig().settings);
-    const cooldown = providerCooldown(this.dataDir, engineOpts.engineId);
-    if (!spend.ok || !capacity.ok || !cooldown.ok) throw new UserFacing(spend.reason || capacity.reason || cooldown.reason);
+    if (!spend.ok) throw new UserFacing(spend.reason);
+    const admission = this.providerUsage.admit(engineOpts.engineId, settings);
+    if (!admission.ok) throw new ProviderDeferred(admission.reason);
+    try {
+      if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`);
+      return await this.invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key });
+    } finally {
+      admission.release();
+    }
+  }
+
+  async invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key }) {
     const context = { ticket: ticketFingerprint(issue), engine: engineOpts.engineId };
     // A changed ticket or engine is a meaningful new attempt. Do not make a
     // historical fingerprint (or session) poison it.
@@ -967,12 +1001,20 @@ class Fixer extends EventEmitter {
       : engineOpts.ciRepair
       ? `Continue the existing ticket. Fix this CI failure only; keep the existing issue change:\n\n${ciDetail}`
       : stage === 'retry' ? `Continue the existing ticket. Fix this latest check failure only:\n\n${prompt.slice(prompt.lastIndexOf('Your attempt is in the working tree'))}` : 'Continue the existing Factory ticket in this workspace. Inspect the current work and finish the requested change; do not restart or repeat the original plan.') : prompt;
+    if (implementationTurn) this.remember(app.repo, issue.number, { engine: engineOpts.engineId });
+    if (engineOpts.ciRepairSha && stage === 'fix') {
+      this.remember(app.repo, issue.number, { ciRetries: (mem.ciRetries || 0) + 1, handledSha: engineOpts.ciRepairSha, ciFailure: engineOpts.ciFailure });
+    }
     // Reserve before calling the provider so a crash cannot grant another review.
     if (spend.extra) this.remember(app.repo, issue.number, { extraReviewHeads: [...(mem.extraReviewHeads || []), head] });
     const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId });
+    this.providerUsage.observe(engineOpts.engineId, res.quotaWindows);
     const error = res.stderr || res.error || res.text;
     const recorded = this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(error), durationMs: res.durationMs });
     if (recorded.reason === 'rate-limited') {
+      if (engineOpts.ciRepairSha && stage === 'fix' && !this.ledger.ticket(app.repo, issue.number).paidRuns.includes(recorded)) {
+        this.remember(app.repo, issue.number, { ciRetries: mem.ciRetries || 0, handledSha: mem.handledSha, ciFailure: mem.ciFailure });
+      }
       if (spend.extra && !this.ledger.ticket(app.repo, issue.number).paidRuns.includes(recorded)) {
         this.remember(app.repo, issue.number, { extraReviewHeads: this.memory[key].extraReviewHeads.filter((sha) => sha !== head) });
       }
@@ -1256,24 +1298,23 @@ class Fixer extends EventEmitter {
     const branch = mem.branch || branchFor(issue.number);
     const session = mem.workerSession;
     const exactTicket = session && session.repo === app.repo && session.issue === issue.number && session.ticket === ticketFingerprint(issue);
-    if ((!exactTicket && !requested) || !mem.checkpointHead || mem.checkpointHead !== pr.head?.sha || (pr.head?.ref && pr.head.ref !== branch)) {
+    if ((!exactTicket && !requested && !(reviewOnly && mem.checkpointTicket === ticketFingerprint(issue))) || !mem.checkpointHead || mem.checkpointHead !== pr.head?.sha || (pr.head?.ref && pr.head.ref !== branch)) {
       return manual('The PR or ticket changed after Factory reviewed it; repair the review findings manually');
     }
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
     const settings = this.getConfig().settings;
     const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: this.ledger.ticket(app.repo, issue.number).paidAttempts, history: this.ledger });
-    const resolved = await this.resolveEngine(app, issue, routed, settings);
+    const resolved = await this.resolveEngine(app, issue, routed, 'draft');
     // resolveEngine can await, so read every gate again before starting.
     if (busy()) return false;
     const live = this.getConfig().settings;
     const history = this.ledger.ticket(app.repo, issue.number);
     const limits = this.limitsFor(key, live);
     const spend = reviewOnly ? this.reviewSpend(history, limits, mem, pr.head.sha) : spendGate(history, limits);
-    const capacity = capacityGate(resolved.engineId, live);
-    const cooldown = providerCooldown(this.dataDir, resolved.engineId);
+    const capacity = this.providerUsage.gate(resolved.engineId, live);
     const limit = limits.ticketAttemptLimit;
-    const ready = resolved.available && resolved.engine?.canDraft && (requested || session.engine === resolved.engineId);
-    const reason = spend.reason || capacity.reason || cooldown.reason
+    const ready = resolved.available && resolved.engine?.canDraft && (reviewOnly || requested || session.engine === resolved.engineId || (!resolved.explicit && live.allowAlternateEngine));
+    const reason = spend.reason || capacity.reason
       || (!reviewOnly && history.paidAttempts + 2 > limit ? `Repairing the review findings needs 2 more paid calls, over the limit of ${limit}` : null)
       || (ready ? null : 'Waiting for the engine that wrote this change before repairing the review findings');
     if (reason) {
@@ -1402,6 +1443,10 @@ class Fixer extends EventEmitter {
     let dir;
     try {
       if (this.getConfig().settings.fixerPaused) return 'paused';
+      const resolved = await this.resolveEngine(app, issue, { engineId: this.engineFor(app, issue) }, 'draft');
+      const { engineId, engine } = resolved;
+      const capacity = this.providerUsage.gate(engineId, this.getConfig().settings);
+      if (!capacity.ok) throw new ProviderDeferred(capacity.reason);
       dir = await this.prepareWorkspace(app, branch, { fromBranch: branch });
       // Accept remote ticket updates only when this owned clone is clean; an
       // interrupted local edit is evidence to preserve, never to overwrite.
@@ -1439,8 +1484,6 @@ class Fixer extends EventEmitter {
       const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
       const reviewData = reviewInput(await this.git(['diff', '--no-ext-diff', '--unified=3', `${mergeBase}..HEAD`], dir));
       if (!reviewData.complete) throw new UserFacing(`Factory reconciled PR #${prNumber}, but its full diff is binary or too large for a complete automated review. The reconciled work is preserved at ${dir}; review it manually.`);
-      const engineId = this.engineFor(app, issue);
-      const engine = engines.find(engineId, this.getConfig().settings.customEngines);
       if (!engine?.canDraft) throw new UserFacing(`Factory reconciled PR #${prNumber}, but no read-only review engine is available. The reconciled work is preserved at ${dir}; review it and push normally.`);
       if (this.installed && !(await this.installed())[engineId]) throw new UserFacing(`Factory reconciled PR #${prNumber}, but ${engine.name} is unavailable for the required fresh review. The reconciled work is preserved at ${dir}; review it and push normally.`);
       const review = await this.runTrackedEngine(app, issue, {
@@ -1463,6 +1506,10 @@ class Fixer extends EventEmitter {
       await this.setState(app, issue.number, 'prOpen', `Factory merged the latest ${base} into PR #${prNumber}, ran its local checks, and completed a fresh review. GitHub is checking the reconciled branch.`);
       return 'reconciled';
     } catch (err) {
+      if (err instanceof ProviderCooldown) {
+        this.remember(app.repo, issue.number, { blockedReason: err.message });
+        return 'waiting';
+      }
       const reason = `Factory stopped while reconciling PR #${prNumber}: ${err.message}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
       this.remember(app.repo, issue.number, { handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null });
       await this.setState(app, issue.number, 'needsHelp', reason);
@@ -1510,6 +1557,7 @@ class Fixer extends EventEmitter {
     this.choosing = true;
     const started = [];
     try {
+      await this.providerUsage.refresh();
       await this.mergeTick();
       if (!this.getConfig().settings.fixerPaused) {
         const cooled = (candidate) => (this.memory[`${candidate.app.repo}#${candidate.issue.number}`]?.cooldownUntil || 0) <= Date.now();
@@ -1551,7 +1599,7 @@ class Fixer extends EventEmitter {
       const cooldown = providerCooldown(this.dataDir, engine.id);
       if (!cooldown.ok) cooldowns[engine.id] = cooldown.until;
     }
-    return { fixer: { cooldowns, current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
+    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
   }
 }
 
