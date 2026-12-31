@@ -104,7 +104,18 @@ export interface CiStatus {
   blocked?: Pick<Memory, 'blockedReason' | 'blockedEngine' | 'blockedResetAt'>;
 }
 
+export interface TimelineStage {
+  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
+  local?: boolean;
+  detail: string;
+  startedAt: number;
+  progressAt: number | null;
+  endedAt: number | null;
+  interrupted?: boolean;
+}
+
 export interface Memory {
+  timeline?: TimelineStage[];
   cancelRequested?: boolean;
   cancelError?: string | null;
   cancelled?: boolean;
@@ -113,6 +124,7 @@ export interface Memory {
   blockedEngine?: string | null;
   blockedResetAt?: number | null;
   pr?: number;
+  prOpenedAt?: number;
   ciWait?: { head: string; since: number } | null;
   followUp?: { issue?: number; commentOnly?: string } | null;
   checkpointHead?: string;

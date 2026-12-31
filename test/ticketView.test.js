@@ -356,3 +356,40 @@ test('cancellation shows progress, a safe retry, and closed history after refres
   assert.equal(refreshed.group, 'done');
   assert.equal(refreshed.status, 'Cancelled');
 });
+
+test('timeline flags only live local inactivity and freezes ended stages', async () => {
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const start = Date.parse('2026-01-01T00:00:00Z');
+  const now = start + 600_000;
+  const stage = { startedAt: start, progressAt: start, endedAt: null };
+  const memory = { timeline: [
+    { ...stage, stage: 'queued' },
+    { ...stage, stage: 'ci', detail: 'Waiting for GitHub checks to start' },
+    { ...stage, stage: 'local-checks', local: true },
+  ] };
+  assert.deepEqual(timelineRows(memory, true, now).map((row) => row.quiet), [false, false, true]);
+  assert.ok(timelineRows(memory, false, now).every((row) => !row.quiet));
+  const check = memory.timeline.at(-1);
+  check.progressAt = now - 1000;
+  assert.equal(timelineRows(memory, true, now).at(-1).quiet, false);
+
+  check.endedAt = now;
+  memory.timeline.push({ stage: 'completed', startedAt: now, progressAt: now, endedAt: now });
+  assert.equal(timelineRows(memory, false, now + 600_000).at(-2).elapsed, 600_000);
+  assert.equal(timelineRows(memory, false, now + 600_000).at(-1).elapsed, 0);
+});
+
+test('timeline includes a legacy PR milestone even when its opening time is unknown', async () => {
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const now = Date.parse('2026-02-01T00:00:00Z');
+  const ci = { stage: 'ci', startedAt: now - 3600_000, progressAt: now, endedAt: now };
+  const memory = { pr: 12, mergedAt: now, timeline: [ci] };
+  const rows = timelineRows(memory, false, now);
+  assert.deepEqual(rows.map(({ stage }) => stage), ['pr', 'ci', 'completed']);
+  assert.equal(rows[0].detail, 'PR #12 opened');
+  assert.equal(rows[0].startedAt, null);
+  assert.equal(rows[0].elapsed, null);
+
+  const pr = { stage: 'pr', startedAt: now - 7200_000, progressAt: now - 7200_000, endedAt: now - 7200_000 };
+  assert.deepEqual(timelineRows({ ...memory, timeline: [pr, ci] }, false, now).map(({ stage }) => stage), ['pr', 'ci', 'completed']);
+});
