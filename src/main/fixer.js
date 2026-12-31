@@ -16,6 +16,7 @@ const { ProviderUsage, PROVIDERS } = require('./providerUsage');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
+const JOB_WAIT_STAGES = new Set(['pr-opening', 'pushing']);
 
 function detectChecks(pkg) {
   const scripts = (pkg && pkg.scripts) || {};
@@ -250,7 +251,7 @@ class Fixer extends EventEmitter {
       const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       for (const mem of Object.values(memory)) {
         for (const stage of mem.timeline || []) {
-          if ((stage.local || stage.stage === 'pr-opening') && stage.endedAt == null) {
+          if ((stage.local || JOB_WAIT_STAGES.has(stage.stage)) && stage.endedAt == null) {
             stage.endedAt = stage.progressAt;
             stage.interrupted = true;
           }
@@ -349,7 +350,7 @@ class Fixer extends EventEmitter {
     if (job) {
       Object.assign(job, { step: s, phase });
       const key = `${job.repo}#${job.number}`;
-      const local = stage !== 'pr-opening';
+      const local = !JOB_WAIT_STAGES.has(stage);
       if (!local) this.finishStage(key, 'local');
       this.recordStage(key, stage || job.workStage, s, { local });
     }
@@ -587,12 +588,21 @@ class Fixer extends EventEmitter {
 
   async git(args, cwd) {
     const job = this.als.getStore();
-    if (job && args[0] === 'push') await this.openIssue(job.repo, job.number);
-    const signal = this.workerSignal();
-    const r = await this.exec(args, { cwd, signal, timeoutMs: 10 * 60 * 1000 });
-    signal?.throwIfAborted();
-    if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-    return r.stdout.trim();
+    const push = job && args[0] === 'push';
+    if (push) this.step('Pushing changes to GitHub', null, 'pushing');
+    try {
+      if (push) await this.openIssue(job.repo, job.number);
+      const signal = this.workerSignal();
+      const r = await this.exec(args, { cwd, signal, timeoutMs: 10 * 60 * 1000 });
+      signal?.throwIfAborted();
+      if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+      return r.stdout.trim();
+    } finally {
+      if (push) {
+        this.finishStage(`${job.repo}#${job.number}`, 'pushing');
+        this.emit('change');
+      }
+    }
   }
 
   async prepareWorkspace(app, branch, { fromBranch = null, slot = 0 } = {}) {
@@ -692,8 +702,16 @@ class Fixer extends EventEmitter {
     return plan;
   }
 
+  rememberPrOpenedAt(repo, number, pr) {
+    const mem = this.memory[`${repo}#${number}`];
+    if (!mem?.pr || mem.prOpenedAt != null || mem.timeline?.some(({ stage }) => stage === 'pr')) return;
+    const prOpenedAt = Date.parse(pr.created_at);
+    if (Number.isFinite(prOpenedAt)) this.remember(repo, number, { prOpenedAt });
+  }
+
   async recordMerged(app, issue, pr, mem = this.memory[`${app.repo}#${issue.number}`] || {}) {
     if (mem.outcomeRecorded) return false;
+    this.rememberPrOpenedAt(app.repo, issue.number, pr);
     const changedFiles = mem.changedFiles || [];
     const kind = mem.taskClass || taskClass({ ...issue, size: labels.sizeOf(issue.labels) });
     const retries = this.ledger.ticket(app.repo, issue.number).retries;
@@ -1050,7 +1068,7 @@ class Fixer extends EventEmitter {
       }
 
       this.remember(app.repo, issue.number, { pendingLocalRetry: null });
-      this.step('Committing and pushing', null, ciFailure ? 'repair' : 'publishing');
+      this.step('Committing changes', null, ciFailure ? 'repair' : 'publishing');
       await this.git(['add', '-A'], dir);
       const subject = ciFailure ? `Fix failing checks for #${issue.number}` : `Fix #${issue.number}: ${issue.title}`;
       await this.git(['commit', '--quiet', '-m', `${subject}\n\nMade by ${engine.name} via Factory.`], dir);
@@ -1425,6 +1443,7 @@ class Fixer extends EventEmitter {
       if (await this.recordMerged(app, issue, pr, mem)) this.emit('merged', { app, issue, prNumber, manual: true });
       return 'merged';
     }
+    this.rememberPrOpenedAt(app.repo, issue.number, pr);
     if (pr.state !== 'open' || issue.state === 'closed' || this.cancellationRequested(key)) {
       this.finishStage(key, 'ci');
       if (mem.ciWait) this.remember(app.repo, issue.number, { ciWait: null });
@@ -1647,7 +1666,7 @@ class Fixer extends EventEmitter {
           const checked = await this.runChecks(checks, dir);
           if (!checked.ok) return manual(`The review repair fails ${checked.command}, so it was not pushed`);
         }
-        this.step('Committing and pushing');
+        this.step('Committing changes');
         await this.git(['add', '-A'], dir);
         await this.git(['commit', '--quiet', '-m', `Address review findings for #${issue.number}\n\nMade by ${engine.name} via Factory.`], dir);
         await this.git(['push', '--quiet', 'origin', branch], dir);

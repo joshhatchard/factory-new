@@ -153,6 +153,18 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
     engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue'); return { ok: true, text: 'Done.\nPR_TITLE: Make the header blue\nSUMMARY:\n- Made it blue.\n- Kept contrast' }; },
   });
   const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const exec = fixer.exec;
+  fixer.exec = (args, opts) => {
+    if (['commit', 'push'].includes(args[0])) {
+      const mem = fixer.state().fixer.memory['josh/app#7'];
+      const stage = mem.timeline.at(-1);
+      const rows = timelineRows(mem, true, stage.startedAt + 6 * 60_000);
+      assert.equal(stage.stage, args[0] === 'commit' ? 'publishing' : 'pushing');
+      assert.equal(rows.at(-1).quiet, args[0] === 'commit');
+      assert.ok(rows.slice(0, -1).every(({ quiet }) => !quiet));
+    }
+    return exec(args, opts);
+  };
   const createPull = gh.createPull;
   gh.createPull = (...args) => {
     const { jobs, memory } = fixer.state().fixer;
@@ -182,7 +194,7 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
   assert.equal(fixer.memory['josh/app#7'].pr, 101);
   assert.equal(fixer.current, null);
   const timeline = fixer.memory['josh/app#7'].timeline;
-  assert.deepEqual(timeline.map(({ stage }) => stage), ['queued', 'coding', 'local-checks', 'publishing', 'pr-opening', 'pr']);
+  assert.deepEqual(timeline.map(({ stage }) => stage), ['queued', 'coding', 'local-checks', 'publishing', 'pushing', 'pr-opening', 'pr']);
   assert.equal(timeline[2].detail, 'Check 1 of 1 passed');
   assert.ok(timeline.every(({ startedAt, progressAt, endedAt }) => startedAt <= progressAt && progressAt <= endedAt));
 });
@@ -451,14 +463,21 @@ test('pause prevents an in-flight review from reaching merge', async () => {
 test('a settled PR is recorded and emitted once without repeated lookup', async () => {
   const s = setup();
   s.issues[7].labels = [{ name: 'factory' }, { name: 'factory:pr-open' }];
-  s.fixer.remember('josh/app', 7, { pr: 5, changedFiles: ['new-file.js'] });
-  s.gh.pulls[5] = { number: 5, state: 'closed', merged: true, merge_commit_sha: 'actual-merge', head: { sha: 'head-1' } };
+  const key = 'josh/app#7';
+  const opened = '2026-01-01T00:00:00Z';
+  s.fixer.memory[key] = { pr: 5, changedFiles: ['new-file.js'] };
+  s.gh.pulls[5] = { number: 5, state: 'closed', merged: true, merge_commit_sha: 'actual-merge', head: { sha: 'head-1' }, created_at: opened };
   let emitted = 0;
   s.fixer.on('merged', () => { emitted++; });
   await s.fixer.mergeTick();
   await s.fixer.mergeTick();
   assert.equal(emitted, 1);
-  assert.equal(s.fixer.memory['josh/app#7'].mergeSha, 'actual-merge');
+  assert.equal(s.fixer.memory[key].mergeSha, 'actual-merge');
+  const restarted = new Fixer({ getConfig: () => s.cfg, gh: s.gh, dataDir: s.fixer.dataDir });
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const rows = timelineRows(restarted.memory[key], false, Date.now());
+  assert.deepEqual(rows.map(({ stage }) => stage), ['pr', 'completed']);
+  assert.equal(rows[0].startedAt, Date.parse(opened));
 });
 
 test('a conflicting PR merges latest main in its owned branch, checks and freshly reviews it', async () => {
@@ -536,7 +555,10 @@ test('reviewer concerns go back to the worker, get a fresh review, then merge th
   await s.tick();
   assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
   assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
-  assert.deepEqual(s.mem().timeline.filter(({ stage }) => ['review', 'repair'].includes(stage)).map(({ stage }) => stage), ['review', 'repair', 'review']);
+  const stages = s.mem().timeline.map(({ stage }) => stage);
+  assert.deepEqual(stages.filter((stage) => ['review', 'repair', 'pushing'].includes(stage)),
+    ['pushing', 'review', 'repair', 'pushing', 'repair', 'review']);
+  assert.equal(s.mem().timeline.filter(({ stage }) => stage === 'repair')[0].detail, 'Committing changes');
 });
 
 test('a repaired PR is not merged when auto-merge is off', async () => {

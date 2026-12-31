@@ -105,7 +105,7 @@ export interface CiStatus {
 }
 
 export interface TimelineStage {
-  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
+  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
   local?: boolean;
   detail: string;
   startedAt: number;
@@ -124,6 +124,7 @@ export interface Memory {
   blockedEngine?: string | null;
   blockedResetAt?: number | null;
   pr?: number;
+  prOpenedAt?: number;
   ciWait?: { head: string; since: number } | null;
   followUp?: { issue?: number; commentOnly?: string } | null;
   checkpointHead?: string;

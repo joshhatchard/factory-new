@@ -378,3 +378,18 @@ test('timeline flags only live local inactivity and freezes ended stages', async
   assert.equal(timelineRows(memory, false, now + 600_000).at(-2).elapsed, 600_000);
   assert.equal(timelineRows(memory, false, now + 600_000).at(-1).elapsed, 0);
 });
+
+test('timeline includes a legacy PR milestone even when its opening time is unknown', async () => {
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const now = Date.parse('2026-02-01T00:00:00Z');
+  const ci = { stage: 'ci', startedAt: now - 3600_000, progressAt: now, endedAt: now };
+  const memory = { pr: 12, mergedAt: now, timeline: [ci] };
+  const rows = timelineRows(memory, false, now);
+  assert.deepEqual(rows.map(({ stage }) => stage), ['pr', 'ci', 'completed']);
+  assert.equal(rows[0].detail, 'PR #12 opened');
+  assert.equal(rows[0].startedAt, null);
+  assert.equal(rows[0].elapsed, null);
+
+  const pr = { stage: 'pr', startedAt: now - 7200_000, progressAt: now - 7200_000, endedAt: now - 7200_000 };
+  assert.deepEqual(timelineRows({ ...memory, timeline: [pr, ci] }, false, now).map(({ stage }) => stage), ['pr', 'ci', 'completed']);
+});

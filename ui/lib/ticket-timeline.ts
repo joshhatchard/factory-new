@@ -9,7 +9,7 @@ export function timelineRows(memory: Memory | undefined, workerLive: boolean, no
   const completed: TimelineStage[] = mergedAt && !stages.some(({ stage }) => stage === 'completed')
     ? [{ stage: 'completed', detail: 'Pull request merged', startedAt: mergedAt, progressAt: mergedAt, endedAt: mergedAt }]
     : [];
-  return [...stages, ...completed].map((stage) => {
+  const rows = [...stages, ...completed].map((stage) => {
     const live = stage.endedAt == null && (!stage.local || workerLive);
     return {
       ...stage,
@@ -17,4 +17,17 @@ export function timelineRows(memory: Memory | undefined, workerLive: boolean, no
       quiet: live && !!stage.local && now - stage.progressAt >= QUIET_MS,
     };
   });
+  if (!memory?.pr || stages.some(({ stage }) => stage === 'pr')) return rows;
+
+  const at = memory.prOpenedAt ?? null;
+  return [{
+    stage: 'pr' as const,
+    detail: `PR #${memory.pr} opened`,
+    startedAt: at,
+    progressAt: at,
+    endedAt: at,
+    elapsed: at == null ? null : 0,
+    quiet: false,
+    interrupted: false,
+  }, ...rows];
 }
