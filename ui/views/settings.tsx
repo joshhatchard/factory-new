@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Automation } from '@/components/settings/automation';
 import { EngineSettings } from '@/components/settings/engines';
 import { FeedbackSettings } from '@/components/settings/feedback';
@@ -9,10 +9,11 @@ import { Button } from '@/components/ui/button';
 import type { Engine, FactoryState } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
-export function SettingsView({ state, engines, onCheckEngines }: {
+export function SettingsView({ state, engines, onCheckEngines, usageLimitsRequest }: {
   state: FactoryState;
   engines: Engine[];
   onCheckEngines: () => Promise<unknown>;
+  usageLimitsRequest: number;
 }) {
   const { settings } = state;
   const sections: { id: string; title: string; body: ReactNode }[] = [
@@ -26,6 +27,13 @@ export function SettingsView({ state, engines, onCheckEngines }: {
   const [current, setCurrent] = useState(sections[0].id);
   const scroller = useRef<HTMLDivElement>(null);
   const refs = useRef<Record<string, HTMLElement | null>>({});
+
+  useLayoutEffect(() => {
+    if (!usageLimitsRequest) return;
+    refs.current.limits?.focus({ preventScroll: true });
+    refs.current.limits?.scrollIntoView({ block: 'start' });
+    setCurrent('limits');
+  }, [usageLimitsRequest]);
 
   const follow = () => {
     const box = scroller.current!;
@@ -54,7 +62,8 @@ export function SettingsView({ state, engines, onCheckEngines }: {
         <div ref={scroller} onScroll={follow} className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
           <div className="flex max-w-2xl flex-col px-5 pb-10">
             {sections.map((s) => (
-              <section key={s.id} ref={(el) => { refs.current[s.id] = el; }} aria-label={s.title} className="flex flex-col border-b py-4 last:border-b-0">
+              <section key={s.id} ref={(el) => { refs.current[s.id] = el; }} aria-label={s.title} tabIndex={s.id === 'limits' ? -1 : undefined}
+                className="flex flex-col border-b py-4 last:border-b-0">
                 <h2 className="pb-1 text-lg font-semibold">{s.title}</h2>
                 {s.body}
               </section>

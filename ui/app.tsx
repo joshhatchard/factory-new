@@ -18,9 +18,11 @@ function tabFrom(name: string): Tab {
 export function App() {
   const state = useFactoryState();
   const [engines, checkEngines] = useEngines(state?.settings.customEngines);
-  const [tab, setTab] = useState<Tab>(() => tabFrom(location.hash));
+  const [{ tab, usageLimitsRequest }, setNavigation] = useState(() => ({ tab: tabFrom(location.hash), usageLimitsRequest: 0 }));
   const [picked, setPicked] = useState<string | null>(null);
-  useEffect(() => factory().on<string>('tab', (name) => setTab(tabFrom(name))), []);
+  useEffect(() => factory().on<string>('tab', (name) => setNavigation({ tab: tabFrom(name), usageLimitsRequest: 0 })), []);
+  const setTab = (next: Tab) => setNavigation({ tab: next, usageLimitsRequest: 0 });
+  const openUsageLimits = () => setNavigation((current) => ({ tab: 'settings', usageLimitsRequest: current.usageLimitsRequest + 1 }));
 
   if (!state) return null;
   const app = state.apps.find((a) => a.id === picked) || state.apps.find((a) => a.id === state.selectedAppId) || state.apps[0];
@@ -35,9 +37,9 @@ export function App() {
   return (
     <TooltipProvider>
       <div className="flex h-screen overflow-hidden select-none">
-        <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={addApp} onTab={setTab} />
+        <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={addApp} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
         <main className="flex min-w-0 flex-1">
-          {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} />}
+          {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} usageLimitsRequest={usageLimitsRequest} />}
           {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} />}
           {/* Stays mounted so scroll, selection and typed text survive a visit elsewhere. */}
           {app && (
