@@ -46,7 +46,7 @@ function setup({ engine, checkCommand = '', autoMerge = false } = {}) {
     // "gh repo clone" -> clone the local bare remote instead of GitHub
     ghCli: async (args) => runFile('git', ['clone', '-q', repos.remote, args[3]]),
     exec: (args, opts) => runFile('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], opts),
-    shell: async (cmd, opts) => (cmd.startsWith('npm install') ? { code: 0, stdout: '', stderr: '' } : require('../src/main/shell').run(cmd, opts)),
+    shell: async (cmd, opts) => (cmd.startsWith('npm install') ? { code: 0, stdout: '', stderr: '' } : require('../src/main/shell').run(cmd === 'npm test' ? 'env -u NODE_TEST_CONTEXT npm test' : cmd, opts)),
     runEngineFn: async (o) => { engineRuns.push(o); return engine ? engine(o) : { ok: true, text: 'done' }; },
     installed: async () => ({ claude: true }),
   });
@@ -733,6 +733,9 @@ async function prWithConcerns(on, opts = {}) {
     if (/BEGIN UNTRUSTED REVIEW FINDINGS/.test(o.prompt)) { calls.repair++; return on.repair(o, calls); }
     calls.fix++;
     fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue');
+    fs.writeFileSync(path.join(o.cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node --test test/*.test.js' } }));
+    fs.mkdirSync(path.join(o.cwd, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(o.cwd, 'test/base.test.js'), "require('node:test')('base', () => {});\n");
     return { ok: true, text: 'done', usage: { sessionId: 'worker-session' } };
   } });
   s.cfg.settings.requireDiffReview = true;
@@ -749,7 +752,14 @@ async function prWithConcerns(on, opts = {}) {
   return { ...s, calls, head, mem, tick, merges, cwd };
 }
 const findings = (...items) => ({ ok: true, text: `REVIEW: findings\n${JSON.stringify(items)}` });
-const repairFile = (o) => { fs.writeFileSync(path.join(o.cwd, 'repair.txt'), 'fixed'); return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } }; };
+const repairFile = (o, calls) => {
+  const round = calls?.repair || 1;
+  const file = round === 1 ? 'repair.txt' : 'second.txt';
+  fs.writeFileSync(path.join(o.cwd, file), 'fixed');
+  fs.writeFileSync(path.join(o.cwd, `test/repair-${round}.test.js`),
+    `require('node:test')('Factory regression 1: repair ${round}', () => require('node:assert/strict').equal(require('node:fs').readFileSync('${file}', 'utf8'), 'fixed'));\n`);
+  return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } };
+};
 const clean = () => ({ ok: true, text: 'REVIEW: clean' });
 const limited = { ok: false, stderr: "You've hit your usage limit" };
 
@@ -768,9 +778,10 @@ test('reviewer concerns go back to the worker, get a fresh review, then merge th
   assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
   assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
   const stages = s.mem().timeline.map(({ stage }) => stage);
-  assert.deepEqual(stages.filter((stage) => ['review', 'repair', 'pushing'].includes(stage)),
-    ['pushing', 'review', 'repair', 'pushing', 'repair', 'review']);
-  assert.equal(s.mem().timeline.filter(({ stage }) => stage === 'repair')[0].detail, 'Committing changes');
+  const reviewPath = stages.slice(stages.indexOf('review'))
+    .filter((stage) => ['review', 'repair', 'local-checks', 'pushing'].includes(stage));
+  assert.deepEqual(reviewPath, ['review', 'repair', 'local-checks', 'repair', 'pushing', 'repair', 'review']);
+  assert.ok(s.mem().timeline.some(({ stage, detail }) => stage === 'repair' && detail === 'Committing changes'));
 });
 
 test('a repaired PR is not merged when auto-merge is off', async () => {
@@ -832,7 +843,7 @@ test('a review repair that fails local checks is not pushed', async () => {
 });
 
 test('Fix again runs another round with the owner note after Factory gave up', async () => {
-  const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => (calls.review === 2 ? { ok: true, text: '- still broken' } : clean()) });
+  const s = await prWithConcerns({ repair: (o) => repairFile(o), review: (o, calls) => (calls.review === 2 ? { ok: true, text: '- still broken' } : clean()) });
   await s.tick();
   assert.equal(s.mem().reviewRepairStatus, 'manual');
   s.cfg.settings.ticketAttemptLimit = 4; // used up: the button gives a fresh allowance
@@ -915,6 +926,10 @@ test('review repairs defer without spending when two calls cannot fit, or review
   s.gh.pulls[5] = { number: 5, state: 'open', mergeable: true, head: { sha: 'head-1' } };
   s.gh.pulls.checks = 'success';
   s.fixer.remember('josh/app', 7, { pr: 5, branch: 'factory/issue-7', checkpointHead: 'head-1', changedFiles: ['main.txt'], workerSession: { id: 's', repo: 'josh/app', issue: 7, engine: 'claude', workspace: s.fixer.workspace(s.cfg.apps[0], 0, 'factory/issue-7'), ticket: require('node:crypto').createHash('sha1').update('Make it blue\nChange the colour').digest('hex') }, reviewVerdict: 'concerns', reviewOutcome: 'actionable', reviewIncomplete: false, reviewHighRisk: false });
+  const memory = s.fixer.memory['josh/app#7'];
+  s.fixer.remember('josh/app', 7, { blockerReview: {
+    head: 'head-1', branch: memory.branch, ticket: memory.workerSession.ticket, blockers: [{ text: 'actionable' }],
+  } });
   for (let n = 0; n < 3; n++) s.fixer.ledger.record({ repo: 'josh/app', issue: 7, stage: 'fix', attempt: n + 1, engine: 'claude', usage: {} });
   await s.fixer.tryMerge(s.cfg.apps[0], s.issues[7], 5);
   assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 3);
@@ -1427,24 +1442,132 @@ test('an unclassified initial review stays manual and cannot merge', async () =>
   assert.equal(s.merges().length, 0);
 });
 
-test('persistent blockers get two repairs using the same worker, then wait for Josh', async () => {
+const blockerA = { severity: 'blocker', text: 'Delete removes saved data.', identity: { path: 'blue.txt', anchor: 'delete', invariant: 'preserve-saved-data' } };
+const blockerB = { severity: 'blocker', text: 'The repair loses the selection.', identity: { path: 'repair.txt', anchor: 'restore', invariant: 'preserve-selection' } };
+
+test('a confidently new blocker gets a targeted repair and only the clean checked head merges', async () => {
   const s = await prWithConcerns({
-    repair: (o, calls) => {
-      fs.writeFileSync(path.join(o.cwd, 'repair.txt'), String(calls.repair));
-      return { ok: true, text: 'fixed', usage: { sessionId: 'worker-session' } };
-    },
-    review: () => findings({ severity: 'blocker', text: 'Delete still removes saved screens.' },
-      { severity: 'minor', text: 'Adjust the icon padding.', followUp: false }),
+    initial: findings(blockerA), repair: repairFile,
+    review: (o, calls) => calls.review === 2 ? findings(blockerB) : clean(),
   }, { autoMerge: true });
-  s.cfg.settings.ticketAttemptLimit = 6; // The fix, initial review and two repair/review pairs use six calls.
-  for (let i = 0; i < 4; i++) await s.tick();
-  assert.deepEqual(s.calls, { fix: 1, repair: 2, review: 3 }, s.mem().blockedReason);
-  assert.equal(s.mem().reviewRepairRounds, 2);
-  assert.equal(s.mem().reviewRepairStatus, 'manual');
-  assert.match(s.mem().blockedReason, /real bug.*Fix again/);
-  const prompts = s.engineRuns.filter((r) => r.reviewRepair);
-  assert.ok(prompts.every((r) => r.sessionId === 'worker-session'));
-  assert.doesNotMatch(prompts[1].prompt, /padding/);
+  s.cfg.settings.ticketAttemptLimit = 6;
+  await s.tick();
+  assert.equal(s.merges().length, 0);
+  await s.tick();
+  const repairs = s.engineRuns.filter((o) => o.reviewRepair);
+  assert.equal(repairs.length, 2, s.mem().blockedReason);
+  assert.match(repairs[1].prompt, /loses the selection/);
+  assert.doesNotMatch(repairs[1].prompt, /removes saved data/);
+  assert.match(repairs[1].prompt, /fails.*before changing production code/);
+  const review = s.engineRuns.at(-1);
+  assert.equal(review.mode, 'draft');
+  assert.ok(!review.sessionId);
+  assert.match(review.prompt, /diff --git a\/blue.txt/);
+  assert.match(review.prompt, /diff --git a\/second.txt/);
+  s.gh.pulls.checks = 'pending';
+  await s.tick();
+  assert.equal(s.merges().length, 0);
+  s.gh.pulls.checks = 'success';
+  await s.tick();
+  assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 2, review: 3 });
+});
+
+for (const [name, next, reason] of [
+  ['unchanged A', [blockerA], /same blocker/],
+  ['reworded A', [{ ...blockerA, text: 'Saved data is lost on deletion.', identity: undefined }], /could not tell/],
+  ['mixed A and B', [blockerA, blockerB], /same blocker/],
+  ['new B at the paid call cap', [blockerB], /new blockers.*paid calls/i],
+]) {
+  test(`${name} holds without another repair call`, async () => {
+    const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: () => findings(...next) }, { autoMerge: true });
+    s.cfg.settings.ticketAttemptLimit = name.includes('cap') ? 5 : 6;
+    await s.tick(); await s.tick();
+    assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+    assert.equal(s.mem().reviewRepairStatus, 'manual');
+    assert.match(s.mem().blockedReason, reason);
+    assert.equal(s.merges().length, 0);
+  });
+}
+
+test('new blockers at the output budget hold after the existing fresh review allowance', async () => {
+  const s = await prWithConcerns({
+    initial: findings(blockerA),
+    repair: (o) => {
+      const result = repairFile(o);
+      result.usage.outputTokens = 100;
+      return result;
+    },
+    review: () => findings(blockerB),
+  });
+  s.cfg.settings.ticketAttemptLimit = 10;
+  s.cfg.settings.ticketOutputBudget = 100;
+  await s.tick(); await s.tick();
+  assert.match(s.mem().blockedReason, /new blockers.*output budget/i);
+  assert.deepEqual(s.mem().extraReviewHeads, [s.head()]);
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+});
+
+test('a restart after the fresh review started does not repeat the call', async () => {
+  const s = await prWithConcerns({
+    repair: repairFile,
+    review: () => { throw new Error('interrupted review'); },
+  });
+  await s.tick();
+  assert.equal(s.mem().repairReviewStartedHead, s.head());
+  // The durable state a process exit would leave before the error handler.
+  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending' });
+  const restarted = new Fixer({ ...s.fixer, ledger: null });
+  await restarted.mergeTick(); await restarted.drain();
+  assert.match(restarted.memory['josh/app#7'].blockedReason, /already started a review/);
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+});
+
+test('a repair without a running regression is held before push or fresh review', async () => {
+  const s = await prWithConcerns({
+    repair: (o) => {
+      fs.writeFileSync(path.join(o.cwd, 'repair.txt'), 'fixed');
+      fs.writeFileSync(path.join(o.cwd, 'test/regression.test.js'), "require('node:test').skip('Factory regression 1: skipped', () => {});");
+      return { ok: true, text: 'Regression passed.' };
+    },
+    review: clean,
+  });
+  const before = s.head();
+  await s.tick();
+  assert.equal(s.head(), before);
+  assert.match(s.mem().blockedReason, /could not verify.*regression/i);
+  assert.equal(s.calls.review, 1);
+});
+
+test('the round cap parks a third distinct blocker even after restarting', async () => {
+  const blockerC = { severity: 'blocker', text: 'Restore closes the dialog.', identity: { path: 'second.txt', anchor: 'close', invariant: 'keep-dialog-open' } };
+  const s = await prWithConcerns({
+    initial: findings(blockerA), repair: repairFile,
+    review: (o, calls) => findings(calls.review === 2 ? blockerB : blockerC),
+  }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 10;
+  await s.tick(); await s.tick();
+  const restarted = new Fixer({ ...s.fixer, ledger: null });
+  await restarted.mergeTick(); await restarted.drain();
+  assert.match(restarted.memory['josh/app#7'].blockedReason, /new blockers.*round limit/i);
+  assert.deepEqual(s.calls, { fix: 1, repair: 2, review: 3 });
+  assert.equal(s.merges().length, 0);
+});
+
+test('a legacy concern record and a stale reviewed head cannot start repair', async () => {
+  const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: clean }, { autoMerge: true });
+  const blockerReview = s.mem().blockerReview;
+  s.fixer.remember('josh/app', 7, { blockerReview: null, reviewRepairRounds: 1 });
+  await s.tick();
+  assert.match(s.mem().blockedReason, /could not verify blocker identities/i);
+
+  // The forge advanced independently. The previous review cannot admit a repair for this head.
+  sh(s.cwd, 'commit', '--allow-empty', '-m', 'new head');
+  sh(s.cwd, 'push', 'origin', 'factory/issue-7');
+  s.fixer.remember('josh/app', 7, { blockerReview, reviewRepairStatus: null });
+  await s.tick();
+  assert.match(s.mem().blockedReason, /PR or ticket changed/i);
+  assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 1 });
   assert.equal(s.merges().length, 0);
 });
 

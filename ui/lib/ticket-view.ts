@@ -208,7 +208,7 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
     if (blocked.startsWith('A reviewer found a real bug')) {
       return held(blocked, 'Open the PR to see the change and the review findings.', blocked);
     }
-    if (blocked.startsWith('The review could not be classified')) {
+    if (/^(The review could not be classified|Factory could not (tell whether|verify blocker identities))/.test(blocked)) {
       return needs('Held', blocked, 'Read the review before deciding what to do.', ['open-pr', ...heldActions.filter((action) => action !== 'open-pr')], { ...found, reason: blocked });
     }
     // Mirrors maybeStartReviewRepair: will Factory still act on these notes?
@@ -221,8 +221,12 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
       const headline = fresh(mem.blockedAt) && blocked.startsWith('Waiting for the engine') ? blocked + '.' : 'Waiting to send the review notes back to the worker.';
       return review(headline, RETRY, { ...found, waiting: true, actions: [] });
     }
-    const why = /still has concerns/.test(blocked) ? 'Factory already tried to fix it once. ' : blocked && !LIMIT.test(blocked) ? `${plain(blocked)}. ` : LIMIT.test(blocked) ? 'Fixing the notes would pass this ticket\'s limit. ' : '';
-    return held(concerns ? 'The reviewer has concerns about this change.' : 'This change needs you before it can merge.', `${why.replace(/\.\. $/, '. ')}Fix it again or merge it anyway.`, concerns ? 'Review concerns' : 'Needs a manual review');
+    if (concerns) {
+      const headline = blocked ? plain(blocked) : 'The reviewer found a blocker.';
+      return held(headline, 'Use Fix again to request a targeted repair, or open the PR to inspect the findings.', 'Review concerns');
+    }
+    return needs('Held', 'This change needs a manual review.', plain(blocked) || 'Open the PR and review the change.',
+      ['open-pr', ...heldActions.filter((action) => action !== 'open-pr')], { ...found, reason: 'Needs a manual review' });
   }
   const ready = mem.reviewVerdict === 'clean' && mem.reviewedSha === mem.checkpointHead;
   if (NEVER_MERGES.test(blocked) && !(settings.autoMerge === false && ready)) {
