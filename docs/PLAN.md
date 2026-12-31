@@ -1,10 +1,10 @@
 # Factory plan
 
-A small macOS menu-bar app that sits next to the apps Josh is building. It does three jobs and nothing else.
+Historical design notes for the original macOS menu-bar app. See the [architecture guide](ARCHITECTURE.md) for the current implementation.
 
 ## 1. Keep the app running on the latest code
 
-- Josh registers a local app folder (for example `~/Desktop/design-varients-canvas`) and its run command (`npm run dev`, `npm run local`).
+- Register a local app checkout, such as `example-web-app`, and its run command, such as `npm run dev`.
 - The factory runs that command and keeps its logs.
 - Every 60 seconds it runs `git fetch` and compares the folder with `origin/main`.
 - When main has new commits and the folder is clean and on `main`, it pulls (fast-forward only), runs `npm install` only if `package.json` or `package-lock.json` changed, and restarts the app.
@@ -20,15 +20,15 @@ A small macOS menu-bar app that sits next to the apps Josh is building. It does 
 
 ## 3. Fix tickets with any engine
 
-- An engine is a command-line coding agent on the Mac, run with Josh's own login: Claude Code and Codex built in, plus Gemini CLI, Aider, or any custom command. The factory never reads or stores credentials; it just runs the CLI.
+- An engine is a command-line coding agent on the Mac, run with the developer's own login: Claude Code and Codex built in, plus Gemini CLI, Aider, or any custom command. The factory never reads or stores credentials; it just runs the CLI.
 - Default engine per app; a ticket can override it with an `engine:<id>` label.
-- Each app gets its own working clone inside the factory's data folder, so Josh's folder stays on `main`.
+- Each app gets its own working clone inside the factory's data folder, so the developer's checkout stays on `main`.
 - For an approved ticket: branch `factory/issue-<n>`, run the engine, run the repo's checks (`test`, `lint`, `typecheck` scripts when present), give the engine one retry if checks fail, then push and open a PR that says `Fixes #<n>`.
 
 ## Two switches
 
-- **Auto-approve tickets.** On: a comment becomes an approved ticket and work starts. Off: the engine writes a proper ticket from the comment and it waits as a draft for Josh to edit and approve.
-- **Auto-merge fixes.** On: the PR merges once local checks and any GitHub checks pass, and the runner restarts the app. Off: the PR waits for Josh.
+- **Auto-approve tickets.** On: a comment becomes an approved ticket and work starts. Off: the engine writes a proper ticket from the comment and it waits as a draft for you to edit and approve.
+- **Auto-merge fixes.** On: the PR merges once local checks and any GitHub checks pass, and the runner restarts the app. Off: the PR waits for the developer.
 
 ## Ticket labels (engine-neutral)
 
@@ -37,7 +37,7 @@ Tickets are plain GitHub Issues. Any tool, including a cloud agent, can work the
 | Label | Meaning |
 | --- | --- |
 | `factory` | Filed through the factory |
-| `factory:draft` | Waiting for Josh to edit and approve |
+| `factory:draft` | Waiting for you to edit and approve |
 | `factory:approved` | Ready for any engine to pick up |
 | `factory:working` | An engine has claimed it |
 | `factory:pr-open` | A PR is open for it |
@@ -50,7 +50,7 @@ GitHub access uses the GitHub CLI (`gh`) login on the Mac. No token store of our
 
 ## Tech
 
-Electron (Josh's stack), plain JavaScript, no bundler, no UI framework. Logic lives in small modules tested with `node --test`. CI runs the tests on every PR.
+The initial design used an Electron main process and plain JavaScript. Logic lives in small modules tested with `node --test`. CI runs the tests on every PR.
 
 ## Build order
 
