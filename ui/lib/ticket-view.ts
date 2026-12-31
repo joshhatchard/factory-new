@@ -1,7 +1,7 @@
 // Turns what Factory knows about a ticket into what a person needs to see:
 // what is happening, and what they can do about it. No React, no DOM.
 import type { FactoryApi, TicketActionResult } from './factory';
-import type { FactoryState, Job, Memory, PendingTicket, Settings, Ticket, Usage } from './types';
+import type { CiStatus, FactoryState, Job, Memory, PendingTicket, Settings, Ticket, Usage, WaitText } from './types';
 
 export type Group = 'needs' | 'working' | 'queued' | 'review' | 'done';
 export type Tone = 'attention' | 'working' | 'done' | 'failed' | 'neutral';
@@ -27,7 +27,7 @@ export interface TicketView {
   actions: { id: ActionId; label: string; primary: boolean }[];
   prNumber: number | null;
   summary: string;
-  ciNotice: string | null;
+  waiting: boolean;
   tools: { edit: boolean; tidy: boolean; close: boolean };
   engineId: string;
   liveEngine: string | null;
@@ -43,6 +43,10 @@ export interface TicketContext {
   memory?: Memory;
   jobs?: Job[];
   cooldowns?: Record<string, number>;
+  workerFull?: boolean;
+  updateHeld?: boolean;
+  updateWait?: WaitText | null;
+  ci?: CiStatus;
   settings: Partial<Settings>;
 }
 
@@ -77,6 +81,7 @@ function plain(reason: string): string {
 }
 
 type Outcome = Pick<TicketView, 'group' | 'status' | 'icon' | 'tone' | 'headline' | 'detail'> & {
+  waiting?: boolean;
   reason?: string;
   notes?: string | null;
   notesTitle?: string;
@@ -101,34 +106,80 @@ function stopped(ticket: Ticket, mem: Memory): Outcome {
   });
 }
 
-function approved(mem: Memory, engineId: string, ctx: TicketContext): Outcome {
+const RETRY = 'Factory checks again automatically.';
+const WORKER = 'Waiting for a Factory worker to become available';
+const PAUSED = 'Fixing is paused.';
+const RESUME = 'Resume fixing to continue.';
+// Allow a few 30-second scheduler polls before an old observation expires.
+const fresh = (at?: number) => at !== undefined && Date.now() - at < 120_000;
+
+function providerWait(mem: Memory, ctx: TicketContext): Outcome | null {
   const blocked = mem.blockedReason || '';
-  const until = ctx.cooldowns?.[engineId];
-  if (LIMIT.test(blocked)) {
-    const what = /output/i.test(blocked) ? 'output' : 'AI call';
-    return needs('Limit reached', `This ticket used its whole ${what} limit.`, 'Run it again to give it a fresh allowance.', ['run-again'], { reason: `${what === 'output' ? 'Output' : 'AI call'} limit reached` });
+  const until = mem.blockedEngine ? ctx.cooldowns?.[mem.blockedEngine] : undefined;
+  const future = (at?: number | null): at is number => typeof at === 'number' && at > Date.now();
+  const time = (at: number) => new Date(at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  if (CAPACITY.test(blocked)) {
+    return needs('Held back', plain(blocked) + '.', 'Update the manual capacity reading in Settings.', ['open-settings'], { waiting: true });
   }
-  const duplicate = blocked.match(/^Duplicate of #(\d+)/);
-  if (duplicate) return needs('Duplicate', `This looks like a copy of #${duplicate[1]}.`, 'Close it, or edit the text if it is a different job.', [], { reason: `Duplicate of #${duplicate[1]}` });
-  if (CAPACITY.test(blocked)) return needs('Held back', 'Factory is saving the rest of this engine.', 'Update its remaining capacity in Settings, or pick another engine.', ['open-settings'], { reason: 'Capacity reserve reached' });
-  if (/capacity.*reserve|quota is unavailable or stale|rolling 24-hour allowance/i.test(blocked)) {
-    return queued('Waiting for provider capacity.', 'Factory checks again automatically.', { icon: 'waiting', actions: ['open-settings'], reason: plain(blocked) });
+  if (COOLDOWN.test(blocked)) {
+    const retryAt = future(until) ? until : undefined;
+    return queued('Waiting for the provider cooldown.', retryAt ? `Factory retries automatically after ${time(retryAt)}.` : `${RETRY} Reset time is unknown.`, { waiting: true });
   }
-  if (ctx.settings.fixerPaused) return queued('Fixing is paused.', 'Resume fixing to start this ticket.', { reason: 'Paused', actions: ['resume'] });
-  const dependency = blocked.match(/^Depends on #(\d+)/);
-  if (dependency) return queued(`Waiting for #${dependency[1]} to be finished.`, 'It starts by itself after that.', { icon: 'waiting', reason: `Waiting for #${dependency[1]}` });
-  if (/overlapping|file scope/i.test(blocked)) return queued('Waiting for another ticket that may change the same files.', 'It starts by itself when that ticket finishes.', { icon: 'waiting', reason: 'Waiting for another ticket' });
-  if (until || COOLDOWN.test(blocked)) {
-    const when = until ? ` at ${clockTime(until)}` : ' soon';
-    return queued('The engine hit its usage limit.', `It resets${when} and this starts by itself. You can also pick another engine.`, { icon: 'waiting', reason: `Engine resets${when}` });
+  if (/capacity.*reserve|quota is unavailable or stale|rolling 24-hour allowance|already handling a Factory call/i.test(blocked)) {
+    return queued(plain(blocked) + '.', future(mem.blockedResetAt) ? `${RETRY} Reported reset: ${time(mem.blockedResetAt)}.` : RETRY, { waiting: true });
   }
-  return queued('Waiting for its turn.', 'Factory starts it by itself. Nothing to do.', blocked ? { reason: plain(blocked), detail: plain(blocked) } : {});
+  return null;
 }
 
-function ciNotice(mem: Memory): string | null {
-  if (!mem.ciWait) return null;
-  const minutes = Math.floor((Date.now() - mem.ciWait.since) / 60_000);
-  return minutes >= 10 ? `GitHub has not started checks for this PR yet (waiting ${minutes} min). Nothing is wrong with the code.` : null;
+function approved(mem: Memory, ctx: TicketContext): Outcome {
+  const blocked = mem.blockedReason || '';
+  const wait = (headline: string, detail = RETRY, actions: ActionId[] = []) =>
+    queued(headline, detail, { waiting: true, icon: 'waiting', actions });
+  if (ctx.updateHeld) return wait(ctx.updateWait?.headline || 'Waiting for the Factory update.', ctx.updateWait?.detail);
+  if (ctx.settings.fixerPaused) return wait(PAUSED, RESUME, ['resume']);
+  if (LIMIT.test(blocked)) {
+    const what = /output/i.test(blocked) ? 'output' : 'AI call';
+    return needs('Limit reached', `This ticket used its whole ${what} limit.`, 'Run it again to give it a fresh allowance.', ['run-again'], { waiting: true });
+  }
+  const duplicate = blocked.match(/^Duplicate of #(\d+)/);
+  if (duplicate) return needs('Duplicate', `This looks like a copy of #${duplicate[1]}.`, 'Edit the ticket if it describes a different change.', [], { waiting: true });
+  if (!fresh(mem.blockedAt) && blocked) return wait('The last queue reason is stale.', RETRY);
+  const dependency = blocked.match(/^Depends on #(\d+)/);
+  if (dependency) {
+    const ref = `#${dependency[1]}`;
+    if (blocked.endsWith('(cancelled)')) return wait(`Dependency ${ref} was cancelled.`, `Reopen and complete ${ref} so Factory can continue.`);
+    if (blocked.endsWith('(unknown)')) return wait(`The status of dependency ${ref} is unknown.`);
+    return wait(`Waiting for dependency ${ref} to be completed.`);
+  }
+  if (/overlapping|file scope/i.test(blocked)) return wait('Waiting for another ticket that may change the same files.');
+  if (blocked.startsWith('Waiting for normal tickets')) return wait(blocked);
+  const provider = providerWait(mem, ctx);
+  if (provider) return provider;
+  if (ctx.workerFull) return wait(WORKER + '.');
+  return wait(blocked && blocked !== WORKER && blocked !== WORKER + '.' ? 'The current queue reason is unknown.' : 'Waiting for the next scheduling check.');
+}
+
+function ciWait(mem: Memory, ctx: TicketContext): Outcome {
+  const wait = (headline: string, detail = RETRY) => review(headline, detail, { waiting: true, actions: [] });
+  const ci = ctx.ci;
+  if (!ci || ci.pr !== mem.pr || ci.unknown || !ci.state) return wait('GitHub CI status is unknown.');
+  if (!fresh(ci.at)) return wait('The last GitHub CI status is stale.');
+  if (ci.notStarted) {
+    const since = mem.ciWait?.head === ci.head ? mem.ciWait.since : ci.at;
+    const minutes = Math.floor((Date.now() - since) / 60_000);
+    return wait(minutes >= 10 ? `Waiting for GitHub CI to start (${minutes} min).` : 'Waiting for GitHub CI to start.');
+  }
+  if (ci.state === 'pending') return wait('Waiting for GitHub CI to finish.');
+  if (ci.state === 'failure') {
+    if (ctx.workerFull) return wait(WORKER + '.');
+    const provider = ci.blocked ? providerWait(ci.blocked, ctx) : null;
+    if (provider) return review(provider.headline, provider.detail, { waiting: true, actions: provider.actions });
+    if (LIMIT.test(ci.blocked?.blockedReason || '')) {
+      return review('GitHub CI failed and this ticket reached its limit.', 'Raise the ticket limit in Settings so Factory can retry.', { waiting: true, actions: ['open-settings'] });
+    }
+    return wait('GitHub CI failed. Waiting for Factory to check whether it can retry.');
+  }
+  return wait('GitHub CI passed. Waiting for Factory to finish checking the PR.');
 }
 
 function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
@@ -141,14 +192,17 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
   const heldActions: ActionId[] = mem.checkpointHead ? ['fix-again', 'merge-anyway', 'open-pr'] : ['fix-again', 'open-pr'];
   const held = (headline: string, detail: string, reason: string) => needs('Held', headline, detail, heldActions, { ...found, reason });
 
+  if (ctx.updateHeld) return review(ctx.updateWait?.headline || 'Waiting for the Factory update.', ctx.updateWait?.detail || RETRY, { waiting: true, actions: [] });
   if (status === 'running') return review('Factory is fixing the reviewer\'s notes.', 'Nothing to do until it finishes.', { ...found, reason: 'Fixing review notes' });
   if (status === 'review-pending') {
     if (mem.pr && mem.checkpointHead && mem.extraReviewHeads?.includes(mem.checkpointHead) && LIMIT.test(blocked)) {
       return needs('Held', 'The fix is finished. Only the review is left.', 'Run the review to give it a fresh allowance.', ['run-review', ...heldActions], { reason: 'Review limit reached' });
     }
-    return review('The fix is finished. Only the review is left.', settings.fixerPaused ? 'Fixing is paused.' : blocked && !LIMIT.test(blocked) ? plain(blocked) : 'Factory will run it automatically.', {
-      reason: 'Waiting for review', actions: settings.fixerPaused ? ['resume', 'open-pr'] : ['open-pr'],
-    });
+    if (settings.fixerPaused) return review(PAUSED, RESUME, { waiting: true, actions: ['resume'] });
+    if (ctx.workerFull) return review(WORKER + '.', RETRY, { waiting: true, actions: [] });
+    const provider = fresh(mem.blockedAt) ? providerWait(mem, ctx) : null;
+    if (provider) return review(provider.headline, provider.detail, { waiting: true, actions: provider.actions });
+    return review('The fix is finished. Waiting for a fresh review.', RETRY, { waiting: true, actions: [] });
   }
   if (concerns || status === 'manual') {
     if (blocked.startsWith('A reviewer found a real bug')) {
@@ -160,28 +214,29 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
     // Mirrors maybeStartReviewRepair: will Factory still act on these notes?
     const repairComing = !status && !!mem.reviewOutcome?.trim() && !mem.reviewIncomplete && !mem.reviewHighRisk && settings.requireDiffReview !== false && !LIMIT.test(blocked);
     if (repairComing) {
-      const waiting = settings.fixerPaused ? 'Fixing is paused.' : blocked && !/did not explicitly report clean/.test(blocked) ? plain(blocked) : '';
-      return review('Factory will send the notes back to the worker.', waiting || 'Nothing to do.', {
-        ...found, reason: 'Notes going back to the worker', actions: settings.fixerPaused ? ['resume', 'open-pr'] : ['open-pr'],
-      });
+      if (settings.fixerPaused) return review(PAUSED, RESUME, { ...found, waiting: true, actions: ['resume'] });
+      if (ctx.workerFull) return review(WORKER + '.', RETRY, { ...found, waiting: true, actions: [] });
+      const provider = fresh(mem.blockedAt) ? providerWait(mem, ctx) : null;
+      if (provider) return review(provider.headline, provider.detail, { ...found, waiting: true, actions: provider.actions });
+      const headline = fresh(mem.blockedAt) && blocked.startsWith('Waiting for the engine') ? blocked + '.' : 'Waiting to send the review notes back to the worker.';
+      return review(headline, RETRY, { ...found, waiting: true, actions: [] });
     }
     const why = /still has concerns/.test(blocked) ? 'Factory already tried to fix it once. ' : blocked && !LIMIT.test(blocked) ? `${plain(blocked)}. ` : LIMIT.test(blocked) ? 'Fixing the notes would pass this ticket\'s limit. ' : '';
     return held(concerns ? 'The reviewer has concerns about this change.' : 'This change needs you before it can merge.', `${why.replace(/\.\. $/, '. ')}Fix it again or merge it anyway.`, concerns ? 'Review concerns' : 'Needs a manual review');
   }
-  const notice = ciNotice(mem);
-  if (notice) return review(notice, 'Factory will continue when the checks finish.', { reason: notice });
   const ready = mem.reviewVerdict === 'clean' && mem.reviewedSha === mem.checkpointHead;
   if (NEVER_MERGES.test(blocked) && !(settings.autoMerge === false && ready)) {
     return needs('Held', 'Factory will not merge this one by itself.', `${plain(blocked).replace(/^./, (c) => c.toUpperCase())}. Check the PR, then merge it.`, heldActions, { ...found, reason: 'Needs you to merge' });
   }
+  if (ctx.ci && ['none', 'pending'].includes(ctx.ci.state)) return ciWait(mem, ctx);
   if (settings.autoMerge === false) {
-    return review(ready ? 'This is ready for you to merge.' : 'The PR is open for you to check and merge.', 'Auto-merge is off. Open the PR on GitHub.', { tone: 'done', reason: ready ? 'Ready to merge' : 'Waiting for you to merge' });
+    return review(ready ? 'This is ready for you to merge.' : 'The PR is open for you to check and merge.', 'Auto-merge is off. Open the PR on GitHub.', { tone: 'done', waiting: true, reason: ready ? 'Ready to merge' : 'Waiting for you to merge' });
   }
-  if (settings.fixerPaused) return review('Fixing is paused.', 'Resume fixing so Factory can merge this.', { reason: 'Paused', actions: ['resume', 'open-pr'] });
-  return review(ready ? 'The review is clean. Waiting to merge.' : 'The PR is open and being checked.', 'Factory merges it when GitHub checks pass.', { reason: ready ? 'Waiting to merge' : 'Checks running' });
+  if (settings.fixerPaused) return review(PAUSED, RESUME, { waiting: true, actions: ['resume'] });
+  return ciWait(mem, ctx);
 }
 
-function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, engineId: string, ctx: TicketContext): Outcome {
+function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, ctx: TicketContext): Outcome {
   const merged = mem.outcome === 'merged' || mem.outcomeRecorded;
   if (merged) return {
     ...done('Merged', 'merged', 'This fix is merged.', mem.followUp?.commentOnly || 'Nothing to do.', 'done'),
@@ -190,18 +245,19 @@ function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, engineId: st
   if (!job && (mem.cancelled || (ticket.closed && (mem.cancelRequested || ticket.stateReason === 'not_planned')))) {
     return done('Cancelled', 'closed', 'This ticket was cancelled.', '');
   }
-  if (mem.cancelError) return needs('Cancellation unconfirmed', 'Factory could not confirm cancellation.', mem.cancelError, ['retry-cancellation']);
-  if (mem.cancelRequested) return { ...working('Factory is cancelling this ticket.', 'Waiting for the worker to stop and GitHub to confirm closure.', 'Cancelling'), status: 'Cancelling' };
+  if (mem.cancelError) return needs('Cancellation unconfirmed', 'Factory could not confirm cancellation.', mem.cancelError, ['retry-cancellation'], { waiting: true });
+  if (mem.cancelRequested) return { ...working('Factory is cancelling this ticket.', 'Factory is waiting for the worker to stop, then it will confirm closure with GitHub.', 'Cancelling'), status: 'Cancelling', waiting: true };
   if (ticket.closed) return done('Closed', 'closed', 'This ticket is closed.', 'Nothing to do.');
+  if (job?.phase === 'local-checks') return { ...working('Waiting for local checks.', `${job.step}. Factory continues automatically when this step finishes.`, job.step), waiting: true };
   if (job) return working('An engine is working on this ticket.', job.step, job.step);
   switch (ticket.state) {
     case 'split': return done('Split up', 'split', 'This ticket was split into smaller ones.', 'Work happens on those. You can close this one.');
     case 'drafting': return working('Factory is writing up this ticket.', 'It will be ready in a moment.', 'Writing up');
-    case 'working': return working('This ticket is marked as being worked on.', 'No engine on this Mac has reported a step yet.', 'Working');
+    case 'working': return { ...working('The worker status is unknown.', RETRY, 'Working'), waiting: true };
     case 'needsHelp': return stopped(ticket, mem);
-    case 'approved': return approved(mem, engineId, ctx);
+    case 'approved': return approved(mem, ctx);
     case 'prOpen': return pullRequest(mem, ctx);
-    default: return needs('Needs approval', 'This ticket is waiting for your approval.', 'Approve it to start work. Edit it first if the text is wrong.', ['approve'], { icon: 'draft', reason: 'Waiting for approval' });
+    default: return needs('Needs approval', 'This ticket is waiting for your approval.', 'Approve it to start work. Edit it first if the text is wrong.', ['approve'], { waiting: true, icon: 'draft', reason: 'Waiting for approval' });
   }
 }
 
@@ -209,9 +265,8 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
   const mem = ctx.memory || {};
   const job = ctx.jobs?.find((j) => j.number === ticket.number && j.repo === ctx.repo);
   const engineId = ticket.engine || ctx.appEngine || ctx.settings.defaultEngine || 'claude';
-  const result = outcome(ticket, mem, job, engineId, ctx);
+  const result = outcome(ticket, mem, job, ctx);
   const prUrl = mem.pr ? `https://github.com/${ctx.repo}/pull/${mem.pr}` : null;
-  const notice = result.group !== 'done' ? ciNotice(mem) : null;
   const openTicket = !ticket.closed && !mem.outcomeRecorded && !mem.cancelRequested && !mem.cancelled;
   const busy = !!job || ticket.state === 'drafting' || ticket.state === 'working';
   return {
@@ -223,12 +278,12 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
     tone: result.tone,
     headline: result.headline,
     detail: result.detail,
-    reason: result.reason || (result.group === 'done' ? result.status : ''),
+    reason: result.reason || (result.waiting ? result.headline : '') || (result.group === 'done' ? result.status : ''),
     notes: result.notes || null,
     notesTitle: result.notesTitle || '',
     actions: (result.actions || []).filter((id) => id !== 'open-pr' || prUrl).map((id, index) => ({ id, label: LABELS[id], primary: index === 0 })),
-    summary: mem.followUp?.commentOnly || (result.reason?.endsWith('.') ? result.reason : result.headline),
-    ciNotice: notice === result.headline ? null : notice,
+    summary: mem.followUp?.commentOnly || (result.waiting ? result.headline : result.reason?.endsWith('.') ? result.reason : result.headline),
+    waiting: !!result.waiting,
     prNumber: mem.pr ?? null,
     tools: {
       edit: openTicket && !busy && ['new', 'draft', 'needsHelp', 'approved'].includes(ticket.state),
@@ -286,6 +341,10 @@ export function viewsFor(state: FactoryState, appId: string): TicketView[] {
       memory: state.fixer?.memory[`${app.repo}#${t.number}`],
       jobs: state.fixer?.jobs,
       cooldowns: state.fixer?.cooldowns,
+      workerFull: state.fixer?.workerFull,
+      updateHeld: state.fixer?.updateHeld,
+      updateWait: state.updater?.wait,
+      ci: state.fixer?.ciStatus?.[`${app.repo}#${t.number}`],
       settings: state.settings,
     }),
   );

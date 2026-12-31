@@ -42,9 +42,9 @@ const tickets: Ticket[] = [
 ];
 
 const memory: Record<number, Memory> = {
-  5: { blockedReason: 'codex hit its usage limit; Factory retries after Sun, 12:33 AM' },
-  6: { blockedReason: 'Depends on #4 to be completed' },
-  7: { blockedReason: 'Waiting for overlapping or unknown file scope to finish' },
+  5: { blockedReason: 'Waiting for engine cooldown to expire', blockedAt: now, blockedEngine: 'codex' },
+  6: { blockedReason: 'Depends on #4 to be completed', blockedAt: now },
+  7: { blockedReason: 'Waiting for overlapping or unknown file scope to finish', blockedAt: now },
   8: { blockedReason: 'Configured attempt limit (5) has been reached' },
   9: { blockedReason: 'Duplicate of #5; not scheduling a second implementation' },
   11: { ...held, pr: 31, reviewRepairStatus: 'running' },
@@ -102,6 +102,7 @@ export function install() {
     },
     pendingTickets: [{ id: 'p1', appId: 'notes', title: 'The header overlaps the search box', step: 'Writing up the ticket' }],
     fixer: {
+      ciStatus: { [`${REPO}#16`]: { pr: 36, head: 'bbb222', at: now, state: 'pending', notStarted: true } },
       cooldowns: { codex: new Date(now).setHours(24, 33, 0, 0) },
       providers: {
         claude: { output: 14200, windows: [
@@ -113,7 +114,7 @@ export function install() {
           { name: 'codex · 300 min', remaining: 80, at: now - 180_000, resetsAt: null, fresh: false },
         ] },
       },
-      jobs: [{ appId: 'notes', repo: REPO, number: 10, title: 'Paste images into a note', engine: 'Claude Code', step: 'Running the same checks as GitHub' }],
+      jobs: [{ appId: 'notes', repo: REPO, number: 10, title: 'Paste images into a note', engine: 'Claude Code', step: 'Running local checks', phase: 'local-checks' }],
       lastError: null,
       log,
       usage: { [`${REPO}#8`]: usage(5, 14200), [`${REPO}#12`]: usage(4, 9800), [`${REPO}#17`]: usage(3, null) },

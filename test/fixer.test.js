@@ -91,6 +91,14 @@ test('nextTickets(2) sorts then reserves same-batch paths, respects open PRs, co
   assert.match(s.fixer.memory['josh/app#5'].blockedReason, /overlapping/i);
   assert.match(s.fixer.memory['josh/app#6'].blockedReason, /Depends on #4/);
   assert.match(s.fixer.memory['josh/app#7'].blockedReason, /Duplicate of #4/);
+
+  s.issues[4].state = 'closed';
+  s.issues[4].state_reason = 'not_planned';
+  assert.ok(!(await s.fixer.nextTickets(4)).some(({ issue }) => issue.number === 6));
+  assert.match(s.fixer.memory['josh/app#6'].blockedReason, /cancelled/);
+  s.issues[4].state_reason = 'completed';
+  assert.ok((await s.fixer.nextTickets(4)).some(({ issue }) => issue.number === 6));
+  assert.equal(s.fixer.memory['josh/app#6'].blockedReason, null);
 });
 
 test('screenshot-only tickets are conservatively serialized', async () => {
@@ -1254,11 +1262,17 @@ test('queued checks record a wait without spending an attempt and resume automat
   const before = attempts();
   await s.tick();
   assert.deepEqual(s.mem().ciWait, { head: s.head(), since: Date.parse(created) });
+  assert.equal(s.fixer.state().fixer.ciStatus['josh/app#7'].notStarted, true);
   assert.equal(attempts(), before);
+  assert.equal(s.merges().length, 0);
+  status = 'in_progress';
+  await s.tick();
+  assert.equal(s.fixer.state().fixer.ciStatus['josh/app#7'].notStarted, false);
   assert.equal(s.merges().length, 0);
   status = 'completed';
   await s.tick();
   assert.equal(s.merges().length, 1);
+  assert.equal(s.fixer.state().fixer.ciStatus['josh/app#7'], undefined);
   assert.equal(s.mem().ciWait, null);
   assert.equal(attempts(), before);
 });

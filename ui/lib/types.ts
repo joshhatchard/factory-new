@@ -86,6 +86,22 @@ export interface Job {
   title: string;
   engine: string;
   step: string;
+  phase?: 'local-checks' | null;
+}
+
+export interface WaitText {
+  headline: string;
+  detail: string;
+}
+
+export interface CiStatus {
+  pr: number;
+  head: string;
+  at: number;
+  state: 'none' | 'pending' | 'success' | 'failure';
+  notStarted: boolean;
+  unknown?: boolean;
+  blocked?: Pick<Memory, 'blockedReason' | 'blockedEngine' | 'blockedResetAt'>;
 }
 
 export interface Memory {
@@ -93,6 +109,9 @@ export interface Memory {
   cancelError?: string | null;
   cancelled?: boolean;
   blockedReason?: string | null;
+  blockedAt?: number;
+  blockedEngine?: string | null;
+  blockedResetAt?: number | null;
   pr?: number;
   ciWait?: { head: string; since: number } | null;
   followUp?: { issue?: number; commentOnly?: string } | null;
@@ -150,7 +169,7 @@ export interface FactoryState {
   selectedAppId: string | null;
   settings: Settings;
   canOpenAtLogin: boolean;
-  updater?: { available: boolean; revision: string | null; message: string; error: boolean };
+  updater?: { available: boolean; revision: string | null; message: string; error: boolean; wait?: WaitText | null };
   isMac: boolean;
   tickets?: Record<string, { items: Ticket[]; error: string | null; at: number }>;
   pendingTickets?: PendingTicket[];
@@ -159,6 +178,9 @@ export interface FactoryState {
   fixer?: {
     cooldowns: Record<string, number>;
     jobs: Job[];
+    workerFull?: boolean;
+    updateHeld?: boolean;
+    ciStatus?: Record<string, CiStatus>;
     lastError: string | null;
     log: LogEntry[];
     usage: Record<string, Usage>;

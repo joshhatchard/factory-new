@@ -113,12 +113,12 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
 
   // Combined result of GitHub checks on a commit: 'success' | 'pending' | 'failure' | 'none'
   async function checksState(repo, sha, { details = false, base } = {}) {
-    const result = (state, notStarted = false, queuedAt = null) => details ? { state, notStarted, queuedAt } : state;
+    const result = (state, notStarted = false, queuedAt = null, extra = {}) => details ? { state, notStarted, queuedAt, ...extra } : state;
     const runResponse = await api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`);
     const status = await api(`repos/${repo}/commits/${sha}/status`);
     if (!Array.isArray(runResponse?.check_runs) || !Array.isArray(status?.statuses)
       || Number(runResponse.total_count) > runResponse.check_runs.length
-      || Number(status.total_count) > status.statuses.length) return result('pending');
+      || Number(status.total_count) > status.statuses.length) return result('pending', false, null, { unknown: true });
     const runs = runResponse.check_runs;
     const statuses = status.statuses;
 

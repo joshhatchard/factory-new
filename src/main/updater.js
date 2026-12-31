@@ -49,6 +49,8 @@ async function verifyBootstrap(revision) {
   await verifyCI(revision, api);
 }
 
+class UpdateCiPending extends Error {}
+
 async function verifyCI(revision, request) {
   const runs = await request(`${API}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=${revision}&per_page=1`);
   const run = runs?.workflow_runs?.[0];
@@ -56,12 +58,12 @@ async function verifyCI(revision, request) {
     && run.path === '.github/workflows/ci.yml' && run.repository?.full_name === REPO
     && run.head_repository?.full_name === REPO && run.status === 'completed' && run.conclusion === 'success'
     && Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
-  if (!validRun) throw new Error('Waiting for a successful CI push run on this exact main revision.');
+  if (!validRun) throw new UpdateCiPending('Waiting for a successful CI push run on this exact main revision.');
   const checks = await request(`${API}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
   const required = Array.isArray(checks?.jobs) ? checks.jobs.filter((job) => job?.name === 'test') : [];
   if (checks?.total_count !== checks?.jobs?.length || required?.length !== 1
       || required[0].head_sha !== revision || required[0].status !== 'completed' || required[0].conclusion !== 'success') {
-    throw new Error('The required CI test job has not succeeded on this exact main revision.');
+    throw new UpdateCiPending('The required CI test job has not succeeded on this exact main revision.');
   }
 }
 
@@ -126,6 +128,26 @@ async function readReceipt(file) {
   try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return null; }
 }
 
+function updateWait(phase, apps, idle) {
+  if (!phase) return null;
+  if (apps.length) return {
+    headline: `Factory update is waiting for ${apps.join(', ')} to stop.`,
+    detail: 'Stop the running managed apps in Factory. The update continues automatically once they stop.',
+  };
+  if (phase === 'available') return {
+    headline: 'Factory update is waiting for its next check.',
+    detail: 'Factory checks again automatically.',
+  };
+  if (!idle) return {
+    headline: 'Factory update is waiting for Factory jobs to finish.',
+    detail: 'The update continues automatically when those jobs finish.',
+  };
+  return {
+    headline: 'Factory is preparing to install the update.',
+    detail: 'Factory continues automatically.',
+  };
+}
+
 function setup(ctx) {
   const available = ctx.app.isPackaged && process.platform === 'darwin'
     && process.execPath === path.join(DESTINATION, EXECUTABLE);
@@ -137,7 +159,9 @@ function setup(ctx) {
   let running = false;
   let handedOff = false;
   let generation = 0;
-  const status = (text, failed = false) => {
+  let waitPhase = null;
+  const status = (text, failed = false, phase = null) => {
+    waitPhase = phase;
     message = text;
     error = failed;
     ctx.broadcast();
@@ -170,7 +194,7 @@ function setup(ctx) {
       }
       if (!permitted()) return;
       if (ctx.updateRunnersActive()) {
-        status('Update available. Waiting for running managed apps to stop.');
+        status('Update available.', false, 'available');
         return;
       }
       status('Building and verifying the signed update.');
@@ -189,11 +213,16 @@ function setup(ctx) {
       if (!permitted()) return;
       sealed = true;
       ctx.setUpdateHold(true);
-      status('Update staged. Waiting for Factory jobs to finish.');
-      if (ctx.updateRunnersActive()) status('Update staged. Waiting for running managed apps to stop.');
+      status('Update staged.', false, 'staged');
       const drained = await waitFor(() => !permitted() || (ctx.updateIdle() && !ctx.updateRunnersActive()), 120000);
       if (!permitted()) return;
-      if (!drained) throw new Error('Factory jobs did not finish in time. The update will retry later.');
+      if (!drained) {
+        if (ctx.updateRunnersActive()) {
+          status('Update available.', false, 'available');
+          return;
+        }
+        throw new Error('Factory jobs did not finish in time. The update will retry later.');
+      }
       if (await eligibleRevision(installed) !== revision) throw new Error('Main changed while staging. The update will retry.');
       if (!permitted()) return;
       await writeJson(marker, { workspace, revision, installed, pid: process.pid, certificate: cert.toString('base64') }, { flag: 'wx' });
@@ -210,12 +239,13 @@ function setup(ctx) {
       status('Restarting Factory to install the verified update.');
       ctx.app.quit();
     } catch (err) {
-      status(err.code ? 'Update could not access its files. Check the signed bootstrap and macOS permissions.' : err.message, true);
+      if (err instanceof UpdateCiPending) status(`${err.message} Factory checks again automatically.`);
+      else status(err.code ? 'Update could not access its files. Check the signed bootstrap and macOS permissions.' : err.message, true);
     } finally {
       if (!handedOff) {
         helper?.kill();
         if (ownsMarker) await fs.unlink(marker).catch(() => {});
-        if (sealed) ctx.setUpdateHold(false);
+        if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
         if (workspace) await fs.rm(workspace, { recursive: true, force: true }).catch(() => {});
       }
       if (root) await fs.rm(root, { recursive: true, force: true }).catch(() => {});
@@ -224,7 +254,11 @@ function setup(ctx) {
   }
 
   return {
-    state: () => ({ updater: { available, revision, error: enabled() && error, message: available && !enabled() ? 'Automatic Factory updates are off.' : message } }),
+    state: () => {
+      const active = enabled();
+      const wait = active && waitPhase ? updateWait(waitPhase, ctx.updateRunningApps(), ctx.updateIdle()) : null;
+      return { updater: { available, revision, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
+    },
     start() {
       if (!available) return;
       const timer = setInterval(poll, POLL_MS);
@@ -259,4 +293,4 @@ async function startupTrial(dataDir) {
   };
 }
 
-module.exports = { setup, startupTrial, updateFiles, eligibleRevision, verifyBootstrap, stage };
+module.exports = { setup, startupTrial, updateFiles, eligibleRevision, verifyBootstrap, stage, updateWait };

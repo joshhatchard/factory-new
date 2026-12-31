@@ -50,25 +50,62 @@ test('attempt and output limits need the user', () => {
 
 test('cooldown, dependency and overlap wait in the queue by themselves', () => {
   const cases = [
-    ['claude hit its usage limit; Factory retries after Sun, 12:33 AM', /reset/i],
-    ['Waiting for engine cooldown to expire', /reset/i],
-    ['Engine rate limited; retrying automatically after cooldown', /reset/i],
+    ['claude hit its usage limit; Factory retries after Sun, 12:33 AM', /cooldown/i],
+    ['Waiting for engine cooldown to expire', /cooldown/i],
+    ['Engine rate limited; retrying automatically after cooldown', /cooldown/i],
     ['Codex is already handling a Factory call', /Codex is already handling/],
     ['Depends on #4 to be completed', /#4/],
     ['Waiting for overlapping or unknown file scope to finish', /another ticket/i],
   ];
   for (const [blockedReason, row] of cases) {
-    const v = view({}, { memory: { blockedReason } });
+    const v = view({}, { memory: { blockedReason, blockedAt: Date.now() } });
     assert.equal(v.group, 'queued', blockedReason);
     assert.match(v.reason, row);
     assert.deepEqual(v.actions, []);
   }
 });
 
-test('an engine on cooldown explains a queued ticket before Factory records it', () => {
-  const v = view({ engine: 'codex' }, { cooldowns: { codex: new Date(2026, 0, 1, 0, 33).getTime() } });
-  assert.equal(v.group, 'queued');
-  assert.match(v.reason, /12:33/);
+test('the routed provider cooldown uses a known retry time and clears on the next scheduling check', () => {
+  const memory = { blockedReason: 'Waiting for engine cooldown to expire', blockedAt: Date.now(), blockedEngine: 'codex' };
+  const until = new Date(Date.now() + 86_400_000).setHours(0, 33, 0, 0);
+  const v = view({}, { memory, cooldowns: { codex: until } });
+  assert.match(v.detail, /automatically after/);
+  assert.doesNotMatch(v.detail, /unknown/);
+  assert.match(view({}, { memory, cooldowns: { codex: Date.now() - 1 } }).detail, /Reset time is unknown/);
+  assert.match(view({}, { cooldowns: { codex: until } }).headline, /next scheduling check/);
+});
+
+test('the queue explains a busy worker and clears the reason when a slot opens', () => {
+  const memory = { blockedReason: 'Waiting for a Factory worker to become available', blockedAt: Date.now() };
+  const waiting = view({}, { memory, workerFull: true });
+  assert.equal(waiting.summary, waiting.headline);
+  assert.match(waiting.headline, /worker to become available/);
+  assert.match(waiting.detail, /automatically/);
+  assert.deepEqual(ids(waiting), []);
+  assert.match(view({}, { memory, workerFull: false }).headline, /next scheduling check/);
+});
+
+test('dependency and quota waits label unavailable or outdated information', () => {
+  for (const [blockedReason, label] of [
+    ['Depends on #4 to be completed (unknown)', /#4 is unknown/],
+    ['Depends on #4 to be completed (cancelled)', /#4 was cancelled/],
+    ['Codex quota is unavailable or stale; conserve mode is waiting for a capacity reading', /unavailable or stale/],
+  ]) {
+    const v = view({}, { memory: { blockedReason, blockedAt: Date.now() } });
+    assert.match(v.headline, label);
+    assert.deepEqual(ids(v), []);
+  }
+  const stale = view({}, { memory: { blockedReason: 'Depends on #4 to be completed', blockedAt: Date.now() - 180_000 } });
+  assert.match(stale.headline, /stale/);
+});
+
+test('local checks are a wait only while the active worker reports that phase', () => {
+  const job = { repo, number: 7, phase: 'local-checks', step: 'Running local checks' };
+  const waiting = view({}, { jobs: [job] });
+  assert.match(waiting.summary, /local checks/);
+  assert.match(waiting.detail, /automatically/);
+  assert.deepEqual(ids(waiting), []);
+  assert.equal(view({}, { jobs: [{ ...job, phase: null, step: 'Committing and pushing' }] }).waiting, false);
 });
 
 test('paused fixing offers to resume', () => {
@@ -79,7 +116,7 @@ test('paused fixing offers to resume', () => {
 
 test('duplicates and the capacity reserve need the user', () => {
   assert.equal(view({}, { memory: { blockedReason: 'Duplicate of #3; not scheduling a second implementation' } }).group, 'needs');
-  const v = view({}, { memory: { blockedReason: "claude has 5% manual capacity remaining; Factory preserves the 15% reserve" } });
+  const v = view({}, { memory: { blockedReason: "claude has 5% manual capacity remaining; Factory preserves the 15% reserve", blockedAt: Date.now() } });
   assert.equal(v.group, 'needs');
   assert.deepEqual(ids(v), ['open-settings']);
 });
@@ -114,16 +151,16 @@ test('a repair that is running or waiting for review is in review', () => {
   for (const reviewRepairStatus of ['running', 'review-pending']) {
     const v = view({ state: 'prOpen' }, { memory: open({ reviewVerdict: 'concerns', reviewOutcome: '- bug', reviewRepairStatus }) });
     assert.equal(v.group, 'review');
-    assert.deepEqual(ids(v), ['open-pr']);
+    assert.deepEqual(ids(v), reviewRepairStatus === 'running' ? ['open-pr'] : []);
   }
 });
 
 test('fresh concerns are sent back to the worker without the user', () => {
-  const memory = open({ reviewVerdict: 'concerns', reviewOutcome: '- bug', blockedReason: 'Waiting for the engine that wrote this change before repairing the review findings' });
+  const memory = open({ reviewVerdict: 'concerns', reviewOutcome: '- bug', blockedReason: 'Waiting for the engine that wrote this change before repairing the review findings', blockedAt: Date.now() });
   const v = view({ state: 'prOpen' }, { memory });
   assert.equal(v.group, 'review');
-  assert.match(v.headline + v.detail, /send the notes back/);
-  assert.match(v.detail, /Waiting for the engine/);
+  assert.match(v.headline, /Waiting for the engine/);
+  assert.match(v.detail, /automatically/);
 });
 
 test('concerns that no repair will ever pick up are held', () => {
@@ -269,13 +306,33 @@ test('the ticket and PR numbers stay distinct and Fix again is the sole primary 
   assert.ok(v.actions.some((action) => action.id === 'merge-anyway' && !action.primary));
 });
 
-test('checks that have not started stay in review and show the elapsed wait', () => {
-  const v = view({ state: 'prOpen' }, { memory: open({
+test('GitHub CI moves from queued to running to passed and labels stale observations', () => {
+  const memory = open({
     reviewVerdict: 'clean', reviewedSha: 'abc', ciWait: { head: 'abc', since: Date.now() - 14 * 60_000 },
-  }) });
+  });
+  const ci = { pr: 12, head: 'abc', at: Date.now(), state: 'pending', notStarted: true };
+  const pr = (patch) => view({ state: 'prOpen' }, { memory, ci: { ...ci, ...patch } });
+  const v = pr();
   assert.equal(v.group, 'review');
-  assert.equal(v.summary, 'GitHub has not started checks for this PR yet (waiting 14 min). Nothing is wrong with the code.');
-  assert.deepEqual(v.actions.filter((action) => action.primary).map((action) => action.id), ['open-pr']);
+  assert.equal(v.summary, 'Waiting for GitHub CI to start (14 min).');
+  assert.deepEqual(ids(v), []);
+  assert.match(pr({ notStarted: false }).summary, /finish/);
+  assert.match(pr({ state: 'success', notStarted: false }).summary, /passed/);
+  assert.match(pr({ unknown: true }).summary, /unknown/);
+  const capped = pr({ state: 'failure', notStarted: false, blocked: { blockedReason: 'Configured attempt limit (5) has been reached' } });
+  assert.match(capped.summary, /reached its limit/);
+  assert.deepEqual(ids(capped), ['open-settings']);
+  assert.match(pr({ at: Date.now() - 180_000 }).summary, /stale/);
+});
+
+test('tickets display the updater wait only while it is holding the scheduler', () => {
+  const { updateWait } = require('../src/main/updater');
+  const wait = updateWait('staged', ['Notes'], false);
+  const v = view({}, { updateHeld: true, updateWait: wait });
+  assert.equal(v.summary, wait.headline);
+  assert.equal(v.detail, wait.detail);
+  assert.deepEqual(ids(v), []);
+  assert.match(view({}, { updateHeld: false, updateWait: wait }).headline, /scheduling check/);
 });
 
 test('a merged ticket keeps both numbers and displays the daily follow-up limit note', () => {

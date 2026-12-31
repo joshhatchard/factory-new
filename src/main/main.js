@@ -254,6 +254,7 @@ function context() {
     updateHeld: () => updateHold,
     setUpdateHold: (value) => { updateHold = value; },
     updateRunnersActive: () => [...manager.runners.values()].some((runner) => runner.child),
+    updateRunningApps: () => [...manager.runners.values()].filter((runner) => runner.child).map((runner) => runner.app.name),
     updateIdle: () => appActions === 0 && manager.busy.size === 0 && extensions.every((ext) => !ext.updateBusy?.()),
     send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
     dataDir: app.getPath('userData'),

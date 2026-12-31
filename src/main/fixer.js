@@ -221,6 +221,7 @@ class Fixer extends EventEmitter {
     this.ledger = ledger || new UsageLedger(dataDir);
     this.providerUsage = providerUsage || new ProviderUsage({ dataDir, ledger: this.ledger });
     this.scheduler = new Scheduler();
+    this.ciStatus = {};
     this.updateHeld = () => false;
     this.brain = new ProjectBrain(dataDir);
     tickets?.on?.('refreshed', (repo, items) => this.reconcileCancellations(repo, items));
@@ -239,7 +240,9 @@ class Fixer extends EventEmitter {
 
   remember(repo, number, patch) {
     const key = `${repo}#${number}`;
-    this.memory[key] = { ...(this.memory[key] || {}), ...patch };
+    if ('checkpointHead' in patch || patch.cancelRequested || patch.outcomeRecorded) delete this.ciStatus[key];
+    const wait = 'blockedReason' in patch ? { blockedAt: Date.now(), blockedEngine: null, blockedResetAt: null } : {};
+    this.memory[key] = { ...(this.memory[key] || {}), ...wait, ...patch };
     this.saveMemory();
   }
 
@@ -255,9 +258,9 @@ class Fixer extends EventEmitter {
     return this.jobs.values().next().value || null;
   }
 
-  step(s) {
+  step(s, phase = null) {
     const job = this.als.getStore();
-    if (job) job.step = s;
+    if (job) Object.assign(job, { step: s, phase });
     this.note(job ? `· #${job.number}: ${s}` : `· ${s}`);
     this.emit('change');
   }
@@ -473,6 +476,11 @@ class Fixer extends EventEmitter {
     const live = this.getConfig().settings;
     const spend = spendGate(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key, live));
     const capacity = this.providerUsage.gate(resolved.engineId, live);
+    if (this.ciStatus[key] && (!spend.ok || !capacity.ok)) {
+      this.ciStatus[key].blocked = {
+        blockedReason: spend.reason || capacity.reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null,
+      };
+    }
     return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !this.updateHeld() && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
   }
 
@@ -722,7 +730,7 @@ class Fixer extends EventEmitter {
       const key = `${app.repo}#${issue.number}`;
       if (this.jobs.has(key) || this.cancellationRequested(key)) continue;
       if ((this.memory[key]?.cooldownUntil || 0) > Date.now()) {
-        this.remember(app.repo, issue.number, { blockedReason: 'Waiting for engine cooldown to expire' });
+        this.remember(app.repo, issue.number, { blockedReason: 'Waiting for engine cooldown to expire', blockedEngine: this.memory[key]?.blockedEngine });
         continue;
       }
       const text = `${issue.title || ''}\n${partDetails(issue.body) ?? issue.body ?? ''}`;
@@ -736,13 +744,19 @@ class Fixer extends EventEmitter {
       const dependencySection = [...text.matchAll(/\bdepends?\s+on\s+([^\n.]+)/gi)].flatMap((m) => [...m[1].matchAll(/#(\d+)/g)].map((n) => n[1]));
       if (dependencySection.length) {
         let unmet = null;
+        let dependencyStatus = null;
         for (const dep of [...new Set(dependencySection)]) {
           let predecessor;
           try { predecessor = await this.gh.getIssue(app.repo, Number(dep)); } catch {}
-          if (predecessor?.state !== 'closed' || predecessor?.state_reason === 'not_planned' || predecessor?.stateReason === 'not_planned') { unmet = dep; break; }
+          const cancelled = predecessor?.state_reason === 'not_planned' || predecessor?.stateReason === 'not_planned';
+          if (predecessor?.state !== 'closed' || cancelled) {
+            unmet = dep;
+            dependencyStatus = !predecessor ? 'unknown' : cancelled ? 'cancelled' : null;
+            break;
+          }
         }
         if (unmet) {
-          this.remember(app.repo, issue.number, { blockedReason: `Depends on #${unmet} to be completed` });
+          this.remember(app.repo, issue.number, { blockedReason: `Depends on #${unmet} to be completed${dependencyStatus ? ` (${dependencyStatus})` : ''}` });
           continue;
         }
       }
@@ -755,7 +769,7 @@ class Fixer extends EventEmitter {
       const resolved = await this.resolveEngine(app, issue, routed);
       const capacity = this.providerUsage.gate(resolved.engineId, this.getConfig().settings);
       if (!spend.ok || !capacity.ok) {
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason });
+        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null });
         continue;
       }
       const candidate = { repo: app.repo, number: issue.number, paths: pathsFromIssue(issue) };
@@ -809,7 +823,7 @@ class Fixer extends EventEmitter {
       const spend = this.workSpend(this.ledger.ticket(app.repo, issue.number), key, live, ciFailure);
       const capacity = this.providerUsage.gate(engineId, live);
       if (this.updateHeld() || this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok) {
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason });
+        this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null });
         return null;
       }
       if (ciRepairSha) {
@@ -916,15 +930,15 @@ class Fixer extends EventEmitter {
 
       let checkResult = { ok: true };
       if (checks.length) {
-        this.step('Running the same checks as GitHub');
+        this.step('Running local checks', 'local-checks');
         await this.prepareChecks(checks, dir);
         checkResult = await this.runChecks(checks, dir);
         if (!checkResult.ok) {
-          this.step(`Checks failed, asking ${engine.name} to fix them`);
+          this.step(`Local checks failed, asking ${engine.name} to fix them`, 'local-checks');
           this.remember(app.repo, issue.number, { pendingLocalRetry: { ticket: ticketFingerprint(issue), baseSha } });
           res = await this.runTrackedEngine(app, issue, { ...engineOpts, repairOf: 'local-check-failure' }, `${activePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`, 'retry');
           if (res.ok) summary = res.text;
-          this.step('Running checks again');
+          this.step('Running local checks again', 'local-checks');
           await this.prepareChecks(checks, dir);
           checkResult = await this.runChecks(checks, dir);
         }
@@ -987,14 +1001,14 @@ class Fixer extends EventEmitter {
       if (this.workerAborted()) return null;
       if (err instanceof ProviderCooldown) {
         if (err instanceof ProviderDeferred) {
-          this.remember(app.repo, issue.number, { claimed: false, blockedReason: err.message });
+          this.remember(app.repo, issue.number, { claimed: false, blockedReason: err.message, blockedEngine: err.engineId, blockedResetAt: err.resetsAt });
           try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
           return null;
         }
         const msg = 'Engine capacity was exhausted; Factory requeued this ticket after the provider cooldown.';
         this.lastError = msg;
         this.note(msg);
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });
+        this.remember(app.repo, issue.number, { claimed: false, blockedReason: 'Engine rate limited; retrying automatically after cooldown', blockedEngine: this.memory[key]?.blockedEngine });
         try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
         return null;
       }
@@ -1030,11 +1044,12 @@ class Fixer extends EventEmitter {
 
     const checks = this.checksFor(app, dir);
     if (checks.length) {
-      this.step('Running the same checks as GitHub');
+      this.step('Running local checks', 'local-checks');
       await this.prepareChecks(checks, dir);
       const checkResult = await this.runChecks(checks, dir);
       if (!checkResult.ok) throw new UserFacing(`The verified checkpoint still fails \`${checkResult.command}\`; Factory did not start a CI repair or regenerate implementation.`);
     }
+    this.step('Verifying the saved change');
     const base = app.branch || 'main';
     const mergeBase = await this.git(['merge-base', `origin/${base}`, 'HEAD'], dir);
     const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
@@ -1075,7 +1090,12 @@ class Fixer extends EventEmitter {
     const spend = stage === 'review' ? this.reviewSpend(history, limits, mem, head) : spendGate(history, limits);
     if (!spend.ok) throw new UserFacing(spend.reason);
     const admission = this.providerUsage.admit(engineOpts.engineId, settings);
-    if (!admission.ok) throw new ProviderDeferred(admission.reason);
+    if (!admission.ok) {
+      const error = new ProviderDeferred(admission.reason);
+      error.engineId = engineOpts.engineId;
+      error.resetsAt = admission.resetsAt;
+      throw error;
+    }
     try {
       if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`);
       return await this.invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key });
@@ -1128,7 +1148,7 @@ class Fixer extends EventEmitter {
       }
       setProviderCooldown(this.dataDir, engineOpts.engineId, quotaResetAt(error));
       // Short, because the ticket may be switched to another engine meanwhile.
-      this.remember(app.repo, issue.number, { cooldownUntil: Date.now() + 5 * 60 * 1000, blockedReason: 'Engine rate limited; retrying automatically after cooldown' });
+      this.remember(app.repo, issue.number, { cooldownUntil: Date.now() + 5 * 60 * 1000, blockedReason: 'Engine rate limited; retrying automatically after cooldown', blockedEngine: engineOpts.engineId });
       throw new ProviderCooldown('Provider quota');
     }
     const fingerprint = !res.ok ? failureFingerprint(error) : null;
@@ -1278,6 +1298,7 @@ class Fixer extends EventEmitter {
     const key = `${app.repo}#${issue.number}`;
     const mem = this.memory[key] || {};
     if (mem.outcomeRecorded) return 'merged';
+    delete this.ciStatus[key];
     const pr = await this.gh.getPull(app.repo, prNumber);
     if (!pr || typeof pr !== 'object') return 'waiting';
     if (pr.merged) {
@@ -1298,6 +1319,7 @@ class Fixer extends EventEmitter {
     const report = await this.gh.checksState(app.repo, sha, { details: true, base: pr.base?.ref });
     const checks = report?.state ?? report;
     const waitingToStart = report?.notStarted || checks === 'none';
+    this.ciStatus[key] = { pr: prNumber, head: sha, at: Date.now(), state: checks, notStarted: waitingToStart, unknown: report?.unknown };
     if (waitingToStart) {
       const now = Date.now();
       const since = Math.min(now, report?.queuedAt ?? now, mem.ciWait?.head === sha ? mem.ciWait.since : now);
@@ -1369,11 +1391,16 @@ class Fixer extends EventEmitter {
       if (await this.recordMerged(app, issue, latest, mem)) this.emit('merged', { app, issue, prNumber, manual: true });
       return 'merged';
     }
+    if (latest.head?.sha !== sha) delete this.ciStatus[key];
     if (latest.state !== 'open' || latest.head?.sha !== sha || latest.mergeable !== true) return 'waiting';
     // The final check and settings read happen after the last remote PR read;
     // only this exact, still-reviewed head is ever sent in the merge PUT.
     const finalChecks = await this.gh.checksState(app.repo, sha, { details: true, base: latest.base?.ref });
-    if ((finalChecks?.state ?? finalChecks) !== 'success') return 'waiting';
+    if ((finalChecks?.state ?? finalChecks) !== 'success') {
+      const state = finalChecks?.state ?? finalChecks;
+      this.ciStatus[key] = { pr: prNumber, head: sha, at: Date.now(), state, notStarted: finalChecks?.notStarted || state === 'none', unknown: finalChecks?.unknown };
+      return 'waiting';
+    }
     const live = this.getConfig().settings;
     if (this.cancellationRequested(key)) return 'closed';
     if (this.updateHeld() || live.fixerPaused) return 'paused';
@@ -1434,7 +1461,7 @@ class Fixer extends EventEmitter {
       || (!reviewOnly && history.paidAttempts + 2 > limit ? `Repairing the review findings needs 2 more paid calls, over the limit of ${limit}` : null)
       || (ready ? null : 'Waiting for the engine that wrote this change before repairing the review findings');
     if (reason) {
-      this.remember(app.repo, issue.number, { blockedReason: reason });
+      this.remember(app.repo, issue.number, { blockedReason: reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null });
       return false;
     }
     if (!reviewOnly) this.remember(app.repo, issue.number, { reviewRepairStatus: 'running', blockedReason: null });
@@ -1490,7 +1517,7 @@ class Fixer extends EventEmitter {
         if (!repaired.ok) return manual(`${engine.name} could not finish repairing the review findings; repair them manually`);
         if ((await this.git(['status', '--porcelain'], dir)) === before) return manual(`${engine.name} made no changes for the review findings; decide on them manually`);
         if (checks.length) {
-          this.step('Running the same checks as GitHub');
+          this.step('Running local checks', 'local-checks');
           await this.prepareChecks(checks, dir);
           const checked = await this.runChecks(checks, dir);
           if (!checked.ok) return manual(`The review repair fails ${checked.command}, so it was not pushed`);
@@ -1501,6 +1528,7 @@ class Fixer extends EventEmitter {
         await this.git(['push', '--quiet', 'origin', branch], dir);
       }
 
+      this.step('Verifying the reconciled change');
       const head = await this.git(['rev-parse', 'HEAD'], dir);
       const mergeBase = await this.git(['merge-base', `origin/${app.branch || 'main'}`, 'HEAD'], dir);
       const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
@@ -1586,6 +1614,7 @@ class Fixer extends EventEmitter {
 
       const checks = this.checksFor(app, dir);
       if (checks.length) {
+        this.step('Running local checks', 'local-checks');
         await this.prepareChecks(checks, dir);
         const checked = await this.runChecks(checks, dir);
         if (!checked.ok) {
@@ -1596,6 +1625,7 @@ class Fixer extends EventEmitter {
         }
       }
 
+      this.step('Verifying the reconciled change');
       const head = await this.git(['rev-parse', 'HEAD'], dir);
       const mergeBase = await this.git(['merge-base', `origin/${base}`, 'HEAD'], dir);
       const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
@@ -1728,7 +1758,7 @@ class Fixer extends EventEmitter {
       const cooldown = providerCooldown(this.dataDir, engine.id);
       if (!cooldown.ok) cooldowns[engine.id] = cooldown.until;
     }
-    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
+    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, ciStatus: this.ciStatus, workerFull: this.jobs.size >= this.parallel(), updateHeld: this.updateHeld(), current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
   }
 }
 

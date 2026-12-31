@@ -110,3 +110,13 @@ for (const outcome of ['acknowledge', 'timeout', 'commit failure', 'invalid sign
     }
   });
 }
+
+test('managed app waits clear as apps stop, then the update proceeds automatically', () => {
+  const { updateWait } = require('../src/main/updater');
+  assert.match(updateWait('available', ['Notes', 'Timer'], true).headline, /Notes, Timer/);
+  assert.match(updateWait('available', ['Notes'], true).detail, /Stop the running managed apps/);
+  assert.match(updateWait('available', [], true).detail, /checks again automatically/);
+  assert.match(updateWait('staged', [], false).headline, /jobs to finish/);
+  assert.match(updateWait('staged', [], true).headline, /preparing to install/);
+  assert.equal(updateWait(null, [], true), null);
+});
