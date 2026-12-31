@@ -71,7 +71,7 @@ const settings: Settings = {
 };
 
 const appInfo = (id: string, name: string, repo: string, status: AppInfo['status']): AppInfo => ({
-  id, name, repo, status, path: `/Users/demo/${id}`, runCommand: 'npm run dev', branch: 'main', autoPull: true, engine: null, checkCommand: '',
+  id, name, repo, isFactory: false, status, path: `/Users/demo/${id}`, runCommand: 'npm run dev', branch: 'main', autoPull: true, engine: null, checkCommand: '',
   check: { at: now, status: 'up-to-date', reason: null },
 });
 

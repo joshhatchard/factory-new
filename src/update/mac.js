@@ -4,6 +4,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createHash } = require('node:crypto');
+const { UPDATE_DISTRIBUTION } = require('../product');
 
 const exec = promisify(execFile);
 const DESTINATION = '/Applications/Factory.app';
@@ -24,7 +25,7 @@ async function command(file, args, { message, ...options } = {}) {
 async function certificate(bundle, scratch) {
   const stat = await fs.lstat(bundle);
   if (!stat.isDirectory() || await fs.realpath(bundle) !== bundle) throw new Error('Factory bundle must be a real directory.');
-  await command('/usr/bin/codesign', ['--verify', '--deep', '--strict', '-R', '=identifier "com.joshhatchard.factory"', bundle], {
+  await command('/usr/bin/codesign', ['--verify', '--deep', '--strict', '-R', `=identifier "${UPDATE_DISTRIBUTION.appId}"`, bundle], {
     message: 'Factory must have a valid certificate signature. Run the signed bootstrap first.',
   });
   const certs = await fs.mkdtemp(path.join(scratch, 'cert-'));

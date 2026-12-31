@@ -4,7 +4,7 @@ export function groupApps(apps: AppInfo[]) {
   const factoryApps: AppInfo[] = [];
   const otherApps: AppInfo[] = [];
   for (const app of apps) {
-    if (app.repo?.toLowerCase() === 'joshhatchard/factory-new') {
+    if (app.isFactory) {
       factoryApps.push(app);
     } else {
       otherApps.push(app);

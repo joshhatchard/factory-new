@@ -11,6 +11,7 @@ if [[ "$(uname)" != "Darwin" ]]; then
   exit 1
 fi
 command -v npm >/dev/null || { echo "npm not found. Install Node from https://nodejs.org first." >&2; exit 1; }
+APP_ID="$(node -p 'require("./src/product").product.appId')"
 
 DEST="/Applications/Factory.app"
 STAMP_NAME="factory-build-commit"
@@ -126,7 +127,6 @@ if [[ -z "$IDENTITY" && -z "${FACTORY_NO_CERT:-}" ]]; then
     IDENTITY="Factory Local Signing"
   fi
 fi
-APP_ID="com.joshhatchard.factory"
 if [[ -n "$IDENTITY" ]]; then
   echo "→ Signing with \"$IDENTITY\""
   if ! codesign --force --deep --sign "$IDENTITY" "$DEST"; then

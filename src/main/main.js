@@ -7,6 +7,7 @@ const git = require('./git');
 const { loadShellPath } = require('./shell');
 const { AppManager } = require('./appManager');
 const { setup: setupUpdater, startupTrial, updateFiles } = require('./updater');
+const { product } = require('../product');
 
 // The installed app and a copy run with `npm start` use separate data
 // folders, so they never block each other.
@@ -19,7 +20,8 @@ log.setup(app);
 const { clearStaleLock } = require('./singleton');
 console.log(`Single-instance check: ${clearStaleLock(app.getPath('userData'))}`);
 
-const pending = app.isPackaged && process.platform === 'darwin' && !process.env.FACTORY_UPDATE_TRIAL
+const signedUpdates = product.supportsSelfUpdate && app.isPackaged && process.platform === 'darwin';
+const pending = signedUpdates && !process.env.FACTORY_UPDATE_TRIAL
   && fs.existsSync(updateFiles(app.getPath('userData')).marker);
 const gotLock = !pending && app.requestSingleInstanceLock();
 if (pending) app.exit(0);
@@ -66,7 +68,9 @@ function saveConfig() {
 
 function state() {
   const base = {
-    apps: cfg.apps.map((a) => ({ ...a, status: manager.status(a.id), check: manager.checks[a.id] || null })),
+    apps: cfg.apps.map((a) => ({
+      ...a, isFactory: product.isSelfRepo(a.repo), status: manager.status(a.id), check: manager.checks[a.id] || null,
+    })),
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
     canOpenAtLogin: canOpenAtLogin(),
@@ -284,7 +288,7 @@ app.whenReady().then(async () => {
 
 async function start() {
   if (!gotLock) return;
-  const trial = app.isPackaged && process.platform === 'darwin' ? await startupTrial(app.getPath('userData')) : null;
+  const trial = signedUpdates ? await startupTrial(app.getPath('userData')) : null;
   trialStarting = updateHold = !!trial;
   if (process.platform === 'darwin') await loadShellPath().catch(() => false);
   // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
