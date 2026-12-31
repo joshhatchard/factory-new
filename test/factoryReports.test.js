@@ -65,14 +65,39 @@ test('prefills diagnostics from bounded stage metadata without exposing raw priv
 
 test('suggests a matching past report even if closed and unlabelled', async () => {
   const { reports, issues, writes, owner } = setup();
-  const draft = await reports.preview(owner, source, now);
+  const clone = { ...source, memory: { timeline: [{ ...row, detail: 'Preparing a clean copy of the repo' }] } };
+  const draft = await reports.preview(owner, clone, now);
   await reports.submit(owner, { ...draft, confirmed: true });
   Object.assign(issues[0], { labels: [], state: 'closed' });
-  const otherStage = { ...source, memory: { timeline: [{ ...row, stage: 'review' }] } };
+  const otherStage = { ...clone, memory: { timeline: [{ ...clone.memory.timeline[0], stage: 'review' }] } };
   assert.equal((await reports.preview(owner, otherStage, now)).duplicate, null);
-  const repeat = await reports.preview(owner, { ...source, repo: 'example/other', number: 90 }, now);
+  const repeat = await reports.preview(owner, { ...clone, repo: 'example/other', number: 90 }, now);
   assert.deepEqual(repeat.duplicate, { number: 20, url: `https://github.com/${REPO}/issues/20` });
   assert.equal(writes.length, 1);
+});
+
+test('quiet reports match only the same known operation within a stage', async () => {
+  const { reports, issues, writes, owner } = setup();
+  const incident = (detail) => ({ ...source, memory: { timeline: [{ ...row, detail }] } });
+  const clone = incident('Preparing a clean copy of the repo');
+  const install = incident('Installing dependencies');
+  const first = await reports.submit(owner, { ...await reports.preview(owner, clone, now), confirmed: true });
+  const installDraft = await reports.preview(owner, install, now);
+  assert.equal(installDraft.duplicate, null);
+  assert.match(installDraft.body, /Operation: Installing dependencies/);
+  const second = await reports.submit(owner, { ...installDraft, confirmed: true });
+  issues.unshift({ number: 99, body: '<!-- factory-bug-report: quiet-stage/coding/generic legacy-id -->' });
+  assert.deepEqual((await reports.preview(owner, clone, now)).duplicate, first);
+  assert.deepEqual((await reports.preview(owner, install, now)).duplicate, second);
+  assert.equal((await reports.preview(owner, source, now)).duplicate, null);
+
+  const privateDetail = '/Users/alice/private';
+  const unknown = incident(privateDetail);
+  const draft = await reports.preview(owner, unknown, now);
+  assert.equal(draft.duplicate, null);
+  await reports.submit(owner, { ...draft, confirmed: true });
+  assert.doesNotMatch(JSON.stringify([draft, writes.at(-1)]), /alice|private/);
+  assert.equal((await reports.preview(owner, unknown, now)).duplicate, null);
 });
 
 test('a newer dependency failure does not hide the matching clone failure in the same stage', async () => {

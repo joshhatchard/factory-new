@@ -164,6 +164,56 @@ test('a repeat worker failure suggests the first report using a sanitized operat
   await fixer.runJob(key, { appId: app.id, step: 'Starting' }, () => assert.equal(fixer.memory[key].reportFailure, undefined));
 });
 
+for (const [seam, operation, ciFailure] of [
+  ['resolveEngine', 'Resolving the coding engine', null],
+  ['getIssue', 'Checking the ticket before work', 'Checks failed'],
+]) {
+  test(`a pre-admission ${seam} failure can be previewed from ticket state and retried`, async () => {
+    const { fixer, cfg, gh, issues } = setup();
+    const app = cfg.apps[0];
+    const issue = issues[7];
+    const key = `${app.repo}#7`;
+    const target = seam === 'resolveEngine' ? fixer : gh;
+    const original = target[seam];
+    const error = new TypeError('Private pre-admission details');
+    target[seam] = async () => { throw error; };
+    const opts = ciFailure ? { ciFailure, ciRepairSha: 'failed-head' } : {};
+    if (ciFailure) {
+      issue.labels = labels.withState(issue.labels, 'prOpen');
+      fixer.remember(app.repo, 7, { ciRetries: 0 });
+    }
+    let publishedFailure;
+    fixer.on('change', () => { publishedFailure = fixer.state().fixer.memory[key]?.reportFailure; });
+
+    await assert.rejects(fixer.launch(app, issue, opts), (err) => err === error);
+    const { memory, jobs } = fixer.state().fixer;
+    const failure = { stage: ciFailure ? 'repair' : 'queued', type: 'TypeError', operation };
+    assert.deepEqual(memory[key]?.reportFailure, failure);
+    assert.deepEqual(publishedFailure, failure);
+    assert.deepEqual(fixer.loadMemory()[key].reportFailure, failure);
+    assert.doesNotMatch(JSON.stringify(memory[key]), /Private pre-admission details/);
+    assert.equal(jobs.length, 0);
+    assert.equal(fixer.inflight.size, 0);
+    assert.equal(fixer.ciRepairAdmissions.size, 0);
+    assert.equal(labels.stateOf(issue.labels), ciFailure ? 'prOpen' : 'approved');
+    assert.equal(memory[key].ciRetries, ciFailure ? 0 : undefined);
+    assert.deepEqual(gh.calls, []);
+    const reports = new FactoryReports({ gh, version: '0.1.0' });
+    const draft = await reports.preview({}, { repo: app.repo, number: 7, memory: memory[key], workerLive: false });
+    assert.ok(draft.body.includes(`Operation: ${operation}`));
+    assert.doesNotMatch(draft.body, /Private pre-admission details/);
+
+    target[seam] = original;
+    const result = {};
+    fixer.workInner = async () => {
+      assert.equal(fixer.memory[key].reportFailure, undefined);
+      return result;
+    };
+    assert.equal(await fixer.launch(app, issue, opts), result);
+    assert.equal(fixer.ciRepairAdmissions.size, 0);
+  });
+}
+
 test('an internal failure stored before bug reports can still be reported after restart', () => {
   const { fixer } = setup();
   const key = 'josh/app#7';
@@ -325,6 +375,7 @@ test('a persisted budget block happens before a job takes a capacity slot', asyn
   assert.equal(s.engineRuns.length, 0);
   assert.equal(s.fixer.jobs.size, 0);
   assert.match(s.fixer.memory['josh/app#7'].blockedReason, /budget/i);
+  assert.equal(s.fixer.memory['josh/app#7'].reportFailure, undefined);
 });
 
 test('provider quota requeues after a durable cooldown instead of needs help', async () => {

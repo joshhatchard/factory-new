@@ -13,7 +13,7 @@ const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings } = require('./reviewTriage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
-const { PR_POLL_OPERATION, recordableFailure } = require('./factoryReports');
+const { PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
@@ -937,6 +937,7 @@ class Fixer extends EventEmitter {
     const ciFailure = opts.ciFailure || this.memory[`${app.repo}#${issue.number}`]?.ciFailure || null;
     const key = `${app.repo}#${issue.number}`;
     const ciRepairSha = opts.ciRepairSha;
+    let operation;
     try {
       const settings = this.getConfig().settings;
       // A ticket/app selection is an override. The global default is the router's
@@ -944,9 +945,12 @@ class Fixer extends EventEmitter {
       const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
       const prior = this.ledger.ticket(app.repo, issue.number);
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
+      operation = RESOLVE_ENGINE_OPERATION;
       const resolved = await this.resolveEngine(app, issue, routed);
       const { engineId, engine } = resolved;
+      operation = CHECK_TICKET_OPERATION;
       const latest = await this.gh.getIssue(app.repo, issue.number);
+      operation = null;
       if (latest?.state === 'closed' || this.cancellationRequested(key)) return null;
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
@@ -964,6 +968,14 @@ class Fixer extends EventEmitter {
       const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
       if (!ciFailure && labels.stateOf(latest?.labels) === 'approved') this.recordStage(key, 'queued', 'Approved for work');
       return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }), ciFailure ? 'repair' : 'coding');
+    } catch (err) {
+      if (operation && !(err instanceof UserFacing || err instanceof ProviderCooldown)
+        && issue.state !== 'closed' && !this.cancellationRequested(key) && !this.memory[key]?.outcomeRecorded && !this.jobs.has(key)) {
+        const reportFailure = recordableFailure(null, err, { stage: ciFailure ? 'repair' : 'queued', operation });
+        this.remember(app.repo, issue.number, { reportFailure });
+        this.emit('change');
+      }
+      throw err;
     } finally {
       if (ciRepairSha) this.ciRepairAdmissions.delete(key);
     }

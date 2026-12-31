@@ -11,6 +11,8 @@ const STAGES = new Map([
 ]);
 const ERROR_TYPES = new Set(['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError']);
 const PR_POLL_OPERATION = 'Checking the open PR';
+const RESOLVE_ENGINE_OPERATION = 'Resolving the coding engine';
+const CHECK_TICKET_OPERATION = 'Checking the ticket before work';
 const ENGINE_OPERATIONS = new Map([
   ['plan', 'Creating a bounded implementation plan'], ['fix', 'Implementing the ticket'],
   ['ci-repair', 'Repairing GitHub checks'], ['retry', 'Repairing local checks'],
@@ -23,7 +25,7 @@ const OPERATIONS = new Set([
   'Running local checks', 'Running local checks again',
   'Committing changes', 'Pushing changes to GitHub', 'Opening a pull request', 'Verifying the saved change',
   'Preparing the PR branch', 'Reconciling the PR branch', 'Verifying the reconciled change', PR_POLL_OPERATION,
-  ...ENGINE_OPERATIONS.values(),
+  RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, ...ENGINE_OPERATIONS.values(),
 ]);
 
 function reportIncident(memory, workerLive, now) {
@@ -38,7 +40,10 @@ function reportIncident(memory, workerLive, now) {
   }
   const quiet = workerLive && timeline.findLast((row) => row.local && row.endedAt == null
     && Number.isFinite(row.progressAt) && now - row.progressAt >= QUIET_MS);
-  return quiet ? { kind: 'quiet-stage', stage: STAGES.has(quiet.stage) ? quiet.stage : null, quietAt: quiet.progressAt } : null;
+  return quiet ? {
+    kind: 'quiet-stage', stage: STAGES.has(quiet.stage) ? quiet.stage : null, quietAt: quiet.progressAt,
+    operation: OPERATIONS.has(quiet.detail) ? quiet.detail : null,
+  } : null;
 }
 
 function recordableFailure(memory, error, context) {
@@ -87,13 +92,13 @@ class FactoryReports {
     ].join('\n\n');
 
     const id = randomUUID();
-    const operationKey = kind === 'internal-error' ? `/${operation?.toLowerCase().replaceAll(' ', '-') || 'unknown'}` : '';
-    const signature = `<!-- factory-bug-report: ${kind}/${stage || 'unknown'}/${type || 'generic'}${operationKey} `;
+    const operationKey = operation?.toLowerCase().replaceAll(' ', '-') || 'unknown';
+    const signature = `<!-- factory-bug-report: ${kind}/${stage || 'unknown'}/${type || 'generic'}/${operationKey} `;
     this.drafts.set(owner, { id, signature });
     let duplicate = null;
     let lookupFailed = false;
-    // An internal error without a known operation is too broad to match.
-    if (kind !== 'internal-error' || operation) {
+    // An incident without a known operation is too broad to match.
+    if (operation) {
       try {
         // GitHub can omit requested labels when a reporter lacks write access.
         const issues = await this.gh.listIssues(REPO, '', 'all');
@@ -131,4 +136,4 @@ class FactoryReports {
   }
 }
 
-module.exports = { FactoryReports, PR_POLL_OPERATION, recordableFailure };
+module.exports = { FactoryReports, PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure };
