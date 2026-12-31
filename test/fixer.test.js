@@ -127,6 +127,24 @@ test('detectChecks ignores the npm placeholder test script', () => {
   assert.deepEqual(detectChecks(null), []);
 });
 
+test('an unexpected worker failure is reportable until the ticket runs again', async () => {
+  const { fixer, cfg, issues } = setup({ engine: () => { throw new TypeError('Private details'); } });
+  const app = cfg.apps[0];
+  const key = `${app.repo}#7`;
+  await fixer.work(app, issues[7]);
+  assert.deepEqual(fixer.memory[key].reportFailure, { stage: 'coding', type: 'TypeError' });
+  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  await fixer.runJob(key, { appId: app.id, step: 'Starting' }, () => assert.equal(fixer.memory[key].reportFailure, undefined));
+});
+
+test('an internal failure stored before bug reports can still be reported after restart', () => {
+  const { fixer } = setup();
+  const key = 'josh/app#7';
+  fixer.memory[key] = { blockedReason: 'Factory hit an error: Private details' };
+  fixer.saveMemory();
+  assert.deepEqual(fixer.loadMemory()[key].reportFailure, { stage: null, type: null });
+});
+
 test('fixPrompt tells the engine not to commit and which checks must pass', () => {
   const p = fixPrompt({ issue: { number: 3, title: 'T', body: 'B' }, screenshot: '/s.png', checks: ['npm test'] });
   assert.match(p, /#3/);

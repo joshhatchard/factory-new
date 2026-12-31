@@ -13,6 +13,7 @@ const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings } = require('./reviewTriage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
+const { recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
@@ -250,6 +251,9 @@ class Fixer extends EventEmitter {
     try {
       const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       for (const mem of Object.values(memory)) {
+        if (!mem.reportFailure && typeof mem.blockedReason === 'string' && mem.blockedReason.startsWith('Factory hit an error: ')) {
+          mem.reportFailure = recordableFailure(mem);
+        }
         for (const stage of mem.timeline || []) {
           if ((stage.local || JOB_WAIT_STAGES.has(stage.stage)) && stage.endedAt == null) {
             stage.endedAt = stage.progressAt;
@@ -391,6 +395,7 @@ class Fixer extends EventEmitter {
 
   async runJob(key, job, run, workStage = 'coding') {
     job.workStage = workStage;
+    if (this.memory[key]?.reportFailure) delete this.memory[key].reportFailure;
     this.finishStage(key, 'queued');
     this.recordStage(key, workStage, job.step, { local: true });
     this.jobControllers.set(job, new AbortController());
@@ -1140,7 +1145,10 @@ class Fixer extends EventEmitter {
         : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Run again** in Factory. If it keeps happening, send this message to Claude.`;
       this.lastError = msg;
       this.note(msg);
-      this.remember(app.repo, issue.number, { claimed: false, blockedReason: msg });
+      this.remember(app.repo, issue.number, {
+        claimed: false, blockedReason: msg,
+        ...(err instanceof UserFacing ? {} : { reportFailure: recordableFailure(this.memory[key], err) }),
+      });
       try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
       return null;
     }
@@ -1702,6 +1710,9 @@ class Fixer extends EventEmitter {
       if (result.reviewVerdict === 'clean') this.note(`Review findings on PR #${prNumber} repaired and re-reviewed`);
     } catch (err) {
       if (this.workerAborted()) return;
+      if (!(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+        update({ reportFailure: recordableFailure(this.memory[key], err) });
+      }
       if (phase === 'review') {
         // The repair is safely pushed. Only the review is retried, once the
         // cooldown, budget or pause that stopped it has cleared.
@@ -1714,7 +1725,10 @@ class Fixer extends EventEmitter {
             update({ reviewRepairRounds: this.memory[key].reviewRepairRounds - 1 });
           }
           update({ reviewRepairStatus: null, blockedReason: 'Review repair paused; it restarts when the engine is available' });
-        } catch (e) { manual(`Factory could not set aside an interrupted review repair: ${e.message}`); }
+        } catch (e) {
+          update({ reportFailure: recordableFailure(this.memory[key], e) });
+          manual(`Factory could not set aside an interrupted review repair: ${e.message}`);
+        }
       } else manual(`Repairing the review findings failed: ${err.message}`);
     }
   }
@@ -1808,7 +1822,10 @@ class Fixer extends EventEmitter {
         return 'waiting';
       }
       const reason = `Factory stopped while reconciling PR #${prNumber}: ${err.message}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
-      this.remember(app.repo, issue.number, { handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null });
+      this.remember(app.repo, issue.number, {
+        handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null,
+        ...(err instanceof UserFacing ? {} : { reportFailure: recordableFailure(this.memory[key], err) }),
+      });
       await this.setState(app, issue.number, 'needsHelp', reason);
       return 'conflict';
     }

@@ -1,0 +1,100 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { FactoryReports, recordableFailure } = require('../src/main/factoryReports');
+
+const REPO = 'joshhatchard/factory-new';
+const now = Date.parse('2026-12-31T00:10:00Z');
+const row = { stage: 'coding', local: true, startedAt: now - 360_000, progressAt: now - 300_000, endedAt: null };
+const source = { repo: 'example/project', number: 7, memory: { timeline: [row] }, workerLive: true };
+
+function setup() {
+  const issues = [];
+  const writes = [];
+  const gh = {
+    listIssues: async (...args) => {
+      assert.deepEqual(args, [REPO, '', 'all']);
+      return issues;
+    },
+    createIssue: async (repo, fields) => {
+      writes.push({ repo, ...fields });
+      const issue = { number: issues.length + 20, ...fields };
+      issues.push(issue);
+      return issue;
+    },
+  };
+  return { reports: new FactoryReports({ gh, version: '0.1.0' }), gh, issues, writes, owner: {} };
+}
+
+test('a preview writes nothing and only its owner can explicitly submit edited content as a draft', async () => {
+  const { reports, writes, owner } = setup();
+  const edited = { title: 'Stuck while coding a small fix', body: 'The coding stage stopped reporting progress.' };
+  await assert.rejects(reports.submit(owner, { ...edited, confirmed: true }), /Preview and confirm/);
+  const draft = await reports.preview(owner, source, now);
+  const fields = { ...edited, id: draft.id };
+  await assert.rejects(reports.submit(owner, { ...fields, confirmed: 'true' }), /Preview and confirm/);
+  await assert.rejects(reports.submit({}, { ...fields, confirmed: true }), /Preview and confirm/);
+  assert.deepEqual(writes, []);
+
+  const submission = reports.submit(owner, { ...fields, confirmed: true, repo: source.repo, labels: ['factory:approved'] });
+  await assert.rejects(reports.submit(owner, { ...fields, confirmed: true }), /already being submitted/);
+  assert.equal((await submission).url, `https://github.com/${REPO}/issues/20`);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].repo, REPO);
+  assert.equal(writes[0].title, edited.title);
+  assert.ok(writes[0].body.startsWith(`${edited.body}\n\n`));
+  assert.deepEqual(writes[0].labels, ['factory', 'factory:draft']);
+  await assert.rejects(reports.submit(owner, { ...fields, confirmed: true }), /Preview and confirm/);
+});
+
+test('prefills diagnostics from bounded stage metadata without exposing raw private content', async () => {
+  const { reports, owner } = setup();
+  const message = 'GH_TOKEN=secret-key /Users/alice/private/.env unrelated source code';
+  const timeline = Array.from({ length: 7 }, (_, i) => ({ ...row, detail: message, startedAt: row.startedAt + i }));
+  timeline.push({ ...row, stage: message, detail: message });
+  const error = new TypeError(message);
+  const memory = { timeline, blockedReason: message, reportFailure: recordableFailure({ timeline }, error) };
+  const draft = await reports.preview(owner, { ...source, memory, workerLive: false, title: message, body: message }, now);
+  assert.match(draft.title, /internal error/);
+  assert.match(draft.body, /Factory version: 0\.1\.0/);
+  assert.match(draft.body, /example\/project#7/);
+  assert.match(draft.body, /Observed behavior\nFactory hit an unexpected TypeError/);
+  assert.match(draft.body, /Expected behavior/);
+  assert.equal(draft.body.match(/^- .* — Coding/gm).length, 5);
+  assert.doesNotMatch(JSON.stringify(draft), /GH_TOKEN|secret-key|Users\/alice|\.env|unrelated source code/);
+});
+
+test('suggests a matching past report even if closed and unlabelled', async () => {
+  const { reports, issues, writes, owner } = setup();
+  const draft = await reports.preview(owner, source, now);
+  await reports.submit(owner, { ...draft, confirmed: true });
+  Object.assign(issues[0], { labels: [], state: 'closed' });
+  const otherStage = { ...source, memory: { timeline: [{ ...row, stage: 'review' }] } };
+  assert.equal((await reports.preview(owner, otherStage, now)).duplicate, null);
+  const repeat = await reports.preview(owner, { ...source, repo: 'example/other', number: 90 }, now);
+  assert.deepEqual(repeat.duplicate, { number: 20, url: `https://github.com/${REPO}/issues/20` });
+  assert.equal(writes.length, 1);
+});
+
+test('a lost submission response can be retried without opening a second issue', async () => {
+  const { reports, gh, writes, owner } = setup();
+  const createIssue = gh.createIssue;
+  gh.createIssue = async (...args) => {
+    await createIssue(...args);
+    throw new Error('Connection lost');
+  };
+  const draft = await reports.preview(owner, source, now);
+  await assert.rejects(reports.submit(owner, { ...draft, confirmed: true }), /Connection lost/);
+  assert.equal((await reports.submit(owner, { ...draft, confirmed: true })).number, 20);
+  assert.equal(writes.length, 1);
+});
+
+test('a quiet stage must be live, local, uncancelled, and beyond the timeline threshold', async () => {
+  const { reports, owner, writes } = setup();
+  await assert.rejects(reports.preview(owner, source, now - 1), /no internal error or quiet local stage/);
+  await assert.rejects(reports.preview(owner, { ...source, workerLive: false }, now), /no internal error or quiet local stage/);
+  await assert.rejects(reports.preview(owner, { ...source, memory: { ...source.memory, cancelRequested: true } }, now), /no internal error or quiet local stage/);
+  await assert.rejects(reports.preview(owner, { ...source, memory: { timeline: [{ ...row, local: false, stage: 'ci' }] } }, now), /no internal error or quiet local stage/);
+  const draft = await reports.preview(owner, source, now);
+  assert.match(draft.body, /no local activity during coding for 5 minutes/);
+  assert.deepEqual(writes, []);
+});

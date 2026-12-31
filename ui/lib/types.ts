@@ -116,6 +116,7 @@ export interface TimelineStage {
 
 export interface Memory {
   timeline?: TimelineStage[];
+  reportFailure?: { stage: TimelineStage['stage'] | null; type: string | null };
   cancelRequested?: boolean;
   cancelError?: string | null;
   cancelled?: boolean;
