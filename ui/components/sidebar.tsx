@@ -15,7 +15,7 @@ import { clockTime, needsYouCount } from '@/lib/ticket-view';
 import type { AppInfo, Engine, FactoryState } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
-export type Tab = 'tickets' | 'app' | 'settings';
+export type Tab = 'tickets' | 'app' | 'factory' | 'settings';
 
 const TABS = [
   { id: 'tickets', label: 'Tickets', icon: ListTodo },
@@ -52,23 +52,26 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
   const { factoryApps, otherApps } = groupApps(state.apps);
   const factoryApp = factoryApps.find((app) => app.id === appId) || factoryApps[0];
 
-  const renderApp = (app: AppInfo, className?: string) => {
-    const count = needsYouCount(state, app.id);
+  const renderApp = (app?: AppInfo, className?: string) => {
+    const count = app ? needsYouCount(state, app.id) : 0;
+    const isFactory = !app || app.isFactory;
+    const selected = app ? app.id === appId : tab === 'factory';
+    const status = isFactory ? 'running' : app.status;
     return (
       <Button
-        key={app.id}
+        key={app?.id}
         variant="ghost"
         size="sm"
-        aria-current={app.id === appId || undefined}
-        title={app.repo || 'No GitHub repo'}
-        className={cn(ITEM, 'shrink-0', app.isFactory && 'h-auto py-1.5', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground', className)}
-        onClick={() => onSelectApp(app.id)}
+        aria-current={selected || undefined}
+        title={app ? app.repo || 'No GitHub repo' : undefined}
+        className={cn(ITEM, 'shrink-0', isFactory && 'h-auto py-1.5', selected && 'bg-sidebar-accent text-sidebar-accent-foreground', className)}
+        onClick={() => app ? onSelectApp(app.id) : onTab('factory')}
       >
-        <span className={cn('size-2 shrink-0 rounded-full', DOT[app.status])} />
-        {!app.isFactory && <span className="sr-only">{app.status}</span>}
+        <span className={cn('size-2 shrink-0 rounded-full', DOT[status])} />
+        {!isFactory && <span className="sr-only">{status}</span>}
         <span className="min-w-0 flex-1 text-left">
-          <span className="block truncate">{app.name}</span>
-          {app.isFactory && <span className="block text-xs text-muted-foreground">Running · Tickets {ticketWorkStatus(state).toLowerCase()}</span>}
+          <span className="block truncate">{app?.name ?? 'Factory'}</span>
+          {isFactory && <span className="block text-xs text-muted-foreground">Running · Tickets {ticketWorkStatus(state).toLowerCase()}</span>}
         </span>
         {count > 0 && <span className="text-xs text-attention" aria-label={`${count} need you`}>{count}</span>}
       </Button>
@@ -82,33 +85,31 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         <Logo className="size-4" />Factory
       </div>
       <div className="flex min-h-9 flex-col gap-2 overflow-y-auto">
-        {factoryApp && (
-          <section aria-labelledby="factory-section" className="flex flex-col gap-px">
-            <h2 id="factory-section" className={SECTION_TITLE}>Factory</h2>
-            <div className="flex items-center">
-              {renderApp(factoryApp, 'min-w-0 flex-1')}
-              {factoryApps.length > 1 && (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button variant="ghost" size="icon-sm" aria-label="Choose Factory checkout"><ChevronDown /></Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-64">
-                    <DropdownMenuRadioGroup value={appId ?? ''} onValueChange={onSelectApp}>
-                      {factoryApps.map((app) => (
-                        <DropdownMenuRadioItem key={app.id} value={app.id} textValue={app.name}>
-                          <span className="min-w-0">
-                            <span className="block break-words">{app.name}</span>
-                            <span className="block break-all text-xs text-muted-foreground">{app.path}</span>
-                          </span>
-                        </DropdownMenuRadioItem>
-                      ))}
-                    </DropdownMenuRadioGroup>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
-            </div>
-          </section>
-        )}
+        <section aria-labelledby="factory-section" className="flex flex-col gap-px">
+          <h2 id="factory-section" className={SECTION_TITLE}>Factory</h2>
+          <div className="flex items-center">
+            {renderApp(factoryApp, 'min-w-0 flex-1')}
+            {factoryApps.length > 1 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-sm" aria-label="Choose Factory checkout"><ChevronDown /></Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-64">
+                  <DropdownMenuRadioGroup value={appId ?? ''} onValueChange={onSelectApp}>
+                    {factoryApps.map((app) => (
+                      <DropdownMenuRadioItem key={app.id} value={app.id} textValue={app.name}>
+                        <span className="min-w-0">
+                          <span className="block break-words">{app.name}</span>
+                          <span className="block break-all text-xs text-muted-foreground">{app.path}</span>
+                        </span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
+        </section>
         <section aria-labelledby="apps-section" className="flex flex-col gap-px">
           <h2 id="apps-section" className={SECTION_TITLE}>Apps</h2>
           {otherApps.map((app) => renderApp(app))}

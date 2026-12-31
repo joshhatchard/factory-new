@@ -69,10 +69,9 @@ function saveConfig() {
 
 function state() {
   const base = {
-    apps: cfg.apps.map((a) => {
-      const isFactory = product.isSelfRepo(a.repo);
-      return { ...a, isFactory, status: isFactory ? 'running' : manager.status(a.id), check: manager.checks[a.id] || null };
-    }),
+    apps: cfg.apps.map((a) => ({
+      ...a, status: a.isFactory ? 'running' : manager.status(a.id), check: manager.checks[a.id] || null,
+    })),
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
     canOpenAtLogin: canOpenAtLogin(),
@@ -118,7 +117,7 @@ function updateTray() {
   if (!tray) return;
   tray.setTitle(trayGlyph());
   const appItems = cfg.apps.map((a) => {
-    if (product.isSelfRepo(a.repo)) return { label: `${a.name}  ·  running`, click: showWindow };
+    if (a.isFactory) return { label: `${a.name}  ·  running`, click: showWindow };
     const status = manager.status(a.id);
     return {
       label: `${a.name}  ·  ${status}`,

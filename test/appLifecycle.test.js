@@ -8,13 +8,14 @@ const { runInNewContext } = require('node:vm');
 const config = require('../src/main/config');
 const { AppManager } = require('../src/main/appManager');
 const { product } = require('../src/product');
+const { tmpdir } = require('./helpers');
 
-async function launch(selectedAppId) {
-  const cfg = config.normalize({ selectedAppId, apps: [
+async function launch(selectedAppId, apps = [
     { id: 'factory', path: '/factory', name: 'Factory', repo: product.selfRepo.toUpperCase() },
-    { id: 'checkout', path: '/checkout', name: 'Factory checkout', repo: product.selfRepo },
+    { id: 'checkout', path: '/checkout', name: 'Factory checkout', repo: product.selfRepo, runCommand: 'npm start' },
     { id: 'variant', path: '/variant', name: 'Variant', repo: 'example/variant' },
-  ] });
+]) {
+  const cfg = config.normalize({ selectedAppId, apps });
   const calls = [];
   const handlers = new Map();
   let ready;
@@ -92,6 +93,39 @@ test('selecting or opening a Factory checkout keeps process controls inert', asy
   await manager.checkAll();
   assert.equal(manager.runners.has('checkout'), false);
   assert.deepEqual(calls, [['start', 'variant'], ['open'], ['check', '/variant']]);
+});
+
+test('clearing the ticket repo keeps a Factory checkout protected through relaunch', async (t) => {
+  const { calls, invoke, tray } = await launch('checkout');
+  await invoke('app:update', 'checkout', { repo: null });
+  const state = invoke('state');
+  const checkout = state.apps.find((app) => app.id === 'checkout');
+  assert.equal(checkout.repo, null);
+  assert.equal(checkout.isFactory, true);
+  assert.equal(checkout.status, 'running');
+  assert.equal(tray().find(({ label }) => label.startsWith('Factory checkout')).submenu, undefined);
+  for (const action of ['start', 'stop', 'restart', 'check']) await invoke(`app:${action}`, 'checkout');
+  assert.deepEqual(calls, []);
+
+  const dir = tmpdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  config.save(file, state);
+  const saved = config.load(file);
+  const restored = await launch(saved.selectedAppId, saved.apps);
+  assert.deepEqual(restored.calls, []);
+  assert.equal(restored.manager.runners.size, 0);
+});
+
+test('a saved Factory checkout without a repo is identified from its package metadata', async (t) => {
+  const dir = tmpdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    factoryProduct: { appId: product.appId, selfRepo: product.selfRepo }, scripts: { start: 'electron .' },
+  }));
+  const { calls, invoke } = await launch('checkout', [{ id: 'checkout', path: dir, runCommand: 'npm start' }]);
+  assert.equal(invoke('state').apps[0].isFactory, true);
+  assert.deepEqual(calls, []);
 });
 
 test('managed apps still start on launch and through tray controls', async () => {

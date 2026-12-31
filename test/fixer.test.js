@@ -70,6 +70,31 @@ test('an update hold blocks a scheduler pass that is already choosing work', asy
   assert.equal(fixer.inflight.size, 0);
 });
 
+test('the scheduler broadcasts ticket activity during merges and follow-ups without workers', async (t) => {
+  const dataDir = tmpdir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const cfg = { apps: [{ id: 'a', repo: 'example/app' }], settings: { customEngines: [] } };
+  const gh = { listIssues: async () => [{ number: 1 }] };
+  const fixer = new Fixer({ dataDir, getConfig: () => cfg, gh });
+  fixer.memory['example/app#1'] = { pr: 2, followUp: { pr: 2 } };
+  const states = [];
+  fixer.on('change', () => {
+    const { processingTicket, jobs } = fixer.state().fixer;
+    assert.equal(jobs.length, 0);
+    states.push(processingTicket);
+  });
+  fixer.tryMerge = async () => assert.equal(fixer.state().fixer.processingTicket, true);
+  fixer.publishFollowUp = async () => {
+    assert.equal(fixer.state().fixer.processingTicket, true);
+    throw new Error('offline');
+  };
+
+  await fixer.mergeTick();
+  assert.deepEqual(states, [true, false, true, false]);
+  assert.equal(fixer.state().fixer.processingTicket, false);
+  assert.match(fixer.log.at(-1).line, /offline/);
+});
+
 test('nextTickets(2) sorts then reserves same-batch paths, respects open PRs, cooldowns, dependencies and duplicates', async () => {
   const s = setup();
   const approved = (number, body) => ({ number, title: `Ticket ${number}`, body, labels: [{ name: 'factory' }, { name: 'factory:approved' }] });

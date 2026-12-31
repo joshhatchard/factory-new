@@ -15,7 +15,7 @@ export function groupApps(apps: AppInfo[]) {
 
 export function ticketWorkStatus({ settings, fixer }: Pick<FactoryState, 'settings' | 'fixer'>) {
   if (settings.fixerPaused) return 'Paused';
-  return fixer?.jobs.length ? 'Active' : 'Idle';
+  return fixer && (fixer.jobs.length || fixer.processingTicket) ? 'Active' : 'Idle';
 }
 
 export function updateStatusText({ wait, message }: NonNullable<FactoryState['updater']>) {

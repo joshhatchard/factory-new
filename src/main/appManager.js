@@ -31,7 +31,7 @@ class AppManager extends EventEmitter {
 
   runner(id) {
     const app = this.app(id);
-    if (!app || product.isSelfRepo(app.repo)) return null;
+    if (!app || app.isFactory || product.isSelfRepo(app.repo)) return null;
     let r = this.runners.get(id);
     if (!r) {
       r = this.makeRunner(app);

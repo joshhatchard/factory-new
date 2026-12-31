@@ -30,6 +30,39 @@ function checkResult(check: AppInfo['check']): { text: string; tone: string } {
   return { text: check.reason || check.status, tone: check.status === 'error' ? 'text-failed' : 'text-attention' };
 }
 
+function FactoryWorkButton({ paused }: { paused: boolean }) {
+  return (
+    <CallButton variant="outline" callKey="setting:fixerPaused" call={() => factory().setSetting('fixerPaused', !paused)}>
+      {paused ? 'Resume ticket work' : 'Pause ticket work'}
+    </CallButton>
+  );
+}
+
+function FactoryWorkStatus({ state }: { state: FactoryState }) {
+  const { updater } = state;
+  return (
+    <>
+      <p>Ticket work · {ticketWorkStatus(state)}</p>
+      {updater && <p role="status" className={updater.error ? 'text-failed' : 'text-muted-foreground'}>{updateStatusText(updater)}</p>}
+    </>
+  );
+}
+
+export function FactoryView({ state }: { state: FactoryState }) {
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+      <header className="drag flex flex-wrap items-center gap-2 border-b px-4 py-2">
+        <h1 className="text-lg font-semibold">Factory</h1>
+        <span className="flex flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="size-2 rounded-full bg-done" />Running
+        </span>
+        <FactoryWorkButton paused={state.settings.fixerPaused} />
+      </header>
+      <div className="p-4 text-xs break-words select-text"><FactoryWorkStatus state={state} /></div>
+    </div>
+  );
+}
+
 export function AppView({ app, engines, state }: { app: AppInfo; engines: Engine[]; state: FactoryState }) {
   const pullId = useId();
   const [updating, update] = useCall(`app:${app.id}`);
@@ -37,7 +70,6 @@ export function AppView({ app, engines, state }: { app: AppInfo; engines: Engine
   const running = app.status === 'running';
   const status = STATUS[app.status];
   const check = checkResult(app.check);
-  const { settings, updater } = state;
   const save = (patch: Partial<AppInfo>) => factory().updateApp(app.id, patch);
   const call = (name: 'startApp' | 'stopApp' | 'restartApp' | 'checkApp' | 'revealApp') => () => factory()[name](app.id);
 
@@ -49,9 +81,7 @@ export function AppView({ app, engines, state }: { app: AppInfo; engines: Engine
           <span className={cn('size-2 rounded-full', status.dot)} />{status.label}
         </span>
         {app.isFactory ? (
-          <CallButton variant="outline" callKey="setting:fixerPaused" call={() => factory().setSetting('fixerPaused', !settings.fixerPaused)}>
-            {settings.fixerPaused ? 'Resume ticket work' : 'Pause ticket work'}
-          </CallButton>
+          <FactoryWorkButton paused={state.settings.fixerPaused} />
         ) : running ? (
           <>
             <CallButton variant="outline" callKey={`stop:${app.id}`} call={call('stopApp')}>Stop</CallButton>
@@ -82,12 +112,7 @@ export function AppView({ app, engines, state }: { app: AppInfo; engines: Engine
       </header>
       <div className="flex flex-col gap-3 p-4">
         <div className="text-xs break-words select-text">
-          {app.isFactory ? (
-            <>
-              <p>Ticket work · {ticketWorkStatus(state)}</p>
-              {updater && <p role="status" className={updater.error ? 'text-failed' : 'text-muted-foreground'}>{updateStatusText(updater)}</p>}
-            </>
-          ) : <p className={check.tone}>{check.text}</p>}
+          {app.isFactory ? <FactoryWorkStatus state={state} /> : <p className={check.tone}>{check.text}</p>}
           <p className="font-mono break-all text-muted-foreground">{app.path}</p>
         </div>
         <div className="grid grid-cols-2 gap-3">

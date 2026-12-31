@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { product } = require('../product');
 
 const DEFAULT_SETTINGS = {
   autoApprove: false,
@@ -81,12 +82,21 @@ function normalize(raw) {
   return cfg;
 }
 
+function isFactoryCheckout(dir) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    return product.isSelfRepo(pkg?.factoryProduct?.selfRepo);
+  } catch { return false; }
+}
+
 function normalizeApp(a) {
   return {
     id: a.id || crypto.randomUUID(),
     name: a.name || path.basename(a.path),
     path: a.path,
     repo: a.repo || null,
+    // Keep checkout identity when its ticket destination changes.
+    isFactory: a.isFactory === true || product.isSelfRepo(a.repo) || isFactoryCheckout(a.path),
     runCommand: a.runCommand || 'npm run dev',
     branch: a.branch || 'main',
     autoPull: a.autoPull !== false,

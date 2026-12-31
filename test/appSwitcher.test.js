@@ -51,6 +51,9 @@ test('Factory ticket work follows the scheduler even when working on another rep
   assert.equal(ticketWorkStatus({ settings, fixer }), 'Idle');
   fixer.jobs.push({ appId: variant.id });
   assert.equal(ticketWorkStatus({ settings, fixer }), 'Active');
+  fixer.jobs.pop();
+  fixer.processingTicket = true;
+  assert.equal(ticketWorkStatus({ settings, fixer }), 'Active');
   settings.fixerPaused = true;
   assert.equal(ticketWorkStatus({ settings, fixer }), 'Paused');
 });

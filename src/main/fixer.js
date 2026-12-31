@@ -217,6 +217,7 @@ class Fixer extends EventEmitter {
     Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs });
     this.installed = installed; // async () => {engineId: bool}
     this.jobs = new Map(); // `${repo}#${n}` -> {appId, number, title, engine, step, slot}
+    this.processingTicket = false;
     this.jobControllers = new WeakMap();
     this.cancellations = new Set();
     this.inflight = new Set(); // promises of running jobs
@@ -1385,6 +1386,17 @@ class Fixer extends EventEmitter {
     return this.gh.createPull(app.repo, { title, body, head: branch, base: app.branch || 'main' });
   }
 
+  async processTicket(action) {
+    this.processingTicket = true;
+    try {
+      this.emit('change');
+      return await action();
+    } finally {
+      this.processingTicket = false;
+      this.emit('change');
+    }
+  }
+
   // For tickets with an open PR: merge when Auto-merge is on and checks pass.
   async mergeTick() {
     const { apps } = this.getConfig();
@@ -1401,7 +1413,7 @@ class Fixer extends EventEmitter {
         const mem = this.memory[key];
         if (!mem || !mem.pr || mem.outcomeRecorded) continue; // only unsettled PRs this factory opened
         try {
-          await this.tryMerge(app, issue, mem.pr);
+          await this.processTicket(() => this.tryMerge(app, issue, mem.pr));
           if (mem.reportFailure?.operation === PR_POLL_OPERATION && this.memory[key]?.reportFailure === mem.reportFailure) {
             this.remember(app.repo, issue.number, { reportFailure: null });
           }
@@ -1425,7 +1437,7 @@ class Fixer extends EventEmitter {
       const app = apps.find((entry) => entry.repo === key.slice(0, split));
       if (!app) continue;
       try {
-        await this.publishFollowUp(app, Number(key.slice(split + 1)));
+        await this.processTicket(() => this.publishFollowUp(app, Number(key.slice(split + 1))));
       } catch (err) {
         this.note(`Could not publish review follow-up for PR #${mem.followUp.pr}: ${err.message}`);
       }
@@ -2044,7 +2056,7 @@ class Fixer extends EventEmitter {
       const cooldown = providerCooldown(this.dataDir, engine.id);
       if (!cooldown.ok) cooldowns[engine.id] = cooldown.until;
     }
-    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, ciStatus: this.ciStatus, workerFull: this.jobs.size >= this.parallel(), updateHeld: this.updateHeld(), current: this.current, jobs: [...this.jobs.values()], lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
+    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, ciStatus: this.ciStatus, workerFull: this.jobs.size >= this.parallel(), updateHeld: this.updateHeld(), current: this.current, jobs: [...this.jobs.values()], processingTicket: this.processingTicket, lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory } };
   }
 }
 
