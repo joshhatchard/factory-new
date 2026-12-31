@@ -17,12 +17,18 @@ function setup(ctx) {
     // agent run on periodic whole-repository summaries.
     briefs: null,
   });
+  fixer.updateHeld = ctx.updateHeld;
+  let manual = 0;
   fixer.on('change', broadcast);
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));
   const notify = (title, body) => Notification.isSupported() && new Notification({ title, body, silent: true }).show();
   fixer.on('pr', ({ issue, pr }) => notify(`PR #${pr.number} ready`, `Fix for #${issue.number}: ${issue.title}`));
   fixer.on('merged', ({ app, issue }) => {
-    notify(`Merged fix for #${issue.number}`, `${app.name} will restart on the new code`);
+    if (app.repo.toLowerCase() === 'joshhatchard/factory-new') {
+      notify(`Merged fix for #${issue.number}`, 'Installed Factory updates are managed in Settings.');
+    } else {
+      notify(`Merged fix for #${issue.number}`, `${app.name} will restart on the new code`);
+    }
     setTimeout(() => ctx.manager.check(app.id), 5000);
   });
 
@@ -32,7 +38,11 @@ function setup(ctx) {
   const onTicket = (channel, action) => ipcMain.handle(channel, async (_e, appId, number, arg) => {
     const app = getConfig().apps.find((a) => a.id === appId);
     if (!app?.repo) return { error: 'This app has no GitHub repo set.' };
-    try { await action(app, Number(number), arg); return { ok: true }; } catch (err) { return { error: err.message }; }
+    if (ctx.updateHeld()) return { error: 'Factory is preparing to update.' };
+    manual++;
+    try { await action(app, Number(number), arg); return { ok: true }; }
+    catch (err) { return { error: err.message }; }
+    finally { manual--; }
   });
   onTicket('fixer:run-again', (app, n) => fixer.runAgain(app, n));
   onTicket('fixer:fix-again', (app, n, note) => fixer.fixAgain(app, n, note));
@@ -44,10 +54,11 @@ function setup(ctx) {
     if (key !== 'fixerPaused' || !getConfig().settings[key]) fixer.tick().catch(() => {});
   };
 
-  fixer.start();
   require('electron').app.on('will-quit', () => fixer.stop());
 
   return {
+    start: () => fixer.start(),
+    updateBusy: () => manual || fixer.choosing || fixer.inflight.size || fixer.jobs.size || fixer.releasingClaims,
     menuItems: () => {
       const s = getConfig().settings;
       return [

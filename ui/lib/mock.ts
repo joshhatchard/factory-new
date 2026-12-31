@@ -64,7 +64,7 @@ const usage = (paidAttempts: number, output: number | null): Usage => ({
 
 const settings: Settings = {
   autoApprove: false, autoMerge: true, pollSeconds: 60, shortcut: 'Control+Alt+F', defaultEngine: 'claude', fixerPaused: false,
-  openAtLogin: false, showInDock: false, parallelTickets: 2, fullLocalChecks: false, fastModel: 'haiku', normalModel: 'sonnet',
+  openAtLogin: false, selfUpdate: false, showInDock: false, parallelTickets: 2, fullLocalChecks: false, fastModel: 'haiku', normalModel: 'sonnet',
   complexModel: '', plannerModel: 'opus', codexFastModel: '', codexNormalModel: '', codexPlannerModel: '',
   codexEffort: 'medium', ticketOutputBudget: 20000, ticketAttemptLimit: 5,
   usageReservePercent: 15, providerReservePercent: {}, providerOutputBudget: { claude: 40000, codex: 40000 }, conserveUsage: false, conserveReservePercent: 30, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, followUpDailyLimit: 3, customEngines: [],

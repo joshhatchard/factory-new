@@ -51,6 +51,23 @@ function setup({ engine, checkCommand = '', autoMerge = false } = {}) {
   return { repos, fixer, gh, issues, engineRuns, cfg };
 }
 
+test('an update hold blocks a scheduler pass that is already choosing work', async () => {
+  const { fixer } = setup();
+  let unblock;
+  fixer.providerUsage.refresh = () => new Promise((resolve) => { unblock = resolve; });
+  fixer.mergeTick = async () => assert.fail('merge admission during update handoff');
+  fixer.nextTickets = async () => assert.fail('ticket admission during update handoff');
+
+  const tick = fixer.tick();
+  assert.equal(fixer.choosing, true);
+  fixer.updateHeld = () => true;
+  await fixer.tick(); // no overlapping pass or new provider refresh
+  unblock();
+  await tick;
+  assert.equal(fixer.choosing, false);
+  assert.equal(fixer.inflight.size, 0);
+});
+
 test('nextTickets(2) sorts then reserves same-batch paths, respects open PRs, cooldowns, dependencies and duplicates', async () => {
   const s = setup();
   const approved = (number, body) => ({ number, title: `Ticket ${number}`, body, labels: [{ name: 'factory' }, { name: 'factory:approved' }] });

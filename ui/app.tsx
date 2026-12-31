@@ -21,6 +21,8 @@ export function App() {
   const [{ tab, usageLimitsRequest }, setNavigation] = useState(() => ({ tab: tabFrom(location.hash), usageLimitsRequest: 0 }));
   const [picked, setPicked] = useState<string | null>(null);
   useEffect(() => factory().on<string>('tab', (name) => setNavigation({ tab: tabFrom(name), usageLimitsRequest: 0 })), []);
+  const hasState = !!state;
+  useEffect(() => { if (hasState) factory().rendered?.(); }, [hasState]);
   const setTab = (next: Tab) => setNavigation({ tab: next, usageLimitsRequest: 0 });
   const openUsageLimits = () => setNavigation((current) => ({ tab: 'settings', usageLimitsRequest: current.usageLimitsRequest + 1 }));
 

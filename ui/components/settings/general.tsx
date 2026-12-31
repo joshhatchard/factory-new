@@ -22,6 +22,12 @@ export function General({ state }: { state: FactoryState }) {
     <>
       {state.isMac && <SettingSwitch settings={settings} name="showInDock" title="Show in Dock" description="Adds Factory to the Dock as well as the menu bar." />}
       {state.canOpenAtLogin && <SettingSwitch settings={settings} name="openAtLogin" title="Open at login" description="Starts Factory when you log in to your Mac." />}
+      {state.updater?.available && <SettingSwitch settings={settings} name="selfUpdate" title="Automatically update Factory" description="Install signed updates from canonical main after CI passes and Factory jobs finish." />}
+      {state.updater && <SettingRow title="Factory update status" description={state.updater.revision ? `Revision ${state.updater.revision.slice(0, 12)}` : undefined}>
+        <span role="status" className={state.updater.error ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
+          {state.updater.message}
+        </span>
+      </SettingRow>}
       <SettingRow title="GitHub" description={login === null ? 'Run gh auth login in Terminal, then reopen Settings.' : 'Used through the GitHub CLI.'}>
         <span className={login === null ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
           {login === undefined ? 'Checking…' : login ? `Signed in as ${login}` : 'Not signed in'}

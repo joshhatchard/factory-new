@@ -219,6 +219,7 @@ class Fixer extends EventEmitter {
     this.ledger = ledger || new UsageLedger(dataDir);
     this.providerUsage = providerUsage || new ProviderUsage({ dataDir, ledger: this.ledger });
     this.scheduler = new Scheduler();
+    this.updateHeld = () => false;
     this.brain = new ProjectBrain(dataDir);
   }
 
@@ -375,7 +376,7 @@ class Fixer extends EventEmitter {
   async canAdmitCiRepair(app, issue) {
     const settings = this.getConfig().settings;
     const key = `${app.repo}#${issue.number}`;
-    if (settings.fixerPaused || this.jobs.has(key) || this.jobs.size >= this.parallel()) return false;
+    if (this.updateHeld() || settings.fixerPaused || this.jobs.has(key) || this.jobs.size >= this.parallel()) return false;
     const prior = this.ledger.ticket(app.repo, issue.number);
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
     const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
@@ -385,7 +386,7 @@ class Fixer extends EventEmitter {
     const live = this.getConfig().settings;
     const spend = spendGate(this.ledger.ticket(app.repo, issue.number), this.limitsFor(key, live));
     const capacity = this.providerUsage.gate(resolved.engineId, live);
-    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
+    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !this.updateHeld() && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
   }
 
   async drain() {
@@ -697,7 +698,7 @@ class Fixer extends EventEmitter {
       const live = this.getConfig().settings;
       const spend = this.workSpend(this.ledger.ticket(app.repo, issue.number), key, live, ciFailure);
       const capacity = this.providerUsage.gate(engineId, live);
-      if (this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok) {
+      if (this.updateHeld() || this.jobs.has(key) || this.jobs.size >= this.parallel() || live.fixerPaused || (ciRepairSha && (!resolved.available || !engine)) || !spend.ok || !capacity.ok) {
         this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason });
         return null;
       }
@@ -1077,12 +1078,14 @@ class Fixer extends EventEmitter {
   async mergeTick() {
     const { apps } = this.getConfig();
     for (const app of apps) {
+      if (this.updateHeld()) return;
       if (!app.repo) continue;
       let items;
       // Include closed issues here: GitHub closes a Fixes-linked issue on a
       // manual merge, and that merge still has to be recorded locally.
       try { items = await this.gh.listIssues(app.repo, labels.STATES.prOpen, 'all'); } catch { continue; }
       for (const issue of items) {
+        if (this.updateHeld()) return;
         const mem = this.memory[`${app.repo}#${issue.number}`];
         if (!mem || !mem.pr || mem.outcomeRecorded) continue; // only unsettled PRs this factory opened
         try {
@@ -1093,6 +1096,7 @@ class Fixer extends EventEmitter {
       }
     }
     for (const [key, mem] of Object.entries(this.memory)) {
+      if (this.updateHeld()) return;
       if (!mem.followUp || mem.followUp.done) continue;
       const split = key.lastIndexOf('#');
       const app = apps.find((entry) => entry.repo === key.slice(0, split));
@@ -1192,7 +1196,7 @@ class Fixer extends EventEmitter {
     } else if (mem.ciWait) {
       this.remember(app.repo, issue.number, { ciWait: null });
     }
-    if (checks === 'pending') return 'waiting';
+    if (this.updateHeld() || checks === 'pending') return 'waiting';
     if (checks === 'failure') {
       if (mem.handledSha === sha) return 'failed';
       const retries = mem.ciRetries || 0;
@@ -1260,7 +1264,7 @@ class Fixer extends EventEmitter {
     const finalChecks = await this.gh.checksState(app.repo, sha, { details: true, base: latest.base?.ref });
     if ((finalChecks?.state ?? finalChecks) !== 'success') return 'waiting';
     const live = this.getConfig().settings;
-    if (live.fixerPaused) return 'paused';
+    if (this.updateHeld() || live.fixerPaused) return 'paused';
     if (!live.autoMerge) return 'ready';
     if (!live.requireDiffReview) return 'review';
     const merged = await this.gh.mergePull(app.repo, prNumber, sha);
@@ -1284,7 +1288,7 @@ class Fixer extends EventEmitter {
     if (!reviewOnly && (mem.reviewRepairStatus || mem.reviewVerdict !== 'concerns' || !String(mem.reviewOutcome || '').trim())) return false;
     const busy = () => {
       const live = this.getConfig().settings;
-      return live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
+      return this.updateHeld() || live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
     };
     if (busy()) return false;
     const manual = (blockedReason) => {
@@ -1553,16 +1557,19 @@ class Fixer extends EventEmitter {
 
   // Starts new jobs up to the parallel limit, then waits for what it started.
   async tick() {
-    if (this.choosing) return;
+    if (this.updateHeld() || this.choosing) return;
     this.choosing = true;
     const started = [];
     try {
       await this.providerUsage.refresh();
-      await this.mergeTick();
-      if (!this.getConfig().settings.fixerPaused) {
+      if (!this.updateHeld()) await this.mergeTick();
+      if (!this.updateHeld() && !this.getConfig().settings.fixerPaused) {
         const cooled = (candidate) => (this.memory[`${candidate.app.repo}#${candidate.issue.number}`]?.cooldownUntil || 0) <= Date.now();
         const free = this.parallel() - this.jobs.size;
-        if (free > 0) for (const { app, issue } of (await this.nextTickets(free)).filter(cooled)) started.push(this.launch(app, issue));
+        if (free > 0) for (const { app, issue } of (await this.nextTickets(free)).filter(cooled)) {
+          if (this.updateHeld()) break;
+          started.push(this.launch(app, issue));
+        }
       }
     } finally {
       this.choosing = false;
@@ -1577,7 +1584,11 @@ class Fixer extends EventEmitter {
       this.tick().catch((err) => this.note(`Fix loop error: ${err.message}`));
       this.timer = setTimeout(loop, intervalMs);
     };
-    this.releaseStaleClaims().finally(() => (this.timer = setTimeout(loop, 3000)));
+    this.releasingClaims = true;
+    this.releaseStaleClaims().finally(() => {
+      this.releasingClaims = false;
+      this.timer = setTimeout(loop, 3000);
+    });
   }
 
   stop() {
