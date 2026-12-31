@@ -21,34 +21,46 @@ function loginShell() {
   return process.env.SHELL || '/bin/zsh';
 }
 
-function collect(child, { input, timeoutMs } = {}, processGroup = false) {
-  return new Promise((resolve) => {
+function collect(child, { input, timeoutMs, signal } = {}, processGroup = false) {
+  return new Promise((resolve, reject) => {
+    const kill = () => {
+      try {
+        if (processGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {}
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
+    };
     let stdout = '';
     let stderr = '';
     let timer;
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
     child.on('error', (err) => {
-      clearTimeout(timer);
+      cleanup();
+      if (signal?.aborted) return reject(signal.reason);
       resolve({ code: 127, stdout, stderr: stderr + String(err.message) });
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      cleanup();
+      if (signal?.aborted) return reject(signal.reason);
       resolve({ code: code ?? 1, stdout, stderr });
     });
     if (timeoutMs) {
       timer = setTimeout(() => {
         stderr += `\nTimed out after ${Math.round(timeoutMs / 1000)}s`;
-        try {
-          if (processGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
-          else child.kill('SIGKILL');
-        } catch {}
+        kill();
+        if (signal?.aborted) return;
+        cleanup();
         // A descendant can hold a pipe open after the shell has exited.
         child.stdout.destroy();
         child.stderr.destroy();
         resolve({ code: 124, stdout, stderr });
       }, timeoutMs);
     }
+    signal?.addEventListener('abort', kill, { once: true });
     if (input != null) child.stdin.end(input);
     else child.stdin.end();
   });
@@ -56,13 +68,16 @@ function collect(child, { input, timeoutMs } = {}, processGroup = false) {
 
 // Run a program with arguments (no shell). Resolves {code, stdout, stderr}.
 function runFile(file, args, opts = {}) {
-  const child = spawn(file, args, { cwd: opts.cwd, env: env(opts.env) });
-  return collect(child, opts);
+  opts.signal?.throwIfAborted();
+  const processGroup = !!opts.signal && process.platform !== 'win32';
+  const child = spawn(file, args, { cwd: opts.cwd, env: env(opts.env), detached: processGroup });
+  return collect(child, opts, processGroup);
 }
 
 // Run a command line through the user's login shell, so PATH matches Terminal.
 function run(cmd, opts = {}) {
-  const processGroup = !!opts.timeoutMs && process.platform !== 'win32';
+  opts.signal?.throwIfAborted();
+  const processGroup = !!(opts.timeoutMs || opts.signal) && process.platform !== 'win32';
   const child = spawn(loginShell(), ['-lc', cmd], { cwd: opts.cwd, env: env(opts.env), detached: processGroup });
   if (opts.onLine) lineStream(child, opts.onLine);
   return collect(child, opts, processGroup);

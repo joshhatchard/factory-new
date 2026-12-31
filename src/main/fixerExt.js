@@ -18,6 +18,11 @@ function setup(ctx) {
     briefs: null,
   });
   fixer.updateHeld = ctx.updateHeld;
+  ctx.cancelTicket = (appId, number) => {
+    const app = getConfig().apps.find((a) => a.id === appId);
+    if (!app?.repo || !Number.isSafeInteger(number) || number < 1) throw new Error('Choose a valid ticket to cancel.');
+    return fixer.cancel(app, number);
+  };
   let manual = 0;
   fixer.on('change', broadcast);
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));

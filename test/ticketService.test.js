@@ -336,3 +336,53 @@ test('partial child creation leaves only the full parent runnable', async () => 
   assert.deepEqual(Object.values(gh.issues).filter((issue) => stateOf(issue.labels) === 'approved').map((issue) => issue.number), [parent.number]);
   assert.equal((await svc.file({ appId: 'a', comment: requests })).number, parent.number);
 });
+
+test('a submitted ticket stays visible in its app while Codex is occupied and when work starts', async () => {
+  const { Fixer } = require('../src/main/fixer');
+  const { svc, gh, cfg, dataDir } = setup({ autoApprove: true });
+  const app = { ...cfg.apps[0], id: 'b', name: 'Factory', repo: 'josh/factory', engine: 'codex' };
+  cfg.apps.push(app);
+  svc.installedFn = async () => ({ codex: true });
+  const listIssues = gh.listIssues;
+  let lag = true;
+  gh.listIssues = (repo, label, state) => {
+    if (repo !== app.repo || (lag && state === 'all')) return Promise.resolve([]);
+    return listIssues(repo, label, state);
+  };
+  const admission = svc.providerUsage.admit('codex', cfg.settings);
+  assert.equal(admission.ok, true);
+  const issue = await svc.file({ appId: 'b', comment: 'Preserve this queued issue' });
+  assert.equal(svc.issues.a, undefined);
+  assert.equal(svc.issues.b.items[0].state, 'approved');
+  const fixer = new Fixer({ getConfig: () => cfg, gh, dataDir, tickets: svc, providerUsage: svc.providerUsage });
+  assert.equal(await fixer.nextTicket(), null);
+  assert.match(fixer.memory['josh/factory#1'].blockedReason, /Codex is already handling/);
+  await svc.refresh('b');
+  assert.deepEqual(svc.issues.b.items.map((item) => item.number), [issue.number]);
+  admission.release();
+  lag = false;
+  assert.equal((await fixer.nextTicket()).issue.number, issue.number);
+  await gh.setIssueLabels(app.repo, issue.number, ['factory', 'factory:working']);
+  await svc.refresh('b');
+  assert.equal(svc.issues.b.items[0].number, issue.number);
+  assert.equal(svc.issues.b.items[0].state, 'working');
+});
+
+test('cancelling during write-up stops intake before it can approve the ticket', async () => {
+  const { Fixer } = require('../src/main/fixer');
+  const { svc, gh, cfg, dataDir } = setup({ autoApprove: true });
+  let started;
+  const drafting = new Promise((resolve) => { started = resolve; });
+  svc.runEngine = ({ signal }) => new Promise((resolve) => {
+    signal.addEventListener('abort', () => resolve({ ok: true, text: '{"title":"Too late"}' }), { once: true });
+    started();
+  });
+  const fixer = new Fixer({ getConfig: () => cfg, gh, dataDir, tickets: svc });
+  const filing = svc.file({ appId: 'a', comment: 'Keep this as history' });
+  await drafting;
+  assert.equal(svc.issues.a.items[0].state, 'drafting');
+  await fixer.cancel(cfg.apps[0], 1);
+  assert.equal(await filing, null);
+  assert.equal(svc.issues.a.items[0].closed, true);
+  assert.equal(gh.calls.some(([call, fields]) => call === 'update' && fields.labels), false);
+});

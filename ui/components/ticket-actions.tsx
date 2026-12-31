@@ -52,6 +52,8 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings, pri
     const variant = primary ? 'default' : 'outline';
     const common = { variant, size: 'sm' } as const;
     switch (id) {
+      case 'retry-cancellation':
+        return <CallButton key={id} {...common} callKey={`close:${key}`} call={() => factory().invoke('tickets:close', appId, view.number)}>{label}</CallButton>;
       case 'approve':
         return <CallButton key={id} {...common} callKey={`approve:${key}`} call={() => factory().invoke('tickets:approve', appId, view.number)}>{label}</CallButton>;
       case 'resume':

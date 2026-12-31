@@ -57,18 +57,18 @@ export function TicketBody({ view, appId, body }: { view: TicketView; appId: str
           <AlertDialog>
             <AlertDialogTrigger asChild>
               <Button variant="ghost" size="sm" disabled={closing} className="ml-auto text-muted-foreground">
-                {closing && <Spinner />}Close without fixing
+                {closing && <Spinner />}Cancel ticket
               </Button>
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle>Close #{view.number} without fixing?</AlertDialogTitle>
-                <AlertDialogDescription>The ticket is closed on GitHub. No fix is made.</AlertDialogDescription>
+                <AlertDialogTitle>Cancel #{view.number}?</AlertDialogTitle>
+                <AlertDialogDescription>Factory stops work on this ticket and closes it on GitHub.</AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel size="sm">Keep it open</AlertDialogCancel>
                 <AlertDialogAction size="sm" variant="destructive" onClick={() => close(() => factory().invoke('tickets:close', appId, view.number))}>
-                  Close ticket
+                  Cancel ticket
                 </AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>

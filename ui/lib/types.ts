@@ -12,6 +12,7 @@ export interface Ticket {
   labels: string[];
   updatedAt: string;
   closed: boolean;
+  stateReason?: string | null;
   reason?: string | null;
 }
 
@@ -88,6 +89,9 @@ export interface Job {
 }
 
 export interface Memory {
+  cancelRequested?: boolean;
+  cancelError?: string | null;
+  cancelled?: boolean;
   blockedReason?: string | null;
   pr?: number;
   ciWait?: { head: string; since: number } | null;

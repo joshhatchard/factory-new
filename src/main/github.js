@@ -6,10 +6,10 @@ const { runFile } = require('./shell');
 const SCREENSHOT_BRANCH = 'factory-screenshots';
 
 function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
-  async function api(path, { method = 'GET', body, allow404 = false } = {}) {
+  async function api(path, { method = 'GET', body, allow404 = false, signal } = {}) {
     const args = ['api', '-X', method, '-H', 'Accept: application/vnd.github+json', path];
     if (body !== undefined) args.push('--input', '-');
-    const r = await exec(args, { input: body !== undefined ? JSON.stringify(body) : undefined, timeoutMs: 60000 });
+    const r = await exec(args, { input: body !== undefined ? JSON.stringify(body) : undefined, timeoutMs: 60000, signal });
     if (r.code !== 0) {
       const text = (r.stdout || '') + (r.stderr || '');
       if (allow404 && /HTTP 404|Not Found/.test(text)) return null;
@@ -42,10 +42,10 @@ function makeGh(exec = (args, opts) => runFile('gh', args, opts)) {
   const createIssue = (repo, { title, body, labels }) =>
     api(`repos/${repo}/issues`, { method: 'POST', body: { title, body, labels } });
 
-  const updateIssue = (repo, number, fields) =>
-    api(`repos/${repo}/issues/${number}`, { method: 'PATCH', body: fields });
+  const updateIssue = (repo, number, fields, signal) =>
+    api(`repos/${repo}/issues/${number}`, { method: 'PATCH', body: fields, signal });
 
-  const getIssue = (repo, number) => api(`repos/${repo}/issues/${number}`);
+  const getIssue = (repo, number, signal) => api(`repos/${repo}/issues/${number}`, { signal });
 
   const setIssueLabels = (repo, number, labels) =>
     api(`repos/${repo}/issues/${number}/labels`, { method: 'PUT', body: { labels } });

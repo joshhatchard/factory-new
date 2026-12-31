@@ -39,6 +39,7 @@ async function runEngine(opts) {
     const exec = opts.runner || run;
     const res = await exec(inv.command, {
       cwd: opts.cwd,
+      signal: opts.signal,
       env: inv.env,
       // CLI JSONL commonly includes prompts and tool inputs. Keep it only in
       // process memory for parsing; never mirror it to the UI log.

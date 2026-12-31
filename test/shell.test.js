@@ -31,3 +31,12 @@ test('a timed shell command fails even if the shell exits and a descendant keeps
   assert.equal(result.stdout, 'started\n');
   assert.match(result.stderr, /Timed out/);
 });
+
+test('aborting a shell command stops descendants that hold its pipes open', { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  const result = run("printf 'started\\n'; sleep 30 & wait", {
+    signal: controller.signal,
+    onLine: (line) => { if (line === 'started') controller.abort(); },
+  });
+  await assert.rejects(result, { name: 'AbortError' });
+});

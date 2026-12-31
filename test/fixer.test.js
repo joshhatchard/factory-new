@@ -1351,3 +1351,108 @@ test('the rolling provider budget still gates an extra review after ticket reaut
   assert.deepEqual(s.engineRuns.map((opts) => opts.mode), ['fix', 'draft']);
   assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
 });
+
+function cancellationFixture(engine) {
+  const s = setup({ engine });
+  const { TicketService } = require('../src/main/ticketService');
+  s.gh.updateIssue = async (_repo, number, fields) => Object.assign(s.issues[number], fields);
+  s.gh.listIssues = async (_repo, label, state = 'open') => Object.values(s.issues)
+    .filter((issue) => labels.names(issue.labels).includes(label) && (state === 'all' || issue.state !== 'closed'))
+    .map((issue) => ({ ...issue }));
+  s.tickets = new TicketService({ getConfig: () => s.cfg, gh: s.gh, dataDir: s.fixer.dataDir });
+  s.fixer.tickets = s.tickets;
+  s.tickets.on('refreshed', (repo, items) => s.fixer.reconcileCancellations(repo, items));
+  return s;
+}
+
+test('cancelling a queued ticket fences off a stale scheduler selection', async () => {
+  const { fixer, tickets, cfg, issues, engineRuns } = cancellationFixture();
+  const selected = await fixer.nextTicket();
+  await fixer.cancel(cfg.apps[0], 7);
+  await fixer.work(selected.app, selected.issue);
+  await tickets.refresh('a');
+  assert.equal(engineRuns.length, 0);
+  assert.equal(issues[7].state_reason, 'not_planned');
+  assert.equal(tickets.issues.a.items[0].closed, true);
+  assert.equal(fixer.memory['josh/app#7'].cancelled, true);
+});
+
+test('cancelling a running ticket stops its worker and cannot publish or retry', async () => {
+  let started;
+  const running = new Promise((resolve) => { started = resolve; });
+  const { fixer, issues, gh, cfg, engineRuns, repos } = cancellationFixture(async (opts) => {
+    fs.writeFileSync(path.join(opts.cwd, 'work.txt'), 'unpublished');
+    await new Promise((resolve) => {
+      opts.signal.addEventListener('abort', resolve, { once: true });
+      started();
+    });
+    return { ok: true, text: 'Worker exited after cancelling' };
+  });
+  const app = cfg.apps[0];
+  const work = fixer.launch(app, issues[7]);
+  await running;
+  const other = { appId: 'b', repo: 'josh/other', number: 7 };
+  const unrelated = new AbortController();
+  fixer.jobs.set('josh/other#7', other);
+  fixer.jobControllers.set(other, unrelated);
+  await fixer.cancel(app, 7);
+  await work;
+  assert.equal(engineRuns[0].signal.aborted, true);
+  assert.equal(unrelated.signal.aborted, false);
+  assert.equal(fixer.jobs.has('josh/other#7'), true);
+  assert.equal(fixer.jobs.has('josh/app#7'), false);
+  assert.equal(fixer.memory['josh/app#7'].claimed, false);
+  assert.equal(await fixer.nextTicket(), null);
+  assert.equal(engineRuns.length, 1);
+  assert.equal(gh.calls.some(([call]) => call === 'pr'), false);
+  assert.doesNotMatch(sh(repos.remote, 'branch'), /factory\/issue-7/);
+});
+
+test('refresh reconciles stale cancellation and claim for an externally closed ticket', async () => {
+  const { fixer, tickets, gh, issues, cfg } = cancellationFixture();
+  fixer.remember('josh/app', 7, { cancelRequested: true, claimed: true, blockedReason: 'Working' });
+  issues[7].state = 'closed';
+  issues[7].labels = labels.withState(issues[7].labels, 'working');
+  // The restarted instance reads the pending cancellation from disk.
+  tickets.removeAllListeners('refreshed');
+  const restarted = new Fixer({ getConfig: () => cfg, gh, dataDir: fixer.dataDir, tickets });
+  await tickets.refresh('a');
+  assert.equal(restarted.memory['josh/app#7'].cancelRequested, false);
+  assert.equal(restarted.memory['josh/app#7'].claimed, false);
+  assert.equal(restarted.memory['josh/app#7'].cancelled, true);
+  assert.equal(await restarted.nextTicket(), null);
+});
+
+test('uncertain closure keeps the ticket blocked and allows cancellation to be retried', async () => {
+  const { fixer, cfg, issues, gh } = cancellationFixture();
+  const update = gh.updateIssue;
+  gh.updateIssue = async () => { throw new Error('GitHub timed out'); };
+  await assert.rejects(fixer.cancel(cfg.apps[0], 7), /GitHub timed out/);
+  assert.equal(fixer.memory['josh/app#7'].cancelError, 'GitHub timed out');
+  assert.equal(issues[7].state, undefined);
+  assert.equal(await fixer.nextTicket(), null);
+  gh.updateIssue = update;
+  await fixer.cancel(cfg.apps[0], 7);
+  assert.equal(fixer.memory['josh/app#7'].cancelError, null);
+  assert.equal(issues[7].state, 'closed');
+});
+
+test('cancellation times out while a worker is still stopping and can be retried safely', { timeout: 5000 }, async () => {
+  const { fixer, cfg, issues } = cancellationFixture();
+  const job = { appId: 'a', repo: 'josh/app', number: 7 };
+  let stop;
+  const worker = fixer.runJob('josh/app#7', job, () => new Promise((resolve) => { stop = resolve; }));
+  const keepAlive = setTimeout(() => {}, 5000);
+  try {
+    await assert.rejects(fixer.cancel(cfg.apps[0], 7, 10), /Timed out waiting for the worker/);
+    assert.equal(fixer.jobs.has('josh/app#7'), true);
+    assert.equal(issues[7].state, undefined);
+    assert.match(fixer.memory['josh/app#7'].cancelError, /Timed out/);
+  } finally {
+    clearTimeout(keepAlive);
+    stop();
+    await worker;
+  }
+  await fixer.cancel(cfg.apps[0], 7);
+  assert.equal(issues[7].state, 'closed');
+});

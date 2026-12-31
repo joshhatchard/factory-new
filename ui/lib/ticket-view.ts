@@ -6,7 +6,7 @@ import type { FactoryState, Job, Memory, PendingTicket, Settings, Ticket, Usage 
 export type Group = 'needs' | 'working' | 'queued' | 'review' | 'done';
 export type Tone = 'attention' | 'working' | 'done' | 'failed' | 'neutral';
 export type IconName = 'draft' | 'needs' | 'failed' | 'working' | 'queued' | 'waiting' | 'review' | 'merged' | 'closed' | 'split';
-export type ActionId = 'approve' | 'run-again' | 'run-review' | 'fix-again' | 'merge-anyway' | 'open-pr' | 'resume' | 'open-settings';
+export type ActionId = 'approve' | 'run-again' | 'run-review' | 'fix-again' | 'merge-anyway' | 'open-pr' | 'resume' | 'open-settings' | 'retry-cancellation';
 
 export function runReview(api: Pick<FactoryApi, 'invoke'>, appId: string, number: number) {
   return api.invoke<TicketActionResult>('fixer:fix-again', appId, number);
@@ -55,6 +55,7 @@ const LABELS: Record<ActionId, string> = {
   'open-pr': 'Open PR',
   resume: 'Resume fixing',
   'open-settings': 'Open settings',
+  'retry-cancellation': 'Retry cancellation',
 };
 
 const LIMIT = /attempt limit|output budget|over the limit of/i;
@@ -181,13 +182,18 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
 }
 
 function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, engineId: string, ctx: TicketContext): Outcome {
-  if (job) return working('An engine is working on this ticket.', job.step, job.step);
   const merged = mem.outcome === 'merged' || mem.outcomeRecorded;
   if (merged) return {
     ...done('Merged', 'merged', 'This fix is merged.', mem.followUp?.commentOnly || 'Nothing to do.', 'done'),
     actions: ['open-pr'],
   };
+  if (!job && (mem.cancelled || (ticket.closed && (mem.cancelRequested || ticket.stateReason === 'not_planned')))) {
+    return done('Cancelled', 'closed', 'This ticket was cancelled.', '');
+  }
+  if (mem.cancelError) return needs('Cancellation unconfirmed', 'Factory could not confirm cancellation.', mem.cancelError, ['retry-cancellation']);
+  if (mem.cancelRequested) return { ...working('Factory is cancelling this ticket.', 'Waiting for the worker to stop and GitHub to confirm closure.', 'Cancelling'), status: 'Cancelling' };
   if (ticket.closed) return done('Closed', 'closed', 'This ticket is closed.', 'Nothing to do.');
+  if (job) return working('An engine is working on this ticket.', job.step, job.step);
   switch (ticket.state) {
     case 'split': return done('Split up', 'split', 'This ticket was split into smaller ones.', 'Work happens on those. You can close this one.');
     case 'drafting': return working('Factory is writing up this ticket.', 'It will be ready in a moment.', 'Writing up');
@@ -206,7 +212,7 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
   const result = outcome(ticket, mem, job, engineId, ctx);
   const prUrl = mem.pr ? `https://github.com/${ctx.repo}/pull/${mem.pr}` : null;
   const notice = result.group !== 'done' ? ciNotice(mem) : null;
-  const openTicket = !ticket.closed && !mem.outcomeRecorded;
+  const openTicket = !ticket.closed && !mem.outcomeRecorded && !mem.cancelRequested && !mem.cancelled;
   const busy = !!job || ticket.state === 'drafting' || ticket.state === 'working';
   return {
     number: ticket.number,
