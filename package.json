@@ -2,6 +2,7 @@
   "name": "factory",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Menu-bar software factory: runs your apps, files feedback as GitHub Issues, and has a coding engine fix them.",
   "main": "src/main/entry.js",
   "scripts": {
