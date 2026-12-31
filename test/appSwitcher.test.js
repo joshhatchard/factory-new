@@ -1,6 +1,8 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
-const { product, readProduct } = require('../src/product');
+const { readProduct } = require('../src/product');
+
+const official = readProduct({ appId: 'com.joshhatchard.factory', selfRepo: 'joshhatchard/factory-new' });
 
 let groupApps;
 before(async () => {
@@ -10,15 +12,15 @@ before(async () => {
 const variant = { id: 'variant', name: 'Variant', repo: 'joshhatchard/variant' };
 const unrelated = { id: 'other-factory', name: 'Factory', repo: 'someone/factory-new' };
 const local = { id: 'local', name: 'Local', repo: null };
-const classify = (apps, build = product) => apps.map((app) => ({ ...app, isFactory: build.isSelfRepo(app.repo) }));
+const classify = (apps, build = official) => apps.map((app) => ({ ...app, isFactory: build.isSelfRepo(app.repo) }));
 
 test('the Factory repository gets its own group once and other apps keep their order', () => {
   const [other, factory, unrelatedApp, localApp] = classify([
     variant, { id: 'factory', name: 'Renamed project', repo: 'joshhatchard/factory-new' }, unrelated, local,
   ]);
   const { factoryApps, otherApps } = groupApps([other, factory, unrelatedApp, localApp]);
-  assert.equal(product.appId, 'com.joshhatchard.factory');
-  assert.equal(product.supportsSelfUpdate, true);
+  assert.equal(official.appId, 'com.joshhatchard.factory');
+  assert.equal(official.supportsSelfUpdate, true);
   assert.deepEqual(factoryApps, [factory]);
   assert.deepEqual(otherApps, [other, unrelatedApp, localApp]);
   assert.equal(factoryApps[0], factory);
@@ -52,15 +54,15 @@ test('a fork recognizes its own checkouts without enabling signed updates', () =
   ], fork);
   assert.deepEqual(groupApps([upstream, checkout, other]), { factoryApps: [checkout], otherApps: [upstream, other] });
   assert.equal(fork.supportsSelfUpdate, false);
-  assert.equal(readProduct({ appId: product.appId, selfRepo: fork.selfRepo }).supportsSelfUpdate, false);
-  assert.equal(readProduct({ appId: fork.appId, selfRepo: product.selfRepo }).supportsSelfUpdate, false);
+  assert.equal(readProduct({ appId: official.appId, selfRepo: fork.selfRepo }).supportsSelfUpdate, false);
+  assert.equal(readProduct({ appId: fork.appId, selfRepo: official.selfRepo }).supportsSelfUpdate, false);
 });
 
 test('misconfigured product metadata is rejected', () => {
   for (const appId of [undefined, '', 'factory', 'your.id', 'org.example /factory']) {
-    assert.throws(() => readProduct({ appId, selfRepo: product.selfRepo }), /factoryProduct\.appId/);
+    assert.throws(() => readProduct({ appId, selfRepo: official.selfRepo }), /factoryProduct\.appId/);
   }
   for (const selfRepo of [undefined, '', 'factory', 'https://github.com/example/factory', 'example/..', 'example/factory.git', 'example/factory?ref=main']) {
-    assert.throws(() => readProduct({ appId: product.appId, selfRepo }), /factoryProduct\.selfRepo/);
+    assert.throws(() => readProduct({ appId: official.appId, selfRepo }), /factoryProduct\.selfRepo/);
   }
 });
