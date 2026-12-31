@@ -6,6 +6,7 @@ import type { AppInfo, Engine, FactoryState, LogEntry, Settings } from './types'
 
 export interface FactoryApi {
   state(): Promise<FactoryState>;
+  rendered?(): void;
   logs(appId: string): Promise<LogEntry[]>;
   addApp(): Promise<AppInfo | null>;
   updateApp(appId: string, patch: Partial<AppInfo>): Promise<void>;

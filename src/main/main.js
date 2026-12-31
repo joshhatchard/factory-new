@@ -6,6 +6,7 @@ const config = require('./config');
 const git = require('./git');
 const { loadShellPath } = require('./shell');
 const { AppManager } = require('./appManager');
+const { setup: setupUpdater, startupTrial, updateFiles } = require('./updater');
 
 // The installed app and a copy run with `npm start` use separate data
 // folders, so they never block each other.
@@ -18,8 +19,11 @@ log.setup(app);
 const { clearStaleLock } = require('./singleton');
 console.log(`Single-instance check: ${clearStaleLock(app.getPath('userData'))}`);
 
-let gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
+const pending = app.isPackaged && process.platform === 'darwin' && !process.env.FACTORY_UPDATE_TRIAL
+  && fs.existsSync(updateFiles(app.getPath('userData')).marker);
+const gotLock = !pending && app.requestSingleInstanceLock();
+if (pending) app.exit(0);
+else if (!gotLock) {
   // Either another Factory is running (it will show its window), or the lock
   // was stale and something still held it. Retry once after clearing.
   const why = clearStaleLock(app.getPath('userData'));
@@ -39,10 +43,23 @@ let configFile;
 let tray;
 let mainWindow;
 let manager;
+let quitting = false;
+let updateHold = false;
+let trialStarting = false;
+let appActions = 0;
+
+function appAction(action, { canStop = false } = {}) {
+  return async (...args) => {
+    if (updateHold && (!canStop || trialStarting)) return null;
+    appActions++;
+    try { return await action(...args); } finally { appActions--; }
+  };
+}
 
 const extensions = []; // later modules hook in here: {menuItems(), state(), onReady()}
 
 function saveConfig() {
+  if (trialStarting) return;
   config.save(configFile, cfg);
   broadcast();
 }
@@ -100,9 +117,9 @@ function updateTray() {
       label: `${a.name}  ·  ${status}`,
       submenu: [
         status === 'running'
-          ? { label: 'Stop', click: () => manager.stop(a.id) }
+          ? { label: 'Stop', click: appAction(() => manager.stop(a.id), { canStop: true }) }
           : { label: 'Start', click: () => selectAndStart(a.id) },
-        { label: 'Restart', enabled: status === 'running', click: () => manager.restart(a.id) },
+        { label: 'Restart', enabled: status === 'running', click: appAction(() => manager.restart(a.id)) },
         { label: 'Check for updates now', click: () => manager.check(a.id) },
       ],
     };
@@ -129,6 +146,7 @@ function updateTray() {
 }
 
 function selectAndStart(id) {
+  if (updateHold) return;
   cfg.selectedAppId = id;
   saveConfig();
   manager.start(id);
@@ -139,6 +157,7 @@ function showWindow(tab) {
   if (process.platform === 'darwin') app.focus({ steal: true });
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (tab) mainWindow.webContents.send('tab', tab);
+    if (trialStarting) return;
     mainWindow.show();
     mainWindow.focus();
     return;
@@ -149,13 +168,16 @@ function showWindow(tab) {
     minWidth: 900,
     minHeight: 600,
     title: 'Factory',
+    show: !trialStarting,
     backgroundColor: '#08090a',
     ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' } : {}),
     autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
-  mainWindow.loadFile(path.join(__dirname, '..', 'ui-dist', 'index.html'), { hash: tab || '' });
+  const loaded = mainWindow.loadFile(path.join(__dirname, '..', 'ui-dist', 'index.html'), { hash: tab || '' });
+  loaded.catch((err) => console.error('Factory window failed to load:', err.message));
   mainWindow.on('closed', () => (mainWindow = null));
+  return loaded;
 }
 
 async function addApp() {
@@ -179,7 +201,7 @@ async function addApp() {
 function registerIpc() {
   ipcMain.handle('state', () => state());
   ipcMain.handle('logs', (_e, id) => manager.runner(id)?.logs || []);
-  ipcMain.handle('app:add', () => addApp());
+  ipcMain.handle('app:add', appAction(() => addApp()));
   ipcMain.handle('app:update', (_e, id, patch) => {
     const a = cfg.apps.find((x) => x.id === id);
     if (!a) return;
@@ -188,16 +210,16 @@ function registerIpc() {
     Object.assign(a, config.normalizeApp(a));
     saveConfig();
   });
-  ipcMain.handle('app:remove', async (_e, id) => {
+  ipcMain.handle('app:remove', appAction(async (_e, id) => {
     await manager.remove(id);
     cfg.apps = cfg.apps.filter((a) => a.id !== id);
     if (cfg.selectedAppId === id) cfg.selectedAppId = cfg.apps[0]?.id ?? null;
     saveConfig();
-  });
+  }));
   ipcMain.handle('app:select', (_e, id) => { cfg.selectedAppId = id; saveConfig(); });
   ipcMain.handle('app:start', (_e, id) => selectAndStart(id));
-  ipcMain.handle('app:stop', (_e, id) => manager.stop(id));
-  ipcMain.handle('app:restart', (_e, id) => manager.restart(id));
+  ipcMain.handle('app:stop', appAction((_e, id) => manager.stop(id), { canStop: true }));
+  ipcMain.handle('app:restart', appAction((_e, id) => manager.restart(id)));
   ipcMain.handle('app:check', (_e, id) => manager.check(id));
   ipcMain.handle('app:reveal', (_e, id) => {
     const a = cfg.apps.find((x) => x.id === id);
@@ -228,6 +250,11 @@ function context() {
     broadcast,
     manager,
     showWindow,
+    isQuitting: () => quitting,
+    updateHeld: () => updateHold,
+    setUpdateHold: (value) => { updateHold = value; },
+    updateRunnersActive: () => [...manager.runners.values()].some((runner) => runner.child),
+    updateIdle: () => appActions === 0 && manager.busy.size === 0 && extensions.every((ext) => !ext.updateBusy?.()),
     send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
     dataDir: app.getPath('userData'),
   };
@@ -240,31 +267,34 @@ function loadExtensions() {
     const mod = require(`./${name}`);
     extensions.push(mod.setup(context()));
   }
+  extensions.push(setupUpdater(context()));
 }
 
 app.whenReady().then(async () => {
+  const trialLaunch = !!process.env.FACTORY_UPDATE_TRIAL;
   try {
     await start();
   } catch (err) {
     console.error('Factory failed to start:', err && err.stack ? err.stack : err);
+    if (trialLaunch) { app.exit(1); return; }
     dialog.showErrorBox('Factory could not start', `${err && err.message}\n\nDetails are in ${log.path()}`);
   }
 });
 
 async function start() {
   if (!gotLock) return;
+  const trial = app.isPackaged && process.platform === 'darwin' ? await startupTrial(app.getPath('userData')) : null;
+  trialStarting = updateHold = !!trial;
   if (process.platform === 'darwin') await loadShellPath().catch(() => false);
   // Keeps Cmd+C / Cmd+V / Cmd+W working in the windows.
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]));
   configFile = path.join(app.getPath('userData'), 'config.json');
   cfg = config.load(configFile);
-  manager = new AppManager({ getConfig: () => cfg });
+  manager = new AppManager({ getConfig: () => cfg, canCheck: () => !updateHold });
   manager.on('change', broadcast);
   manager.on('log', (id, entry) => mainWindow?.webContents.send('log', { id, entry }));
 
   registerIpc();
-  applyOpenAtLogin();
-  applyDock();
   let icon = hasTrayIcon ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty();
   if (icon.isEmpty()) {
     console.warn(`Tray icon missing at ${trayIconPath}; using a text marker`);
@@ -278,12 +308,33 @@ async function start() {
   tray.setToolTip('Factory');
   loadExtensions();
   updateTray();
+  // The trial loads the real window while background work is held.
+  const rendered = trial && new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ipcMain.off('factory:rendered', ready);
+      reject(new Error('Factory window did not finish starting.'));
+    }, 30000);
+    function ready(event) {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+      clearTimeout(timer);
+      ipcMain.off('factory:rendered', ready);
+      resolve();
+    }
+    ipcMain.on('factory:rendered', ready);
+  });
+  const loaded = showWindow(process.env.FACTORY_SHOW_WINDOW || '');
+  if (trial) {
+    await Promise.all([loaded, rendered]);
+    await trial();
+    trialStarting = false;
+    mainWindow?.show();
+  }
+  updateHold = false;
+  applyOpenAtLogin();
+  applyDock();
+  for (const ext of extensions) ext.start?.();
   manager.startWatching();
-
   if (cfg.selectedAppId) manager.start(cfg.selectedAppId);
-  // Always open the window at launch, so there's something to see even if the
-  // menu-bar icon is hidden (for example behind the MacBook notch).
-  showWindow(process.env.FACTORY_SHOW_WINDOW || '');
   console.log('Factory ready');
 }
 
@@ -292,7 +343,6 @@ app.on('second-instance', () => cfg && showWindow());
 app.on('activate', () => cfg && showWindow());
 app.on('window-all-closed', () => {}); // stay in the menu bar
 
-let quitting = false;
 app.on('before-quit', (e) => {
   if (quitting || !manager) return;
   e.preventDefault();

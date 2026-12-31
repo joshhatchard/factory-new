@@ -7,12 +7,14 @@ const { run } = require('./shell');
 class AppManager extends EventEmitter {
   constructor({
     getConfig,
+    canCheck = () => true,
     makeRunner = (app) => new AppRunner(app),
     checkForUpdate = git.checkForUpdate,
     runInstall = (app, onLine) => run('npm install --no-audit --no-fund', { cwd: app.path, onLine }),
   }) {
     super();
     this.getConfig = getConfig;
+    this.canCheck = canCheck;
     this.makeRunner = makeRunner;
     this.checkForUpdate = checkForUpdate;
     this.runInstall = runInstall;
@@ -61,7 +63,7 @@ class AppManager extends EventEmitter {
   // Check one app against GitHub; pull, install and restart when main moved.
   async check(id) {
     const app = this.app(id);
-    if (!app || this.busy.has(id)) return null;
+    if (!this.canCheck() || !app || this.busy.has(id)) return null;
     this.busy.add(id);
     const r = this.runner(id);
     try {

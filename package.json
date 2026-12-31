@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Menu-bar software factory: runs your apps, files feedback as GitHub Issues, and has a coding engine fix them.",
-  "main": "src/main/main.js",
+  "main": "src/main/entry.js",
   "scripts": {
     "start": "npm run ui:build && electron .",
     "test": "node --test test/*.test.js",
@@ -52,6 +52,13 @@
     "directories": {
       "buildResources": "build",
       "output": "dist"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "onlyLoadAppFromAsar": true,
+      "enableEmbeddedAsarIntegrityValidation": true
     },
     "mac": {
       "category": "public.app-category.developer-tools",

@@ -19,6 +19,12 @@ function setup(ctx) {
   let popup = null;
   let pendingShot = null;
   let capturing = false;
+  let actions = 0;
+  const ticketAction = (fn, allowDraft = false) => async (...args) => {
+    if (ctx.updateHeld() && !(allowDraft && popup)) throw new Error("Factory is preparing to update.");
+    actions++;
+    try { return await fn(...args); } finally { actions--; }
+  };
   let shortcutError = null;
   let needsPermission = false;
   let trustScreenAccess = false; // set when the user says it's on; macOS can report it late
@@ -28,7 +34,7 @@ function setup(ctx) {
   }
 
   async function startFeedback() {
-    if (capturing) return;
+    if (ctx.updateHeld() || capturing) return;
     capturing = true;
     try {
       const permission = screenPermission(systemPreferences);
@@ -98,7 +104,7 @@ function setup(ctx) {
       needsPermission,
     };
   });
-  ipcMain.handle('feedback:submit', async (_e, { appId, comment, includeScreenshot }) => {
+  ipcMain.handle('feedback:submit', ticketAction(async (_e, { appId, comment, includeScreenshot }) => {
     const shot = includeScreenshot ? pendingShot : null;
     pendingShot = null;
     popup?.close();
@@ -109,20 +115,20 @@ function setup(ctx) {
     } catch (err) {
       notify('Could not file ticket', err.message);
     }
-  });
+  }, true));
   ipcMain.handle('feedback:cancel', () => {
     pendingShot = null;
     popup?.close();
   });
 
-  ipcMain.handle('tickets:refresh', (_e, appId) => (appId ? service.refresh(appId) : service.refreshAll()));
-  ipcMain.handle('tickets:approve', (_e, appId, n) => service.approve(appId, n));
-  ipcMain.handle('tickets:retry', (_e, appId, n) => service.retry(appId, n));
-  ipcMain.handle('tickets:edit', (_e, appId, n, fields) => service.edit(appId, n, fields));
-  ipcMain.handle('tickets:engine', (_e, appId, n, engineId) => service.setEngine(appId, n, engineId));
-  ipcMain.handle('tickets:tidy', (_e, appId, n) => service.tidy(appId, n));
-  ipcMain.handle('tickets:tidy-all', (_e, appId) => service.tidyAll(appId));
-  ipcMain.handle('tickets:close', (_e, appId, n) => service.close(appId, n));
+  ipcMain.handle('tickets:refresh', ticketAction((_e, appId) => (appId ? service.refresh(appId) : service.refreshAll())));
+  ipcMain.handle('tickets:approve', ticketAction((_e, appId, n) => service.approve(appId, n)));
+  ipcMain.handle('tickets:retry', ticketAction((_e, appId, n) => service.retry(appId, n)));
+  ipcMain.handle('tickets:edit', ticketAction((_e, appId, n, fields) => service.edit(appId, n, fields)));
+  ipcMain.handle('tickets:engine', ticketAction((_e, appId, n, engineId) => service.setEngine(appId, n, engineId)));
+  ipcMain.handle('tickets:tidy', ticketAction((_e, appId, n) => service.tidy(appId, n)));
+  ipcMain.handle('tickets:tidy-all', ticketAction((_e, appId) => service.tidyAll(appId)));
+  ipcMain.handle('tickets:close', ticketAction((_e, appId, n) => service.close(appId, n)));
   ipcMain.handle('engines:list', async () => {
     const custom = getConfig().settings.customEngines;
     service.installedCache = null;
@@ -136,22 +142,30 @@ function setup(ctx) {
     await startFeedback();
   });
   ipcMain.handle('feedback:relaunch', () => {
+    if (ctx.updateHeld()) return;
     app.relaunch();
     app.quit(); // stops running apps first
   });
   ipcMain.handle('feedback:pretty', (_e, accel) => prettyShortcut(accel));
   ipcMain.handle('engines:gh', async () => ({ login: await gh.login() }));
 
-  registerShortcut();
-  service.refreshAll();
-  if (process.env.FACTORY_DEV_FEEDBACK) setTimeout(startFeedback, 1500); // for UI checks
-  const timer = setInterval(() => service.refreshAll(), 60 * 1000);
+  let timer;
+  const refresh = ticketAction(() => service.refreshAll());
+  const poll = () => { if (!ctx.updateHeld()) void refresh(); };
+
   require('electron').app.on('will-quit', () => {
     clearInterval(timer);
     globalShortcut.unregisterAll();
   });
 
   return {
+    start() {
+      registerShortcut();
+      poll();
+      if (process.env.FACTORY_DEV_FEEDBACK) setTimeout(startFeedback, 1500);
+      timer = setInterval(poll, 60 * 1000);
+    },
+    updateBusy: () => !!popup || capturing || actions || service.refreshes.size,
     menuItems: () => [
       { label: `Give feedback…  ${shortcutError ? '' : prettyShortcut(getConfig().settings.shortcut)}`.trim(), click: startFeedback },
       ...(shortcutError ? [{ label: `⚠ Shortcut not working: open Settings`, click: () => ctx.showWindow('settings') }] : []),

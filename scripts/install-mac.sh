@@ -18,7 +18,7 @@ COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 DIRTY="$(git status --porcelain --untracked-files=no -- . ':!package-lock.json' 2>/dev/null)"
 
 # Rebuilding makes macOS see a "new" app, so skip it when nothing changed.
-if [[ "${1:-}" != "--force" && -z "$DIRTY" && -f "$DEST/Contents/Resources/$STAMP_NAME" ]] \
+if [[ -z "${1:-}" && -z "$DIRTY" && -f "$DEST/Contents/Resources/$STAMP_NAME" ]] \
    && [[ "$(cat "$DEST/Contents/Resources/$STAMP_NAME")" == "$COMMIT" ]]; then
   echo "Factory is already up to date ($COMMIT). Opening it."
   echo "(Run 'npm run install-app -- --force' to rebuild anyway.)"
@@ -26,20 +26,81 @@ if [[ "${1:-}" != "--force" && -z "$DIRTY" && -f "$DEST/Contents/Resources/$STAM
   exit 0
 fi
 
-echo "→ Installing dependencies"
-npm install --no-audit --no-fund
+if [[ "${1:-}" == "--self-update-bootstrap" ]]; then
+  if [[ -n "$(git status --porcelain)" || ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Bootstrap needs a clean checkout of a canonical main commit." >&2
+    exit 1
+  fi
+  if pgrep -f "^$DEST/Contents/MacOS/Factory( |$)" >/dev/null; then
+    echo "Let Factory jobs finish and quit Factory before bootstrapping." >&2
+    exit 1
+  fi
+  node -e '
+    require("./src/main/updater").verifyBootstrap(process.argv[1])
+      .catch((err) => { console.error(err.message); process.exitCode = 1; });
+  ' "$COMMIT"
+  BUILD_HOME="$(mktemp -d)"
+  trap 'rm -rf "$BUILD_HOME"' EXIT
+  build_command() {
+    env -i PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+      HOME="$BUILD_HOME" TMPDIR="$BUILD_HOME" CSC_IDENTITY_AUTO_DISCOVERY=false "$@"
+  }
+  echo "→ Installing locked dependencies"
+  build_command npm ci --no-audit --no-fund
+else
+  echo "→ Installing dependencies"
+  npm install --no-audit --no-fund
+  build_command() { "$@"; }
+fi
 
 echo "→ Building the windows"
-npm run ui:build
+build_command npm run ui:build
 
 echo "→ Building Factory.app"
 rm -rf dist
-npx electron-builder --mac dir --publish never
+build_command env CSC_IDENTITY_AUTO_DISCOVERY=false ./node_modules/.bin/electron-builder --mac dir --publish never
 
 APP_SRC="$(find dist -maxdepth 2 -name 'Factory.app' -type d | head -n 1)"
 if [[ -z "$APP_SRC" ]]; then
   echo "Build finished but Factory.app was not found in dist/." >&2
   exit 1
+fi
+
+if [[ "${1:-}" == "--self-update-bootstrap" ]]; then
+  IDENTITY="${FACTORY_SIGN_IDENTITY:-}"
+  if [[ -z "$IDENTITY" ]]; then
+    bash scripts/signing-cert.sh
+    IDENTITY="Factory Local Signing"
+  fi
+  STAGE="$(mktemp -d "/Applications/.factory-bootstrap-XXXXXXXX")"
+  chmod 700 "$STAGE"
+  /usr/bin/ditto "$APP_SRC" "$STAGE/Factory.app"
+  echo "$COMMIT" > "$STAGE/Factory.app/Contents/Resources/$STAMP_NAME"
+  /usr/bin/xattr -cr "$STAGE/Factory.app"
+  node -e '
+    const { certificate, sign } = require("./src/update/mac");
+    const [bundle, identity, stage] = process.argv.slice(1);
+    (async () => { await sign(bundle, identity); await certificate(bundle, stage); })()
+      .catch((err) => { console.error(err.message); process.exitCode = 1; });
+  ' "$STAGE/Factory.app" "$IDENTITY" "$STAGE"
+  if pgrep -f "^$DEST/Contents/MacOS/Factory( |$)" >/dev/null; then
+    echo "Factory opened during staging. Quit it before bootstrapping." >&2
+    exit 1
+  fi
+  if [[ -L "$DEST" ]]; then
+    echo "Factory.app must be a real bundle at the install path." >&2
+    exit 1
+  fi
+  if [[ -d "$DEST" ]]; then
+    /bin/mv "$DEST" "$STAGE/Previous.app"
+  fi
+  if ! /bin/mv "$STAGE/Factory.app" "$DEST"; then
+    if [[ -d "$STAGE/Previous.app" ]]; then /bin/mv "$STAGE/Previous.app" "$DEST"; fi
+    exit 1
+  fi
+  open "$DEST"
+  echo "Signed bootstrap complete. Enable automatic Factory updates in Settings → General."
+  exit 0
 fi
 
 echo "→ Closing Factory if it's open"

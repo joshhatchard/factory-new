@@ -13,6 +13,7 @@ const listen = (channel) => (cb) => {
 
 contextBridge.exposeInMainWorld('factory', {
   state: invoke('state'),
+  rendered: () => ipcRenderer.send('factory:rendered'),
   logs: invoke('logs'),
   addApp: invoke('app:add'),
   updateApp: invoke('app:update'),

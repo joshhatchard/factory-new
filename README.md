@@ -43,7 +43,7 @@ npm run install-app
 `npm run install-app` builds **Factory.app**, puts it in Applications and opens it. The Factory asterisk appears in the menu bar. There's no Dock icon, and it keeps running after you close Terminal.
 
 - **Open at login:** tick it in the menu-bar menu (or Settings) so Factory starts whenever you log in.
-- **Updating Factory itself:** `cd ~/Desktop/factory && git pull && npm run install-app`.
+- **Updating Factory itself:** Use the [signed bootstrap and automatic update settings](docs/SELF-UPDATE.md), or update manually with `git pull && npm run install-app`.
 - **If macOS says it can't open Factory:** right-click Factory in Applications and choose **Open**, or run `xattr -cr /Applications/Factory.app`. The install script already does this, so you shouldn't need it.
 - **Can't see the asterisk?** On a MacBook the notch can hide menu-bar icons when there are many. Everything in the menu is also in the Factory window (in the sidebar: Auto-approve, Auto-merge, Pause fixing, Give feedback, and Quit in the **…** menu), and the window opens whenever you open Factory from Applications or Spotlight. You can also turn on **Show in Dock** in Settings.
 - **Something wrong?** The log is at `~/Library/Logs/Factory/main.log` (`open ~/Library/Logs/Factory`). To see it live, run `/Applications/Factory.app/Contents/MacOS/Factory` in Terminal.

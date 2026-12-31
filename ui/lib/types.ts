@@ -44,6 +44,7 @@ export interface Settings {
   defaultEngine: string;
   fixerPaused: boolean;
   openAtLogin: boolean;
+  selfUpdate: boolean;
   showInDock: boolean;
   parallelTickets: number;
   fullLocalChecks: boolean;
@@ -145,6 +146,7 @@ export interface FactoryState {
   selectedAppId: string | null;
   settings: Settings;
   canOpenAtLogin: boolean;
+  updater?: { available: boolean; revision: string | null; message: string; error: boolean };
   isMac: boolean;
   tickets?: Record<string, { items: Ticket[]; error: string | null; at: number }>;
   pendingTickets?: PendingTicket[];

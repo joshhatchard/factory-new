@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   defaultEngine: 'claude',
   fixerPaused: false,
   openAtLogin: false,
+  selfUpdate: false,
   showInDock: false,
   parallelTickets: 2,
   fullLocalChecks: false,
@@ -46,6 +47,7 @@ function normalize(raw) {
   cfg.apps = Array.isArray(raw.apps) ? raw.apps.filter((a) => a && a.path).map(normalizeApp) : [];
   cfg.selectedAppId = cfg.apps.some((a) => a.id === raw.selectedAppId) ? raw.selectedAppId : cfg.apps[0]?.id ?? null;
   cfg.settings = { ...DEFAULT_SETTINGS, ...(raw.settings || {}) };
+  cfg.settings.selfUpdate = cfg.settings.selfUpdate === true;
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
   for (const key of ['codexFastModel', 'codexNormalModel', 'codexPlannerModel']) {
