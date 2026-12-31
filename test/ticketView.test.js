@@ -147,6 +147,18 @@ test('held PRs offer fix again, merge anyway and the PR', () => {
   assert.equal(noVerdict.group, 'needs');
 });
 
+test('held blockers show the reason and recommend a targeted repair', () => {
+  const reason = 'The fresh review found new blockers. Repairing the review findings needs 2 more paid calls, over the limit of 5.';
+  const v = view({ state: 'prOpen' }, { memory: open({
+    reviewVerdict: 'concerns', reviewRepairStatus: 'manual', blockedReason: reason,
+  }) });
+  assert.match(v.headline, /new blockers/);
+  assert.match(v.headline, /2 more AI calls/);
+  assert.match(v.detail, /targeted repair/);
+  assert.deepEqual(v.actions.filter((a) => a.primary).map((a) => a.id), ['fix-again']);
+  assert.doesNotMatch(v.detail, /merge/i);
+});
+
 test('a repair that is running or waiting for review is in review', () => {
   for (const reviewRepairStatus of ['running', 'review-pending']) {
     const v = view({ state: 'prOpen' }, { memory: open({ reviewVerdict: 'concerns', reviewOutcome: '- bug', reviewRepairStatus }) });
