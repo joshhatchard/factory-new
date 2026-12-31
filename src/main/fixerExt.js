@@ -1,6 +1,7 @@
 // Wires the fix loop into the app: tray switches, IPC and state.
-const { ipcMain, Notification } = require('electron');
+const { app: electronApp, ipcMain, Notification } = require('electron');
 const { Fixer } = require('./fixer');
+const { FactoryReports } = require('./factoryReports');
 
 function setup(ctx) {
   const { getConfig, saveConfig, broadcast, dataDir } = ctx;
@@ -18,6 +19,7 @@ function setup(ctx) {
     briefs: null,
   });
   fixer.updateHeld = ctx.updateHeld;
+  const reports = new FactoryReports({ gh: ctx.gh, version: electronApp.getVersion() });
   ctx.cancelTicket = (appId, number) => {
     const app = getConfig().apps.find((a) => a.id === appId);
     if (!app?.repo || !Number.isSafeInteger(number) || number < 1) throw new Error('Choose a valid ticket to cancel.');
@@ -39,6 +41,20 @@ function setup(ctx) {
 
   ipcMain.handle('fixer:log', () => fixer.log);
   ipcMain.handle('fixer:tick', () => fixer.tick());
+  ipcMain.handle('fixer:preview-report', (event, appId, number) => {
+    const app = getConfig().apps.find((a) => a.id === appId);
+    const key = `${app?.repo}#${number}`;
+    if (ctx.tickets.issues[appId]?.items?.some((ticket) => ticket.number === number && ticket.closed)) {
+      throw new Error('This ticket is closed.');
+    }
+    return reports.preview(event.sender, { repo: app?.repo, number, memory: fixer.memory[key], workerLive: fixer.jobs.has(key) });
+  });
+  ipcMain.handle('fixer:submit-report', async (event, fields) => {
+    if (ctx.updateHeld()) throw new Error('Factory is preparing to update.');
+    manual++;
+    try { return await reports.submit(event.sender, fields); }
+    finally { manual--; }
+  });
   // Ticket buttons. Expected refusals come back as { error } for the window to show.
   const onTicket = (channel, action) => ipcMain.handle(channel, async (_e, appId, number, arg) => {
     const app = getConfig().apps.find((a) => a.id === appId);
@@ -59,7 +75,7 @@ function setup(ctx) {
     if (key !== 'fixerPaused' || !getConfig().settings[key]) fixer.tick().catch(() => {});
   };
 
-  require('electron').app.on('will-quit', () => fixer.stop());
+  electronApp.on('will-quit', () => fixer.stop());
 
   return {
     start: () => fixer.start(),
