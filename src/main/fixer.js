@@ -250,7 +250,7 @@ class Fixer extends EventEmitter {
       const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       for (const mem of Object.values(memory)) {
         for (const stage of mem.timeline || []) {
-          if (stage.local && stage.endedAt == null) {
+          if ((stage.local || stage.stage === 'pr-opening') && stage.endedAt == null) {
             stage.endedAt = stage.progressAt;
             stage.interrupted = true;
           }
@@ -275,10 +275,11 @@ class Fixer extends EventEmitter {
     this.memory[key] = { ...previous, ...wait, ...patch };
     if (patch.pr && patch.pr !== previous.pr) {
       this.finishStage(key, 'local');
+      this.finishStage(key, 'pr-opening');
       this.recordStage(key, 'pr', `PR #${patch.pr} opened`, { ended: true });
     }
     if ((patch.cancelled && !previous.cancelled) || (patch.outcomeRecorded && !previous.outcomeRecorded)) {
-      for (const lane of ['local', 'queued', 'ci']) this.finishStage(key, lane);
+      for (const lane of ['local', 'pr-opening', 'queued', 'ci']) this.finishStage(key, lane);
       this.recordStage(key, patch.outcomeRecorded ? 'completed' : 'cancelled', patch.outcomeRecorded ? 'Pull request merged' : 'Cancellation confirmed', { ended: true });
     }
     this.saveMemory();
@@ -347,7 +348,10 @@ class Fixer extends EventEmitter {
     const job = this.als.getStore();
     if (job) {
       Object.assign(job, { step: s, phase });
-      this.recordStage(`${job.repo}#${job.number}`, stage || job.workStage, s, { local: true });
+      const key = `${job.repo}#${job.number}`;
+      const local = stage !== 'pr-opening';
+      if (!local) this.finishStage(key, 'local');
+      this.recordStage(key, stage || job.workStage, s, { local });
     }
     this.note(job ? `· #${job.number}: ${s}` : `· ${s}`);
     this.emit('change');
@@ -396,6 +400,7 @@ class Fixer extends EventEmitter {
     } finally {
       this.jobs.delete(key);
       this.finishStage(key, 'local');
+      this.finishStage(key, 'pr-opening');
       this.emit('change');
       this.tickets?.refresh(job.appId);
     }
@@ -1090,7 +1095,7 @@ class Fixer extends EventEmitter {
         return { number: prNumber };
       }
 
-      this.step('Opening a pull request', null, 'publishing');
+      this.step('Opening a pull request', null, 'pr-opening');
       const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary, checks });
       this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
       await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
@@ -1161,7 +1166,7 @@ class Fixer extends EventEmitter {
       const reviewed = await this.runTrackedEngine(app, issue, { engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines, workDir: path.join(this.dataDir, 'runs'), model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', localHead);
       this.remember(app.repo, issue.number, reviewResult(reviewed, localHead));
     }
-    this.step('Opening a pull request', null, 'publishing');
+    this.step('Opening a pull request', null, 'pr-opening');
     const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks });
     this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
     await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
@@ -1399,8 +1404,9 @@ class Fixer extends EventEmitter {
     const state = report?.state ?? report;
     const notStarted = report?.notStarted || state === 'none';
     this.ciStatus[key] = { pr, head, at: Date.now(), state, notStarted, unknown: report?.unknown };
-    const detail = report?.unknown ? 'GitHub could not confirm check status'
-      : state === 'success' ? 'GitHub checks passed'
+    // The current wait can be unknown while the timeline keeps the last confirmed status.
+    if (report?.unknown) return;
+    const detail = state === 'success' ? 'GitHub checks passed'
       : state === 'failure' ? 'GitHub reported failed checks'
       : notStarted ? 'Waiting for GitHub checks to start' : 'Waiting for GitHub checks to finish';
     this.recordStage(key, 'ci', detail, { head, startedAt: report?.queuedAt, ended: state === 'success' || state === 'failure' });

@@ -7,6 +7,7 @@ const LABELS: Record<TimelineStage['stage'], string> = {
   coding: 'Coding',
   'local-checks': 'Local checks',
   publishing: 'Preparing PR',
+  'pr-opening': 'Waiting for GitHub',
   pr: 'PR opened',
   ci: 'GitHub CI',
   review: 'Review',

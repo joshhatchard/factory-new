@@ -105,7 +105,7 @@ export interface CiStatus {
 }
 
 export interface TimelineStage {
-  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
+  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
   local?: boolean;
   detail: string;
   startedAt: number;

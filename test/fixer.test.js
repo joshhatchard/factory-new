@@ -152,6 +152,20 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
     checkCommand: 'test -f blue.txt',
     engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'blue.txt'), 'blue'); return { ok: true, text: 'Done.\nPR_TITLE: Make the header blue\nSUMMARY:\n- Made it blue.\n- Kept contrast' }; },
   });
+  const { timelineRows } = await import('../ui/lib/ticket-timeline.ts');
+  const createPull = gh.createPull;
+  gh.createPull = (...args) => {
+    const { jobs, memory } = fixer.state().fixer;
+    const ticket = memory['josh/app#7'];
+    assert.equal(jobs.length, 1);
+    const opening = ticket.timeline.at(-1);
+    assert.equal(opening.stage, 'pr-opening');
+    assert.equal(opening.endedAt, null);
+    const rows = timelineRows(ticket, true, opening.startedAt + 6 * 60_000);
+    assert.equal(rows.at(-1).elapsed, 6 * 60_000);
+    assert.ok(rows.every(({ quiet }) => !quiet));
+    return createPull(...args);
+  };
   await fixer.tick();
   assert.equal(engineRuns.length, 1);
   assert.equal(engineRuns[0].mode, 'fix');
@@ -168,7 +182,7 @@ test('fixes an approved ticket: branch, engine, checks, push, PR, labels', async
   assert.equal(fixer.memory['josh/app#7'].pr, 101);
   assert.equal(fixer.current, null);
   const timeline = fixer.memory['josh/app#7'].timeline;
-  assert.deepEqual(timeline.map(({ stage }) => stage), ['queued', 'coding', 'local-checks', 'publishing', 'pr']);
+  assert.deepEqual(timeline.map(({ stage }) => stage), ['queued', 'coding', 'local-checks', 'publishing', 'pr-opening', 'pr']);
   assert.equal(timeline[2].detail, 'Check 1 of 1 passed');
   assert.ok(timeline.every(({ startedAt, progressAt, endedAt }) => startedAt <= progressAt && progressAt <= endedAt));
 });
@@ -313,7 +327,7 @@ test('pause stops new work', async () => {
   assert.equal(engineRuns.length, 0);
 });
 
-test('auto-merge merges only when on and checks pass', async () => {
+test('auto-merge merges only when on and checks pass', async (t) => {
   const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'z.txt'), '1'); return { ok: true, text: '' }; } });
   await s.fixer.tick();
   const prNumber = s.fixer.memory['josh/app#7'].pr;
@@ -334,6 +348,15 @@ test('auto-merge merges only when on and checks pass', async () => {
   assert.equal(waiting.detail, 'Waiting for GitHub checks to finish');
   assert.equal(waiting.endedAt, null);
   const saved = { ...waiting };
+  let now = saved.progressAt + 60_000;
+  t.mock.method(Date, 'now', () => now);
+  s.gh.pulls.checks = { state: 'pending', unknown: true };
+  await s.fixer.mergeTick();
+  assert.equal(s.fixer.state().fixer.ciStatus['josh/app#7'].unknown, true);
+  assert.deepEqual(s.fixer.memory['josh/app#7'].timeline.at(-1), saved, 'an unknown poll keeps the last confirmed progress');
+
+  now += 60_000;
+  s.gh.pulls.checks = 'pending';
   await s.fixer.mergeTick();
   assert.deepEqual(s.fixer.memory['josh/app#7'].timeline.at(-1), saved, 'an unchanged poll does not count as progress');
 
