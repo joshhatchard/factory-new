@@ -42,8 +42,12 @@
     "node": ">=20"
   },
   "productName": "Factory",
-  "build": {
+  "factoryProduct": {
     "appId": "com.joshhatchard.factory",
+    "selfRepo": "joshhatchard/factory-new"
+  },
+  "build": {
+    "extends": "file:scripts/product-build.js",
     "productName": "Factory",
     "files": [
       "src/**/*",

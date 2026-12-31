@@ -5,8 +5,9 @@ const { spawn } = require('node:child_process');
 const { writeFileSync } = require('node:fs');
 const { DESTINATION, EXECUTABLE, STAMP, SHA, TOOL_PATH, SYSTEM_ENV, command, certificate, verifyPair, sign, signingIdentity } = require('../update/mac');
 const { exists, waitFor, writeJson } = require('../update/transaction');
+const { product, UPDATE_DISTRIBUTION } = require('../product');
 
-const REPO = 'joshhatchard/factory-new';
+const { repo: REPO } = UPDATE_DISTRIBUTION;
 const API = `repos/${REPO}`;
 const POLL_MS = 5 * 60 * 1000;
 
@@ -45,6 +46,7 @@ async function eligibleRevision(installed, request = api) {
 }
 
 async function verifyBootstrap(revision) {
+  if (!product.supportsSelfUpdate) throw new Error('Signed bootstrap requires the official Factory build.');
   if (revision !== await canonicalMain(api)) throw new Error('Bootstrap checkout must match the canonical main tip.');
   await verifyCI(revision, api);
 }
@@ -149,11 +151,12 @@ function updateWait(phase, apps, idle) {
 }
 
 function setup(ctx) {
-  const available = ctx.app.isPackaged && process.platform === 'darwin'
+  const available = product.supportsSelfUpdate && ctx.app.isPackaged && process.platform === 'darwin'
     && process.execPath === path.join(DESTINATION, EXECUTABLE);
   const { marker, receipt } = updateFiles(ctx.dataDir);
   const enabled = () => available && ctx.getConfig().settings.selfUpdate === true;
   let message = available ? 'Waiting to check canonical main.' : 'Requires Factory installed in /Applications.';
+  if (!product.supportsSelfUpdate) message = 'This build uses manual Factory updates.';
   let revision = null;
   let error = false;
   let running = false;

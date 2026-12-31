@@ -18,6 +18,7 @@ export interface Ticket {
 
 export interface AppInfo {
   id: string;
+  isFactory: boolean;
   name: string;
   path: string;
   repo: string | null;

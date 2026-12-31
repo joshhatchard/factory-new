@@ -31,6 +31,12 @@ The installer builds, locally signs, and opens `/Applications/Factory.app`. Look
 
 **Auto-approve** starts off and **Auto-merge** starts on. Turn off **Auto-merge** in **Settings → Automation** if you want to review and merge the pull request yourself.
 
+## Build a fork
+
+Set `factoryProduct.appId` in `package.json` to your reverse-DNS application ID, such as `org.example.factory`. Set `factoryProduct.selfRepo` to your GitHub `owner/repo` slug. Factory uses that repository for the sidebar's Factory group and for post-merge notices.
+
+Run `npm run dist` to package the fork. If you use `npm run install-app`, it replaces `/Applications/Factory.app`. The signed updater is reserved for the official build. Rebuild the fork to update it.
+
 ## More information
 
 - [Architecture](docs/ARCHITECTURE.md) explains app management, feedback, engine workspaces, and review.

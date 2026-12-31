@@ -2,6 +2,7 @@
 const { app: electronApp, ipcMain, Notification } = require('electron');
 const { Fixer } = require('./fixer');
 const { FactoryReports } = require('./factoryReports');
+const { product } = require('../product');
 
 function setup(ctx) {
   const { getConfig, saveConfig, broadcast, dataDir } = ctx;
@@ -31,8 +32,10 @@ function setup(ctx) {
   const notify = (title, body) => Notification.isSupported() && new Notification({ title, body, silent: true }).show();
   fixer.on('pr', ({ issue, pr }) => notify(`PR #${pr.number} ready`, `Fix for #${issue.number}: ${issue.title}`));
   fixer.on('merged', ({ app, issue }) => {
-    if (app.repo.toLowerCase() === 'joshhatchard/factory-new') {
-      notify(`Merged fix for #${issue.number}`, 'Installed Factory updates are managed in Settings.');
+    if (product.isSelfRepo(app.repo)) {
+      notify(`Merged fix for #${issue.number}`, product.supportsSelfUpdate
+        ? 'Installed Factory updates are managed in Settings.'
+        : 'Rebuild and install this Factory fork to update it.');
     } else {
       notify(`Merged fix for #${issue.number}`, `${app.name} will restart on the new code`);
     }

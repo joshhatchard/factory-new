@@ -1,5 +1,6 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
+const { product, readProduct } = require('../src/product');
 
 let groupApps;
 before(async () => {
@@ -9,30 +10,57 @@ before(async () => {
 const variant = { id: 'variant', name: 'Variant', repo: 'joshhatchard/variant' };
 const unrelated = { id: 'other-factory', name: 'Factory', repo: 'someone/factory-new' };
 const local = { id: 'local', name: 'Local', repo: null };
+const classify = (apps, build = product) => apps.map((app) => ({ ...app, isFactory: build.isSelfRepo(app.repo) }));
 
 test('the Factory repository gets its own group once and other apps keep their order', () => {
-  const factory = { id: 'factory', name: 'Renamed project', repo: 'joshhatchard/factory-new' };
-  const { factoryApps, otherApps } = groupApps([variant, factory, unrelated, local]);
+  const [other, factory, unrelatedApp, localApp] = classify([
+    variant, { id: 'factory', name: 'Renamed project', repo: 'joshhatchard/factory-new' }, unrelated, local,
+  ]);
+  const { factoryApps, otherApps } = groupApps([other, factory, unrelatedApp, localApp]);
+  assert.equal(product.appId, 'com.joshhatchard.factory');
+  assert.equal(product.supportsSelfUpdate, true);
   assert.deepEqual(factoryApps, [factory]);
-  assert.deepEqual(otherApps, [variant, unrelated, local]);
+  assert.deepEqual(otherApps, [other, unrelatedApp, localApp]);
   assert.equal(factoryApps[0], factory);
 });
 
 test('the Factory group is empty without the Factory repository', () => {
-  const apps = [variant, unrelated, local];
+  const apps = classify([variant, unrelated, local]);
   assert.deepEqual(groupApps(apps), { factoryApps: [], otherApps: apps });
 });
 
 test('repository matching is case insensitive', () => {
-  const factory = { id: 'factory', name: 'Factory', repo: 'JoshHatchard/Factory-New' };
+  const [factory] = classify([{ id: 'factory', name: 'Factory', repo: 'JoshHatchard/Factory-New' }]);
   assert.deepEqual(groupApps([factory]), { factoryApps: [factory], otherApps: [] });
 });
 
 test('all Factory checkouts remain available to the sidebar selector', () => {
   const factory = { id: 'factory', name: 'Factory', repo: 'joshhatchard/factory-new' };
   const checkout = { id: 'checkout', name: 'Another checkout', repo: 'JoshHatchard/Factory-New' };
-  const apps = [variant, factory, unrelated, checkout, local];
-  const otherApps = [variant, unrelated, local];
+  const [other, primary, unrelatedApp, alternate, localApp] = classify([variant, factory, unrelated, checkout, local]);
+  const apps = [other, primary, unrelatedApp, alternate, localApp];
 
-  assert.deepEqual(groupApps(apps), { factoryApps: [factory, checkout], otherApps });
+  assert.deepEqual(groupApps(apps), { factoryApps: [primary, alternate], otherApps: [other, unrelatedApp, localApp] });
+});
+
+test('a fork recognizes its own checkouts without enabling signed updates', () => {
+  const fork = readProduct({ appId: 'org.example.factory', selfRepo: 'Example/Factory-Workbench' });
+  const [checkout, upstream, other] = classify([
+    { id: 'fork', name: 'Workbench', repo: 'example/factory-workbench' },
+    { id: 'upstream', name: 'Factory', repo: 'joshhatchard/factory-new' },
+    unrelated,
+  ], fork);
+  assert.deepEqual(groupApps([upstream, checkout, other]), { factoryApps: [checkout], otherApps: [upstream, other] });
+  assert.equal(fork.supportsSelfUpdate, false);
+  assert.equal(readProduct({ appId: product.appId, selfRepo: fork.selfRepo }).supportsSelfUpdate, false);
+  assert.equal(readProduct({ appId: fork.appId, selfRepo: product.selfRepo }).supportsSelfUpdate, false);
+});
+
+test('misconfigured product metadata is rejected', () => {
+  for (const appId of [undefined, '', 'factory', 'your.id', 'org.example /factory']) {
+    assert.throws(() => readProduct({ appId, selfRepo: product.selfRepo }), /factoryProduct\.appId/);
+  }
+  for (const selfRepo of [undefined, '', 'factory', 'https://github.com/example/factory', 'example/..', 'example/factory.git', 'example/factory?ref=main']) {
+    assert.throws(() => readProduct({ appId: product.appId, selfRepo }), /factoryProduct\.selfRepo/);
+  }
 });
