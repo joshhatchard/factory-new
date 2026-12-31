@@ -1,9 +1,9 @@
-import { Box, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
+import { Box, ChevronDown, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
 import { Logo } from '@/components/logo';
 import { ProviderQuota } from '@/components/provider-quota';
 import { Button } from '@/components/ui/button';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
@@ -49,9 +49,10 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
 }) {
   const { settings } = state;
   const shortcut = usePrettyShortcut(settings.shortcut);
-  const { factoryApps, otherApps } = groupApps(state.apps, appId);
+  const { factoryApps, otherApps } = groupApps(state.apps);
+  const factoryApp = factoryApps.find((app) => app.id === appId) || factoryApps[0];
 
-  const renderApp = (app: AppInfo) => {
+  const renderApp = (app: AppInfo, className?: string) => {
     const count = needsYouCount(state, app.id);
     return (
       <Button
@@ -60,7 +61,7 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         size="sm"
         aria-current={app.id === appId || undefined}
         title={app.repo || 'No GitHub repo'}
-        className={cn(ITEM, 'shrink-0', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground')}
+        className={cn(ITEM, 'shrink-0', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground', className)}
         onClick={() => onSelectApp(app.id)}
       >
         <span className={cn('size-2 shrink-0 rounded-full', DOT[app.status])} />
@@ -78,15 +79,36 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         <Logo className="size-4" />Factory
       </div>
       <div className="flex min-h-9 flex-col gap-2 overflow-y-auto">
-        {factoryApps.length > 0 && (
+        {factoryApp && (
           <section aria-labelledby="factory-section" className="flex flex-col gap-px">
             <h2 id="factory-section" className={SECTION_TITLE}>Factory</h2>
-            {factoryApps.map(renderApp)}
+            <div className="flex items-center">
+              {renderApp(factoryApp, 'min-w-0 flex-1')}
+              {factoryApps.length > 1 && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="ghost" size="icon-sm" aria-label="Choose Factory checkout"><ChevronDown /></Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-64">
+                    <DropdownMenuRadioGroup value={appId ?? ''} onValueChange={onSelectApp}>
+                      {factoryApps.map((app) => (
+                        <DropdownMenuRadioItem key={app.id} value={app.id} textValue={app.name}>
+                          <span className="min-w-0">
+                            <span className="block break-words">{app.name}</span>
+                            <span className="block break-all text-xs text-muted-foreground">{app.path}</span>
+                          </span>
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
           </section>
         )}
         <section aria-labelledby="apps-section" className="flex flex-col gap-px">
           <h2 id="apps-section" className={SECTION_TITLE}>Apps</h2>
-          {otherApps.map(renderApp)}
+          {otherApps.map((app) => renderApp(app))}
           <CallButton variant="ghost" callKey="add-app" call={onAddApp} className={cn(ITEM, 'shrink-0 text-muted-foreground')}>
             <Plus />Add app
           </CallButton>
