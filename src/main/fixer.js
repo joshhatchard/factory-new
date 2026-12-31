@@ -13,6 +13,7 @@ const { runFile, run } = require('./shell');
 const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings } = require('./reviewTriage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
+const { PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
@@ -250,6 +251,9 @@ class Fixer extends EventEmitter {
     try {
       const memory = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       for (const mem of Object.values(memory)) {
+        if (mem.reportFailure === undefined && typeof mem.blockedReason === 'string' && mem.blockedReason.startsWith('Factory hit an error: ')) {
+          mem.reportFailure = recordableFailure(mem);
+        }
         for (const stage of mem.timeline || []) {
           if ((stage.local || JOB_WAIT_STAGES.has(stage.stage)) && stage.endedAt == null) {
             stage.endedAt = stage.progressAt;
@@ -391,6 +395,7 @@ class Fixer extends EventEmitter {
 
   async runJob(key, job, run, workStage = 'coding') {
     job.workStage = workStage;
+    if (this.memory[key]?.reportFailure) delete this.memory[key].reportFailure;
     this.finishStage(key, 'queued');
     this.recordStage(key, workStage, job.step, { local: true });
     this.jobControllers.set(job, new AbortController());
@@ -415,6 +420,10 @@ class Fixer extends EventEmitter {
 
   workerAborted() {
     return this.jobControllers.get(this.als.getStore())?.signal.aborted;
+  }
+
+  recordableWorkerFailure(key, err) {
+    return recordableFailure(this.memory[key], err, { engineOperation: this.als.getStore()?.failedEngineOperation });
   }
 
   confirmCancellation(repo, number) {
@@ -928,6 +937,7 @@ class Fixer extends EventEmitter {
     const ciFailure = opts.ciFailure || this.memory[`${app.repo}#${issue.number}`]?.ciFailure || null;
     const key = `${app.repo}#${issue.number}`;
     const ciRepairSha = opts.ciRepairSha;
+    let operation;
     try {
       const settings = this.getConfig().settings;
       // A ticket/app selection is an override. The global default is the router's
@@ -935,9 +945,12 @@ class Fixer extends EventEmitter {
       const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
       const prior = this.ledger.ticket(app.repo, issue.number);
       const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
+      operation = RESOLVE_ENGINE_OPERATION;
       const resolved = await this.resolveEngine(app, issue, routed);
       const { engineId, engine } = resolved;
+      operation = CHECK_TICKET_OPERATION;
       const latest = await this.gh.getIssue(app.repo, issue.number);
+      operation = null;
       if (latest?.state === 'closed' || this.cancellationRequested(key)) return null;
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
@@ -955,6 +968,14 @@ class Fixer extends EventEmitter {
       const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
       if (!ciFailure && labels.stateOf(latest?.labels) === 'approved') this.recordStage(key, 'queued', 'Approved for work');
       return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }), ciFailure ? 'repair' : 'coding');
+    } catch (err) {
+      if (operation && !(err instanceof UserFacing || err instanceof ProviderCooldown)
+        && issue.state !== 'closed' && !this.cancellationRequested(key) && !this.memory[key]?.outcomeRecorded && !this.jobs.has(key)) {
+        const reportFailure = recordableFailure(null, err, { stage: ciFailure ? 'repair' : 'queued', operation });
+        this.remember(app.repo, issue.number, { reportFailure });
+        this.emit('change');
+      }
+      throw err;
     } finally {
       if (ciRepairSha) this.ciRepairAdmissions.delete(key);
     }
@@ -1140,7 +1161,10 @@ class Fixer extends EventEmitter {
         : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Run again** in Factory. If it keeps happening, send this message to Claude.`;
       this.lastError = msg;
       this.note(msg);
-      this.remember(app.repo, issue.number, { claimed: false, blockedReason: msg });
+      this.remember(app.repo, issue.number, {
+        claimed: false, blockedReason: msg,
+        ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
+      });
       try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
       return null;
     }
@@ -1222,6 +1246,13 @@ class Fixer extends EventEmitter {
     try {
       if (engineOpts.engineId !== preferred) this.step(`Using ${engines.find(engineOpts.engineId, settings.customEngines).name} for ${stage}`, this.als.getStore()?.phase, stage === 'review' ? 'review' : stage === 'retry' ? 'repair' : null);
       return await this.invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key });
+    } catch (err) {
+      const job = this.als.getStore();
+      if (job && !(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+        const operation = stage === 'fix' && engineOpts.ciRepair ? 'ci-repair' : stage;
+        job.failedEngineOperation = stage === 'retry' && engineOpts.reviewRepair ? 'review-repair' : operation;
+      }
+      throw err;
     } finally {
       admission.release();
     }
@@ -1341,12 +1372,24 @@ class Fixer extends EventEmitter {
       try { items = await this.gh.listIssues(app.repo, labels.STATES.prOpen, 'all'); } catch { continue; }
       for (const issue of items) {
         if (this.updateHeld()) return;
-        const mem = this.memory[`${app.repo}#${issue.number}`];
+        const key = `${app.repo}#${issue.number}`;
+        const mem = this.memory[key];
         if (!mem || !mem.pr || mem.outcomeRecorded) continue; // only unsettled PRs this factory opened
         try {
           await this.tryMerge(app, issue, mem.pr);
+          if (mem.reportFailure?.operation === PR_POLL_OPERATION && this.memory[key]?.reportFailure === mem.reportFailure) {
+            this.remember(app.repo, issue.number, { reportFailure: null });
+          }
         } catch (err) {
           this.note(`Auto-merge check for #${issue.number} failed: ${err.message}`);
+          if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.memory[key]?.outcomeRecorded
+            && !(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+            const reportFailure = recordableFailure(null, err, { stage: 'review', operation: PR_POLL_OPERATION });
+            const previous = this.memory[key]?.reportFailure;
+            if (previous?.operation !== reportFailure.operation || previous.type !== reportFailure.type) {
+              this.remember(app.repo, issue.number, { reportFailure });
+            }
+          }
         }
       }
     }
@@ -1702,6 +1745,9 @@ class Fixer extends EventEmitter {
       if (result.reviewVerdict === 'clean') this.note(`Review findings on PR #${prNumber} repaired and re-reviewed`);
     } catch (err) {
       if (this.workerAborted()) return;
+      if (!(err instanceof UserFacing || err instanceof ProviderCooldown)) {
+        update({ reportFailure: this.recordableWorkerFailure(key, err) });
+      }
       if (phase === 'review') {
         // The repair is safely pushed. Only the review is retried, once the
         // cooldown, budget or pause that stopped it has cleared.
@@ -1714,7 +1760,10 @@ class Fixer extends EventEmitter {
             update({ reviewRepairRounds: this.memory[key].reviewRepairRounds - 1 });
           }
           update({ reviewRepairStatus: null, blockedReason: 'Review repair paused; it restarts when the engine is available' });
-        } catch (e) { manual(`Factory could not set aside an interrupted review repair: ${e.message}`); }
+        } catch (e) {
+          update({ reportFailure: recordableFailure(this.memory[key], e) });
+          manual(`Factory could not set aside an interrupted review repair: ${e.message}`);
+        }
       } else manual(`Repairing the review findings failed: ${err.message}`);
     }
   }
@@ -1808,7 +1857,10 @@ class Fixer extends EventEmitter {
         return 'waiting';
       }
       const reason = `Factory stopped while reconciling PR #${prNumber}: ${err.message}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
-      this.remember(app.repo, issue.number, { handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null });
+      this.remember(app.repo, issue.number, {
+        handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null,
+        ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
+      });
       await this.setState(app, issue.number, 'needsHelp', reason);
       return 'conflict';
     }

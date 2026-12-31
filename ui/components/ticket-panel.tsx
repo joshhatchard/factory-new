@@ -88,7 +88,7 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
             : !view.waiting && <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
         </section>
 
-        <TicketTimeline memory={memory} workerLive={!!view.liveEngine && !memory?.cancelRequested && !ticket.closed} />
+        <TicketTimeline memory={memory} workerLive={!!view.liveEngine && !memory?.cancelRequested && !ticket.closed} appId={appId} number={view.number} closed={ticket.closed} />
 
         {view.notes && (
           <section className="flex flex-col gap-2" aria-label={view.notesTitle}>

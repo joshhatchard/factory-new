@@ -5,6 +5,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { runFile } = require('../src/main/shell');
 const { Fixer, detectChecks, fixPrompt, parseFixSummary, checksFromWorkflows, needsPlaywright, reviewPrompt, cleanReview, parseReview } = require('../src/main/fixer');
+const { FactoryReports } = require('../src/main/factoryReports');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
@@ -127,6 +128,133 @@ test('detectChecks ignores the npm placeholder test script', () => {
   assert.deepEqual(detectChecks(null), []);
 });
 
+test('a repeat worker failure suggests the first report using a sanitized operation', async () => {
+  let attempts = 0;
+  const { fixer, cfg, issues } = setup({ engine: () => { throw new TypeError(`Private details ${++attempts}`); } });
+  const app = cfg.apps[0];
+  const key = `${app.repo}#7`;
+  const filed = [];
+  const reports = new FactoryReports({
+    version: '0.1.0',
+    gh: {
+      listIssues: async () => filed,
+      createIssue: async (_repo, fields) => {
+        const issue = { number: 34, ...fields };
+        filed.push(issue);
+        return issue;
+      },
+    },
+  });
+  const owner = {};
+  const preview = () => reports.preview(owner, { repo: app.repo, number: 7, memory: fixer.memory[key], workerLive: false });
+
+  await fixer.work(app, issues[7]);
+  assert.deepEqual(fixer.memory[key].reportFailure, { stage: 'coding', type: 'TypeError', operation: 'Implementing the ticket' });
+  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  const draft = await preview();
+  assert.equal(draft.duplicate, null);
+  assert.match(draft.body, /Operation: Implementing the ticket/);
+  assert.doesNotMatch(draft.body, /Private details/);
+  const first = await reports.submit(owner, { ...draft, confirmed: true });
+
+  await fixer.work(app, issues[7]);
+  assert.equal(attempts, 2);
+  assert.deepEqual((await preview()).duplicate, first);
+  assert.equal(filed.length, 1);
+  await fixer.runJob(key, { appId: app.id, step: 'Starting' }, () => assert.equal(fixer.memory[key].reportFailure, undefined));
+});
+
+for (const [seam, operation, ciFailure] of [
+  ['resolveEngine', 'Resolving the coding engine', null],
+  ['getIssue', 'Checking the ticket before work', 'Checks failed'],
+]) {
+  test(`a pre-admission ${seam} failure can be previewed from ticket state and retried`, async () => {
+    const { fixer, cfg, gh, issues } = setup();
+    const app = cfg.apps[0];
+    const issue = issues[7];
+    const key = `${app.repo}#7`;
+    const target = seam === 'resolveEngine' ? fixer : gh;
+    const original = target[seam];
+    const error = new TypeError('Private pre-admission details');
+    target[seam] = async () => { throw error; };
+    const opts = ciFailure ? { ciFailure, ciRepairSha: 'failed-head' } : {};
+    if (ciFailure) {
+      issue.labels = labels.withState(issue.labels, 'prOpen');
+      fixer.remember(app.repo, 7, { ciRetries: 0 });
+    }
+    let publishedFailure;
+    fixer.on('change', () => { publishedFailure = fixer.state().fixer.memory[key]?.reportFailure; });
+
+    await assert.rejects(fixer.launch(app, issue, opts), (err) => err === error);
+    const { memory, jobs } = fixer.state().fixer;
+    const failure = { stage: ciFailure ? 'repair' : 'queued', type: 'TypeError', operation };
+    assert.deepEqual(memory[key]?.reportFailure, failure);
+    assert.deepEqual(publishedFailure, failure);
+    assert.deepEqual(fixer.loadMemory()[key].reportFailure, failure);
+    assert.doesNotMatch(JSON.stringify(memory[key]), /Private pre-admission details/);
+    assert.equal(jobs.length, 0);
+    assert.equal(fixer.inflight.size, 0);
+    assert.equal(fixer.ciRepairAdmissions.size, 0);
+    assert.equal(labels.stateOf(issue.labels), ciFailure ? 'prOpen' : 'approved');
+    assert.equal(memory[key].ciRetries, ciFailure ? 0 : undefined);
+    assert.deepEqual(gh.calls, []);
+    const reports = new FactoryReports({ gh, version: '0.1.0' });
+    const draft = await reports.preview({}, { repo: app.repo, number: 7, memory: memory[key], workerLive: false });
+    assert.ok(draft.body.includes(`Operation: ${operation}`));
+    assert.doesNotMatch(draft.body, /Private pre-admission details/);
+
+    target[seam] = original;
+    const result = {};
+    fixer.workInner = async () => {
+      assert.equal(fixer.memory[key].reportFailure, undefined);
+      return result;
+    };
+    assert.equal(await fixer.launch(app, issue, opts), result);
+    assert.equal(fixer.ciRepairAdmissions.size, 0);
+  });
+}
+
+test('an internal failure stored before bug reports can still be reported after restart', () => {
+  const { fixer } = setup();
+  const key = 'josh/app#7';
+  fixer.memory[key] = { blockedReason: 'Factory hit an error: Private details' };
+  fixer.saveMemory();
+  assert.deepEqual(fixer.loadMemory()[key].reportFailure, { stage: null, type: null });
+});
+
+test('a failing open PR poll is reportable without a worker until polling recovers', async () => {
+  const { fixer, cfg, gh, issues } = setup();
+  const { repo } = cfg.apps[0];
+  const key = `${repo}#7`;
+  issues[7].labels = labels.withState([], 'prOpen');
+  issues[8] = { number: 8, labels: labels.withState([], 'prOpen') };
+  fixer.remember(repo, 7, { pr: 101 });
+  fixer.remember(repo, 8, { pr: 102 });
+  gh.pulls[101] = { state: 'open', mergeable: true, head: { sha: 'failing' } };
+  gh.pulls[102] = { state: 'open', mergeable: true, head: { sha: 'healthy' } };
+  let failing = true;
+  gh.checksState = async (_repo, sha) => {
+    if (failing && sha === 'failing') throw new TypeError('Private details');
+    return 'pending';
+  };
+
+  await fixer.mergeTick();
+  await fixer.mergeTick();
+  const { memory, jobs } = fixer.state().fixer;
+  assert.equal(jobs.length, 0);
+  assert.equal(memory[`${repo}#8`].reportFailure, undefined);
+  assert.deepEqual(fixer.loadMemory()[key].reportFailure, { stage: 'review', type: 'TypeError', operation: 'Checking the open PR' });
+  const reports = new FactoryReports({ gh, version: '0.1.0' });
+  const draft = await reports.preview({}, { repo, number: 7, memory: memory[key], workerLive: false });
+  assert.match(draft.body, /Operation: Checking the open PR/);
+  assert.doesNotMatch(draft.body, /Private details/);
+  assert.deepEqual(gh.calls, []);
+
+  failing = false;
+  await fixer.mergeTick();
+  await assert.rejects(reports.preview({}, { repo, number: 7, memory: fixer.memory[key], workerLive: false }), /no internal error/);
+});
+
 test('fixPrompt tells the engine not to commit and which checks must pass', () => {
   const p = fixPrompt({ issue: { number: 3, title: 'T', body: 'B' }, screenshot: '/s.png', checks: ['npm test'] });
   assert.match(p, /#3/);
@@ -247,6 +375,7 @@ test('a persisted budget block happens before a job takes a capacity slot', asyn
   assert.equal(s.engineRuns.length, 0);
   assert.equal(s.fixer.jobs.size, 0);
   assert.match(s.fixer.memory['josh/app#7'].blockedReason, /budget/i);
+  assert.equal(s.fixer.memory['josh/app#7'].reportFailure, undefined);
 });
 
 test('provider quota requeues after a durable cooldown instead of needs help', async () => {
