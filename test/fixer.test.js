@@ -10,6 +10,15 @@ const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
 
+const queuedIssue = (number, body) => ({ number, title: `Ticket ${number}`, body, labels: [{ name: labels.STATES.approved }] });
+
+function parkPull(s, number, pr, paths) {
+  s.issues[number] = { ...queuedIssue(number, ''), labels: [{ name: labels.STATES.prOpen }] };
+  s.fixer.remember('josh/app', number, { pr, reviewRepairStatus: 'manual', reviewVerdict: 'concerns', changedFiles: ['old-scope.txt'] });
+  s.gh.pulls[pr] = { number: pr, state: 'open', head: { sha: 'parked-head' }, base: { sha: 'base', ref: 'main' }, changed_files: paths.length };
+  s.gh.pullPaths = async (_, snapshot) => snapshot.head.sha === 'parked-head' ? paths : null;
+}
+
 function fakeGh(issues) {
   const calls = [];
   const pulls = {};
@@ -106,11 +115,9 @@ test('nextTickets(2) sorts then reserves same-batch paths, respects open PRs, co
     5: approved(5, 'Touch `src/open-pr.js`'),
     6: approved(6, 'Depends on #4. Touch `src/dependent.js`'),
     7: approved(7, 'Duplicate of #4. Touch `src/duplicate.js`'),
-    8: { number: 8, title: 'Existing PR', body: 'Touch `src/open-pr.js`', labels: [{ name: 'factory' }, { name: 'factory:pr-open' }] },
   });
   s.fixer.remember('josh/app', 1, { cooldownUntil: Date.now() + 60_000 });
-  s.fixer.remember('josh/app', 8, { pr: 99, changedFiles: ['src/open-pr.js'] });
-  s.gh.pulls[99] = { number: 99, state: 'open', head: { sha: 'open' } };
+  parkPull(s, 8, 99, ['src/open-pr.js']);
 
   const chosen = await s.fixer.nextTickets(2);
   assert.deepEqual(chosen.map(({ issue }) => issue.number), [2, 4]);
@@ -126,6 +133,69 @@ test('nextTickets(2) sorts then reserves same-batch paths, respects open PRs, co
   s.issues[4].state_reason = 'completed';
   assert.ok((await s.fixer.nextTickets(4)).some(({ issue }) => issue.number === 6));
   assert.equal(s.fixer.memory['josh/app#6'].blockedReason, null);
+});
+
+test('a scheduler tick runs only disjoint work alongside a manual review hold', async () => {
+  const s = setup({ autoMerge: true, engine: (o) => {
+    assert.match(o.prompt, /Only edit.*README\.md/);
+    fs.writeFileSync(path.join(o.cwd, 'README.md'), 'Documentation');
+    return { ok: true, text: 'done' };
+  } });
+  delete s.issues[7];
+  s.cfg.settings.parallelTickets = 1;
+  s.cfg.settings.requireDiffReview = true;
+  parkPull(s, 33, 42, ['src/app.js', 'LICENSE']);
+  s.gh.pulls[42].mergeable = true;
+  Object.assign(s.issues, {
+    34: queuedIssue(34, 'Depends on #33. Change `docs/setup.md`'),
+    36: queuedIssue(36, 'Update `README.md`'),
+    37: queuedIssue(37, 'Update `LICENSE`'),
+    38: queuedIssue(38, 'Improve onboarding'),
+  });
+  // The fixture engine writes only during implementation.
+  const workEngine = s.fixer.runEngineFn;
+  s.fixer.runEngineFn = (o) => o.mode === 'draft' ? clean() : workEngine(o);
+
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map((o) => o.issue), [36]);
+  assert.equal(labels.stateOf(s.issues[36].labels), 'prOpen');
+  assert.match(s.fixer.memory['josh/app#34'].blockedReason, /Depends on #33/);
+  assert.match(s.fixer.memory['josh/app#37'].blockedReason, /#33.*overlapping/);
+  assert.match(s.fixer.memory['josh/app#38'].blockedReason, /#33.*scope is unknown/);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'merge'));
+});
+
+for (const drift of ['PR head', 'ticket text', 'staged rename', 'symlink']) {
+  test(`scoped work stops before publishing after ${drift} drift`, async () => {
+    const s = setup({ engine: (o) => {
+      if (drift === 'PR head') s.gh.pulls[42].head.sha = 'new-head';
+      if (drift === 'ticket text') s.issues[7].body = 'Change `LICENSE`';
+      if (drift === 'staged rename') sh(o.cwd, 'mv', 'app.js', 'README.md');
+      else if (drift === 'symlink') fs.symlinkSync('app.js', path.join(o.cwd, 'README.md'));
+      else fs.writeFileSync(path.join(o.cwd, 'README.md'), 'Documentation');
+      return { ok: true, text: 'done' };
+    } });
+    parkPull(s, 33, 42, ['app.js']);
+    s.issues[7].body = 'Update `README.md`';
+    await s.fixer.tick();
+    assert.equal(s.engineRuns.length, 1);
+    assert.match(s.fixer.memory['josh/app#7'].blockedReason, /#33.*(?:changed.*file scope|exceeded.*file scope|file scope could not be enforced)/);
+    assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+    assert.equal(sh(s.repos.local, 'ls-remote', 'origin', 'refs/heads/factory/issue-7'), '');
+  });
+}
+
+test('a parked PR changing during scope collection blocks admission', async () => {
+  const s = setup();
+  parkPull(s, 33, 42, ['LICENSE']);
+  s.issues[7].body = 'Update `README.md`';
+  s.gh.pullPaths = async () => {
+    s.gh.pulls[42].head.sha = 'new-head';
+    return ['LICENSE'];
+  };
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 0);
+  assert.match(s.fixer.memory['josh/app#7'].blockedReason, /#33.*#42 changed/);
 });
 
 test('screenshot-only tickets are conservatively serialized', async () => {
@@ -1122,9 +1192,9 @@ test('tickets using different providers run side by side in separate copies of t
       return { ok: true, text: `PR_TITLE: Ticket ${o.issue}\nSUMMARY:\n- done` };
     },
   });
-  s.issues[8] = { number: 8, title: 'Second', body: 'Change `src/second.js`', labels: [{ name: 'factory' }, { name: 'factory:approved' }, { name: 'engine:codex' }] };
+  s.issues[8] = { number: 8, title: 'Second', body: 'Change `t8.txt`', labels: [{ name: 'factory' }, { name: 'factory:approved' }, { name: 'engine:codex' }] };
   s.fixer.installed = async () => ({ claude: true, codex: true });
-  s.issues[7].body = 'Change `src/first.js`';
+  s.issues[7].body = 'Change `t7.txt`';
   s.cfg.settings.parallelTickets = 2;
   await s.fixer.tick();
   assert.equal(peak, 2);
@@ -1574,7 +1644,17 @@ test('the round cap parks a third distinct blocker even after restarting', async
   await s.tick(); await s.tick();
   const restarted = new Fixer({ ...s.fixer, ledger: null });
   await restarted.mergeTick(); await restarted.drain();
-  assert.match(restarted.memory['josh/app#7'].blockedReason, /new blockers.*round limit/i);
+  const held = restarted.memory['josh/app#7'];
+  assert.match(held.blockedReason, /new blockers.*round limit/i);
+  restarted.remember('josh/app', 7, {
+    reviewRepairStatus: null,
+    blockerReview: { ...held.blockerReview, blockers: held.reviewRepairLineage.blockers },
+  });
+  await restarted.mergeTick(); await restarted.drain();
+  assert.match(restarted.memory['josh/app#7'].blockedReason, /round limit.*verified blocker remains unresolved/i);
+  restarted.remember('josh/app', 7, { reviewRepairStatus: null, blockerReview: null });
+  await restarted.mergeTick(); await restarted.drain();
+  assert.match(restarted.memory['josh/app#7'].blockedReason, /round limit.*review still has findings/i);
   assert.deepEqual(s.calls, { fix: 1, repair: 2, review: 3 });
   assert.equal(s.merges().length, 0);
 });
@@ -1711,10 +1791,14 @@ test('queued checks record a wait without spending an attempt and resume automat
 test('overlap clears in the same poll when the blocking PR merges or closes, or its ticket closes', async () => {
   for (const end of ['merged', 'closed', 'ticket closed']) {
     const s = await prWithConcerns({ initial: clean() }, { autoMerge: false });
+    const pr = s.gh.pulls[s.mem().pr];
+    pr.base = { sha: sh(s.cwd, 'rev-parse', 'origin/main'), ref: 'main' };
+    const paths = sh(s.cwd, 'diff', '--name-only', `${pr.base.sha}...${pr.head.sha}`).split('\n');
+    pr.changed_files = paths.length;
+    s.gh.pullPaths = async (_, snapshot) => snapshot.head.sha === pr.head.sha && snapshot.base.sha === pr.base.sha ? paths : null;
     s.issues[8] = { number: 8, state: 'open', title: 'Touch blue', body: 'Edit `blue.txt`', labels: [{ name: labels.STATES.approved }] };
     await s.fixer.tick();
     assert.match(s.fixer.memory['josh/app#8'].blockedReason, /overlapping/);
-    const pr = s.gh.pulls[s.mem().pr];
     if (end === 'merged') pr.merged = true;
     if (end === 'closed') pr.state = 'closed';
     if (end === 'ticket closed') s.issues[7].state = 'closed';

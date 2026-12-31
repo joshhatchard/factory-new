@@ -56,6 +56,8 @@ test('cooldown, dependency and overlap wait in the queue by themselves', () => {
     ['Codex is already handling a Factory call', /Codex is already handling/],
     ['Depends on #4 to be completed', /#4/],
     ['Waiting for overlapping or unknown file scope to finish', /another ticket/i],
+    ['Waiting for #33 because file scopes are overlapping', /#33.*overlapping/i],
+    ['Waiting for #33 because PR #42 changed while verifying its file scope', /#33.*#42 changed/i],
   ];
   for (const [blockedReason, row] of cases) {
     const v = view({}, { memory: { blockedReason, blockedAt: Date.now() } });
@@ -313,7 +315,7 @@ test('the ticket and PR numbers stay distinct and Fix again is the sole primary 
   assert.equal(v.number, 104);
   assert.equal(v.prNumber, 109);
   assert.equal(v.prUrl, 'https://github.com/me/app/pull/109');
-  assert.equal(v.summary, explanation);
+  assert.equal(v.summary, 'The automatic repair round limit was reached. The review still has findings.');
   assert.deepEqual(v.actions.filter((action) => action.primary).map((action) => action.id), ['fix-again']);
   assert.ok(v.actions.some((action) => action.id === 'merge-anyway' && !action.primary));
 });

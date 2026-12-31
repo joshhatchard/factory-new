@@ -14,10 +14,11 @@ const { runEngine } = require('./engineRunner');
 const { cleanReview, parseReview, reviewResult, formatFindings, validBlockers, compareBlockers } = require('./reviewTriage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
 const { PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure } = require('./factoryReports');
-const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
+const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, scopesOverlap, validScopePath, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const NO_TEST_SCRIPT = /no test specified/;
 const MAX_REVIEW_REPAIRS = 2;
+const REVIEW_ROUND_LIMIT = 'The automatic repair round limit was reached.';
 const NODE_TEST_SCRIPT = 'node --test test/*.test.js';
 const REGRESSION_PASS = /^\s*ok \d+ - (Factory regression ([1-9]|1[0-2]): [^#\r\n]{1,100})$/gm;
 const JOB_WAIT_STAGES = new Set(['pr-opening', 'pushing']);
@@ -113,6 +114,16 @@ function failureFingerprint(text) {
 
 function ticketFingerprint(issue) {
   return crypto.createHash('sha1').update(`${issue.title || ''}\n${issue.body || ''}`).digest('hex');
+}
+
+function sameOpenPull(before, after) {
+  return after?.state === 'open' && !after.merged && before.number === after.number
+    && before.head?.sha === after.head?.sha && before.base?.sha === after.base?.sha
+    && before.base?.ref === after.base?.ref && before.changed_files === after.changed_files;
+}
+
+function issueScope(issue) {
+  return pathsFromIssue({ ...issue, body: partDetails(issue.body) ?? issue.body });
 }
 
 class ProviderCooldown extends Error {}
@@ -587,10 +598,14 @@ class Fixer extends EventEmitter {
   // Check the same gates that work() will enforce before a CI failure spends
   // its one repair attempt. A deferred repair must remain eligible when the
   // provider, budget, capacity reserve, or pause later permits real work.
+  otherWorker(app, issue) {
+    return [...this.jobs.values()].find((job) => job.repo === app.repo && job.number !== issue.number);
+  }
+
   async canAdmitCiRepair(app, issue) {
     const settings = this.getConfig().settings;
     const key = `${app.repo}#${issue.number}`;
-    if (this.updateHeld() || settings.fixerPaused || this.jobs.has(key) || this.jobs.size >= this.parallel()) return false;
+    if (this.updateHeld() || settings.fixerPaused || this.jobs.has(key) || this.jobs.size >= this.parallel() || this.otherWorker(app, issue)) return false;
     const prior = this.ledger.ticket(app.repo, issue.number);
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
     const routed = routeTask({ repo: app.repo, issue: { ...issue, size: labels.sizeOf(issue.labels) }, engineId: explicitEngine, settings, attempts: prior.paidAttempts, history: this.ledger });
@@ -605,7 +620,7 @@ class Fixer extends EventEmitter {
         blockedReason: spend.reason || capacity.reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null,
       };
     }
-    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !this.updateHeld() && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel());
+    return !!(resolved.available && resolved.engine && spend.ok && capacity.ok && !this.updateHeld() && !live.fixerPaused && !this.jobs.has(key) && this.jobs.size < this.parallel() && !this.otherWorker(app, issue));
   }
 
   async drain() {
@@ -622,7 +637,7 @@ class Fixer extends EventEmitter {
       const r = await this.exec(args, { cwd, signal, timeoutMs: 10 * 60 * 1000 });
       signal?.throwIfAborted();
       if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-      return r.stdout.trim();
+      return args.includes('-z') ? r.stdout : r.stdout.trim();
     } finally {
       if (push) {
         this.finishStage(`${job.repo}#${job.number}`, 'pushing');
@@ -831,6 +846,43 @@ class Fixer extends EventEmitter {
     return labels.names(issue.labels).includes(labels.FOLLOW_UP) || !!this.memory[`${app.repo}#${issue.number}`]?.followUpTicket;
   }
 
+  async parkedScopes(repo) {
+    const reservations = [];
+    for (const [key, mem] of Object.entries(this.memory)) {
+      if (!key.startsWith(repo + '#') || !mem.pr || mem.outcomeRecorded) continue;
+      const number = Number(key.slice(repo.length + 1));
+      const hold = { repo, number, paths: [], scopeError: `the file scope of PR #${mem.pr} could not be verified` };
+      try {
+        const pr = await this.gh.getPull(repo, mem.pr);
+        if (pr?.number === mem.pr && (pr.state === 'closed' || pr.merged)) continue;
+        if (pr?.number === mem.pr && pr.state === 'open') {
+          if ((await this.gh.getIssue(repo, number))?.state === 'closed') continue;
+          const snapshot = { number: pr.number, head: { sha: pr.head?.sha }, base: { sha: pr.base?.sha, ref: pr.base?.ref }, changed_files: pr.changed_files };
+          const paths = await this.gh.pullPaths(repo, snapshot);
+          if (paths?.length) {
+            const latest = await this.gh.getPull(repo, mem.pr);
+            if (sameOpenPull(snapshot, latest)) Object.assign(hold, { paths, pr: snapshot, scopeError: null });
+            else hold.scopeError = `PR #${mem.pr} changed while verifying its file scope`;
+          }
+        }
+      } catch {
+        // Keep the reservation if GitHub cannot confirm its state or scope.
+      }
+      reservations.push(hold);
+    }
+    return reservations;
+  }
+
+  async verifyParkedScopes(repo, parked) {
+    for (const hold of parked) {
+      let latest;
+      try { latest = await this.gh.getPull(repo, hold.pr.number); } catch {}
+      if (!sameOpenPull(hold.pr, latest)) {
+        throw new UserFacing(`Waiting for #${hold.number} because PR #${hold.pr.number} changed or its file scope could not be verified`);
+      }
+    }
+  }
+
   // The oldest approved tickets across all apps that aren't already running.
   async nextTickets(limit = 1) {
     const settings = this.getConfig().settings;
@@ -853,28 +905,15 @@ class Fixer extends EventEmitter {
       }
     }
     found.sort((a, b) => a.issue.number - b.issue.number);
-    // A selection is made from one sorted snapshot. Each accepted ticket is
-    // immediately reserved, so nextTickets(2) cannot return two changes that
-    // touch the same (or an unknown) scope.
-    const active = [...this.jobs.values()].map((j) => ({ repo: j.repo, number: j.number, paths: j.paths || [] }));
-    for (const [key, mem] of Object.entries(this.memory)) {
-      if (!mem.pr || mem.outcomeRecorded) continue;
-      const repo = key.slice(0, key.lastIndexOf('#'));
-      const number = Number(key.slice(key.lastIndexOf('#') + 1));
-      try {
-        const pr = await this.gh.getPull(repo, mem.pr);
-        if (pr && pr.state === 'open' && !pr.merged) {
-          const ticket = await this.gh.getIssue(repo, number);
-          if (ticket?.state !== 'closed') active.push({ repo, number, paths: Array.isArray(mem.changedFiles) ? mem.changedFiles : [] });
-        }
-      } catch {
-        // We cannot prove an existing PR is closed, so protect its scope.
-        active.push({ repo, number, paths: [] });
-      }
-    }
+    const repos = [...new Set(found.map(({ app }) => app.repo))];
+    const knownPulls = new Map(Object.entries(this.memory).map(([key, mem]) => [key, mem.pr]));
+    const parked = (await Promise.all(repos.map((repo) => this.parkedScopes(repo)))).flat();
+    const active = [...this.jobs.values()];
     const selected = [];
-    const normalQueued = found.some((entry) => !entry.followUp);
-    for (const { app, issue, followUp } of found) {
+    const queue = found.filter(({ app, issue }) => this.memory[`${app.repo}#${issue.number}`]?.ciFailure
+      || !parked.some((hold) => hold.repo === app.repo && hold.number === issue.number));
+    const normalQueued = queue.some((entry) => !entry.followUp);
+    for (const { app, issue, followUp } of queue) {
       if (followUp && normalQueued) {
         this.remember(app.repo, issue.number, { blockedReason: 'Waiting for normal tickets to start first.' });
         continue;
@@ -924,14 +963,21 @@ class Fixer extends EventEmitter {
         this.remember(app.repo, issue.number, { claimed: false, blockedReason: spend.reason || capacity.reason, blockedEngine: resolved.engineId, blockedResetAt: spend.ok ? capacity.resetsAt : null });
         continue;
       }
-      const candidate = { repo: app.repo, number: issue.number, paths: pathsFromIssue(issue) };
-      const reason = this.scheduler.blockedReason(candidate, active);
+      const candidate = { repo: app.repo, number: issue.number, paths: issueScope(issue) };
+      const holds = parked.filter((hold) => hold.repo === app.repo && hold.number !== issue.number);
+      const reason = this.scheduler.blockedReason(candidate, [...holds, ...active]);
       if (reason) { this.remember(app.repo, issue.number, { blockedReason: reason }); continue; }
       if (selected.length >= limit) {
         this.remember(app.repo, issue.number, { blockedReason: 'Waiting for a Factory worker to become available' });
         continue;
       }
-      selected.push({ app, issue });
+      const peers = selected.filter((entry) => entry.app.repo === app.repo);
+      const scope = (paths, ticket) => ({ paths, ticket, parked: holds });
+      // Both workers in a same-repo batch must honor their reservations.
+      for (const peer of peers) peer.scope ||= scope(peer.paths, peer.ticket);
+      const ticket = ticketFingerprint(issue);
+      const bounded = holds.length || peers.length || active.some((job) => job.repo === app.repo);
+      selected.push({ app, issue, scope: bounded ? scope(candidate.paths, ticket) : null, paths: candidate.paths, ticket, knownPulls });
       active.push(candidate);
       this.remember(app.repo, issue.number, { blockedReason: null });
     }
@@ -973,6 +1019,31 @@ class Fixer extends EventEmitter {
       const latest = await this.gh.getIssue(app.repo, issue.number);
       operation = null;
       if (latest?.state === 'closed' || this.cancellationRequested(key)) return null;
+      const scope = opts.scope;
+      if (opts.knownPulls) {
+        if (labels.stateOf(latest?.labels) !== 'approved') return null;
+        if (scope) {
+          try {
+            await this.verifyWorkScope(app, issue, scope, latest);
+          } catch (err) {
+            this.remember(app.repo, issue.number, { blockedReason: err.message });
+            return null;
+          }
+        }
+        const newHold = Object.entries(this.memory).find(([other, mem]) => other !== key && other.startsWith(app.repo + '#')
+          && mem.pr && !mem.outcomeRecorded && opts.knownPulls.get(other) !== mem.pr);
+        if (newHold) {
+          const [other, mem] = newHold;
+          this.remember(app.repo, issue.number, { blockedReason: `Waiting for #${other.slice(app.repo.length + 1)} because the file scope of PR #${mem.pr} has not been verified yet` });
+          return null;
+        }
+        const reason = this.scheduler.blockedReason({ repo: app.repo, number: issue.number, paths: scope?.paths }, [...this.jobs.values()]);
+        if (reason) {
+          this.remember(app.repo, issue.number, { blockedReason: reason });
+          return null;
+        }
+      }
+      if (ciFailure && this.otherWorker(app, issue)) return null;
       // resolveEngine can await an installation probe. Recheck every live
       // admission gate immediately before creating a job.
       const live = this.getConfig().settings;
@@ -986,7 +1057,7 @@ class Fixer extends EventEmitter {
         if (this.ciRepairAdmissions.has(key)) return null;
         this.ciRepairAdmissions.add(key);
       }
-      const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
+      const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: engine?.name || engineId, step: 'Starting', slot: this.freeSlot(app), paths: scope?.paths, effort: routed.effort };
       if (!ciFailure && labels.stateOf(latest?.labels) === 'approved') this.recordStage(key, 'queued', 'Approved for work');
       return await this.runJob(key, job, () => this.workInner(app, issue, opts, { ciFailure, settings: live, engineId, engine, routed, job, key }), ciFailure ? 'repair' : 'coding');
     } catch (err) {
@@ -1002,8 +1073,59 @@ class Fixer extends EventEmitter {
     }
   }
 
+  async checkWorkScope(dir, branch, head, base, scope) {
+    if (!scope) return;
+    const stop = (reason, hold = scope.parked[0]) => new UserFacing(hold
+      ? `While #${hold.number} holds PR #${hold.pr.number}, Factory stopped this ticket because ${reason}. Inspect the saved work.`
+      : `Factory stopped this ticket because ${reason}. Inspect the saved work.`);
+    let changed;
+    try {
+      if (await this.git(['rev-parse', 'HEAD'], dir) !== head || await this.git(['symbolic-ref', '--short', 'HEAD'], dir) !== branch) {
+        throw new Error('branch changed');
+      }
+      for (const file of scope.paths) {
+        const parts = file.split('/');
+        let target = dir;
+        for (const [index, part] of parts.entries()) {
+          target = path.join(target, part);
+          const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+          if (!stat) break; // A scoped file or its parent can be new.
+          if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory() || fs.existsSync(path.join(target, '.git'))) {
+            throw new Error('file scope contains a non-file or crosses a repository boundary');
+          }
+        }
+      }
+      const diff = ['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'];
+      const lists = await Promise.all([
+        this.git([...diff, base, head, '--'], dir),
+        this.git([...diff, '--cached', head, '--'], dir),
+        this.git([...diff, '--'], dir),
+        this.git(['ls-files', '-z', '--others', '--exclude-standard'], dir),
+      ]);
+      changed = lists.flatMap((list) => list.split('\0').filter(Boolean));
+    } catch {
+      throw stop('its file scope could not be enforced');
+    }
+    const outside = changed.filter((file) => !scope.paths.includes(file));
+    if (outside.length) {
+      throw stop('changes exceeded its validated file scope', scope.parked.find((hold) => scopesOverlap(outside, hold.paths)));
+    }
+  }
+
+  async verifyWorkScope(app, issue, scope, observed) {
+    if (!scope) return;
+    const latest = observed || await this.openIssue(app.repo, issue.number);
+    if (!latest || ticketFingerprint(latest) !== scope.ticket) {
+      const hold = scope.parked[0];
+      const prefix = hold ? `Waiting for #${hold.number} because this ticket changed` : 'The ticket changed';
+      throw new UserFacing(`${prefix} after Factory verified its file scope. Inspect the saved work.`);
+    }
+    await this.verifyParkedScopes(app.repo, scope.parked);
+  }
+
   async workInner(app, issue, opts, { ciFailure, settings, engineId, engine, routed, job, key }) {
     const branch = branchFor(issue.number);
+    const { scope } = opts;
     try {
       this.remember(app.repo, issue.number, { claimed: true, branch, blockedReason: null, ...(ciFailure ? {} : { reviewRepairStatus: null }), taskClass: taskClass({ ...issue, size: labels.sizeOf(issue.labels) }), engine: engineId });
 
@@ -1024,8 +1146,13 @@ class Fixer extends EventEmitter {
       this.step('Preparing a clean copy of the repo');
       const checkpointCandidate = !ciFailure && !!this.memory[key]?.checkpointHead && !this.memory[key]?.pr;
       const dir = await this.prepareWorkspace(app, branch, { fromBranch: (ciFailure || checkpointCandidate) ? branch : null, slot: job.slot });
+      const scopeHead = scope ? await this.git(['rev-parse', 'HEAD'], dir) : null;
+      const scopeBase = scope ? await this.git(['merge-base', `origin/${app.branch || 'main'}`, scopeHead], dir) : null;
+      const checkScope = (head = scopeHead) => this.checkWorkScope(dir, branch, head, scopeBase, scope);
+      await checkScope();
+      await this.verifyWorkScope(app, issue, scope);
       if (checkpointCandidate) {
-        const resumed = await this.resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key });
+        const resumed = await this.resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key, scope, checkScope });
         if (resumed) return resumed;
       }
       await this.installIfNeeded(dir);
@@ -1045,6 +1172,11 @@ class Fixer extends EventEmitter {
       // A GitHub-check repair is a single corrective turn on an existing PR,
       // never a continuation of (or a new request for) implementation plan.
       const plan = ciFailure ? null : await this.planFor(app, issue, { dir, base, baseSha, settings, engineId });
+      await checkScope();
+      if (scope && plan?.tasks.some((task) => task.paths.some((file) => !validScopePath(file) || !scope.paths.includes(file)))) {
+        const hold = scope.parked[0];
+        throw new UserFacing(`Factory's plan exceeded the validated file scope${hold ? ` while #${hold.number} holds PR #${hold.pr.number}` : ''}.`);
+      }
       const size = labels.sizeOf(issue.labels);
       // Explicit ticket/app engine choices are preserved; routing only selects
       // a model/effort for the chosen compatible CLI.
@@ -1080,10 +1212,13 @@ class Fixer extends EventEmitter {
       const combined = remainingTasks.length > 1 && (remainingBudget < remainingTasks.length * 5000 || remainingAttempts < remainingTasks.length + requiredReviewCalls);
       const runs = combined ? [[{ id: 'combined', paths: remainingTasks.flatMap((t) => t.paths), acceptance: remainingTasks.flatMap((t) => t.acceptance) }]] : remainingTasks.map((task) => [task]);
       let res; let summary = ''; let activePrompt = basePrompt || fixPrompt({ issue, screenshot: shotRef, checks, brief });
+      await this.verifyWorkScope(app, issue, scope);
       for (const [planTask] of runs) {
         const prompt = basePrompt || fixPrompt({ issue, screenshot: shotRef, checks, brief, planTask });
         activePrompt = prompt;
         res = await this.runTrackedEngine(app, issue, { ...engineOpts, isolatedSession: !!planTask, workerId: planTask?.id || null }, prompt, 'fix');
+        await checkScope();
+        await this.verifyWorkScope(app, issue, scope);
         if (!res.ok) throw new UserFacing(`${engine.name} stopped with an error:\n\n\`\`\`\n${safeEngineTail(res.stderr || res.text || res.error, 30)}\n\`\`\``);
         summary = res.text || summary;
         if (planTask && !combined) this.remember(app.repo, issue.number, { planProgress: { baseSha, issueKey: plan.issueKey, nextTask: tasks.indexOf(planTask) + 1, taskId: planTask.id } });
@@ -1098,10 +1233,14 @@ class Fixer extends EventEmitter {
         this.step('Running local checks', 'local-checks');
         await this.prepareChecks(checks, dir);
         checkResult = await this.runChecks(checks, dir);
+        await checkScope();
         if (!checkResult.ok) {
+          await this.verifyWorkScope(app, issue, scope);
           this.step(`Local checks failed, asking ${engine.name} to fix them`, 'local-checks', 'repair');
           this.remember(app.repo, issue.number, { pendingLocalRetry: { ticket: ticketFingerprint(issue), baseSha } });
           res = await this.runTrackedEngine(app, issue, { ...engineOpts, repairOf: 'local-check-failure' }, `${activePrompt}\n\nYour attempt is in the working tree, but \`${checkResult.command}\` failed:\n\n${checkResult.output}\n\nFix the failure.`, 'retry');
+          await checkScope();
+          await this.verifyWorkScope(app, issue, scope);
           if (res.ok) summary = res.text;
           this.step('Running local checks again', 'local-checks');
           await this.prepareChecks(checks, dir);
@@ -1109,21 +1248,30 @@ class Fixer extends EventEmitter {
         }
       }
 
+      await checkScope();
+      await this.verifyWorkScope(app, issue, scope);
       this.remember(app.repo, issue.number, { pendingLocalRetry: null });
       this.step('Committing changes', null, ciFailure ? 'repair' : 'publishing');
       await this.git(['add', '-A'], dir);
       const subject = ciFailure ? `Fix failing checks for #${issue.number}` : `Fix #${issue.number}: ${issue.title}`;
       await this.git(['commit', '--quiet', '-m', `${subject}\n\nMade by ${engine.name} via Factory.`], dir);
       const pushedHead = await this.git(['rev-parse', 'HEAD'], dir);
+      await checkScope(pushedHead);
       const mergeBase = await this.git(['merge-base', `origin/${app.branch || 'main'}`, 'HEAD'], dir);
       // Includes staged, untracked (now committed), and renamed files -- never
       // rely on the pre-stage working-tree diff for a safety decision.
       const changedFiles = (await this.git(['diff', '--name-only', `${mergeBase}..HEAD`], dir)).split('\n').filter(Boolean);
       const review = reviewInput(await this.git(['diff', '--no-ext-diff', '--unified=3', `${mergeBase}..HEAD`], dir));
-      this.remember(app.repo, issue.number, { changedFiles, checkpointHead: pushedHead, checkpointTicket: ticketFingerprint(issue), reviewedSha: null, reviewVerdict: null, reviewMinors: [], reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
+      const rememberCheckpoint = () => this.remember(app.repo, issue.number, { changedFiles, checkpointHead: pushedHead, checkpointTicket: ticketFingerprint(issue), reviewedSha: null, reviewVerdict: null, reviewMinors: [], reviewIncomplete: !review.complete, reviewHighRisk: review.highRisk });
       // Do not overwrite a newer remote branch. A non-fast-forward is kept
       // locally for reconciliation instead of force-pushing stale work.
-      await this.git(['push', '--quiet', '-u', 'origin', branch], dir);
+      const push = async () => {
+        await checkScope(pushedHead);
+        await this.verifyWorkScope(app, issue, scope);
+        rememberCheckpoint();
+        await this.git(['push', '--quiet', '-u', 'origin', scope ? `${pushedHead}:refs/heads/${branch}` : branch], dir);
+      };
+      if (!scope || !checkResult.ok) await push();
 
       if (!checkResult.ok) {
         throw new UserFacing(
@@ -1134,15 +1282,25 @@ class Fixer extends EventEmitter {
       // A review uses the engine's read-only draft mode and is only paid for
       // when settings enable the merge gate and the diff is meaningful.
       const gate = reviewGate({ changedFiles, head: pushedHead, reviewedHead: null, incomplete: !review.complete });
+      let scopedReview;
       if (settings.requireDiffReview && gate.required && review.complete && engine.canDraft) {
         this.step(`${engine.name} is reviewing the diff`, null, 'review');
         try {
           const reviewed = await this.runTrackedEngine(app, issue, { ...engineOpts, mode: 'draft', model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', pushedHead);
-          this.remember(app.repo, issue.number, reviewResult(reviewed, pushedHead, { branch, ticket: ticketFingerprint(issue), changedFiles }));
+          const result = reviewResult(reviewed, pushedHead, { branch, ticket: ticketFingerprint(issue), changedFiles });
+          if (scope) scopedReview = result;
+          else this.remember(app.repo, issue.number, result);
         } catch (err) {
+          // Keep the verified implementation available to the existing
+          // checkpoint resume path when the reviewer runs out of capacity.
+          if (scope && !ciFailure && err instanceof ProviderCooldown) await push();
           if (!ciFailure || !(err instanceof ProviderCooldown)) throw err;
           this.remember(app.repo, issue.number, { reviewRepairStatus: 'review-pending', blockedReason: err.message });
         }
+      }
+      if (scope) {
+        await push();
+        if (scopedReview) this.remember(app.repo, issue.number, scopedReview);
       }
 
       if (ciFailure) {
@@ -1156,7 +1314,7 @@ class Fixer extends EventEmitter {
       }
 
       this.step('Opening a pull request', null, 'pr-opening');
-      const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary, checks });
+      const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary, checks, scope });
       this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
       await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
       this.note(`PR #${pr.number} opened for #${issue.number}`);
@@ -1194,7 +1352,7 @@ class Fixer extends EventEmitter {
   // A pushed checkpoint can only be resumed when it is still exactly the
   // isolated branch Factory verified. Any uncertainty leaves it for a human
   // instead of asking an engine to recreate or overwrite the implementation.
-  async resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key }) {
+  async resumeCheckpoint(app, issue, { branch, dir, engine, engineId, settings, key, scope, checkScope }) {
     const memory = this.memory[key] || {};
     const session = memory.workerSession;
     const unchangedTicket = memory.checkpointTicket === ticketFingerprint(issue)
@@ -1229,8 +1387,9 @@ class Fixer extends EventEmitter {
       const reviewed = await this.runTrackedEngine(app, issue, { engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines, workDir: path.join(this.dataDir, 'runs'), model: null, sessionId: null }, reviewPrompt({ issue, changedFiles, diff: review.diff }), 'review', localHead);
       this.remember(app.repo, issue.number, reviewResult(reviewed, localHead, { branch, ticket: ticketFingerprint(issue), changedFiles }));
     }
+    await checkScope();
     this.step('Opening a pull request', null, 'pr-opening');
-    const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks });
+    const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks, scope });
     this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
     await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
     this.note(`PR #${pr.number} opened for #${issue.number}`);
@@ -1314,7 +1473,9 @@ class Fixer extends EventEmitter {
     });
     const signal = this.workerSignal();
     const job = this.als.getStore();
-    const res = await this.runEngineFn({ ...engineOpts, prompt: followup, sessionId, signal, onActivity: () => this.workerActivity(job) });
+    const scopeRule = implementationTurn && job?.paths?.length
+      ? `\n\nOnly edit the following repository paths (${job.paths.join(', ')}). Stop if another path is needed.` : '';
+    const res = await this.runEngineFn({ ...engineOpts, prompt: followup + scopeRule, sessionId, signal, onActivity: () => this.workerActivity(job) });
     signal?.throwIfAborted();
     this.workerActivity(job);
     this.providerUsage.observe(engineOpts.engineId, res.quotaWindows);
@@ -1362,10 +1523,11 @@ class Fixer extends EventEmitter {
     return true;
   }
 
-  async openPull(app, issue, branch, { engine, summary, checks }) {
+  async openPull(app, issue, branch, { engine, summary, checks, scope }) {
     const owner = app.repo.split('/')[0];
     const existing = await this.gh.api(`repos/${app.repo}/pulls?state=open&head=${owner}:${encodeURIComponent(branch)}`);
-    await this.openIssue(app.repo, issue.number);
+    const latest = await this.openIssue(app.repo, issue.number);
+    await this.verifyWorkScope(app, issue, scope, latest);
     this.workerSignal();
     if (existing && existing.length) return existing[0];
     const parsed = parseFixSummary(summary);
@@ -1656,7 +1818,7 @@ class Fixer extends EventEmitter {
     if (!reviewOnly && (mem.reviewRepairStatus || mem.reviewVerdict !== 'concerns' || !String(mem.reviewOutcome || '').trim())) return false;
     const busy = () => {
       const live = this.getConfig().settings;
-      return issue.state === 'closed' || this.cancellationRequested(key) || this.updateHeld() || live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel();
+      return issue.state === 'closed' || this.cancellationRequested(key) || this.updateHeld() || live.fixerPaused || (!live.requireDiffReview && !requested) || this.jobs.has(key) || this.jobs.size >= this.parallel() || this.otherWorker(app, issue);
     };
     if (busy()) return false;
     const manual = (blockedReason) => {
@@ -1676,18 +1838,23 @@ class Fixer extends EventEmitter {
       && validBlockers(receipt.blockers);
     let newBlockers = false;
     if (!reviewOnly && !requested) {
-      if (!currentReview) return manual('Factory could not verify blocker identities for this reviewed commit. Check the PR findings.');
+      let comparison = 'unknown';
       if (mem.reviewRepairRounds) {
         const prior = mem.reviewRepairLineage;
-        const sameLineage = prior?.head === receipt.head && prior.fromHead && prior.fromHead !== prior.head
+        const sameLineage = currentReview && prior?.head === receipt.head && prior.fromHead && prior.fromHead !== prior.head
           && prior.branch === branch && prior.ticket === ticket && prior.pr === pr.number;
-        const comparison = sameLineage ? compareBlockers(prior.blockers, receipt.blockers) : 'unknown';
+        if (sameLineage) comparison = compareBlockers(prior.blockers, receipt.blockers);
+      }
+      if ((mem.reviewRepairRounds || 0) >= MAX_REVIEW_REPAIRS) {
+        if (comparison === 'new') return manual(`The fresh review found new blockers. ${REVIEW_ROUND_LIMIT}`);
+        if (comparison === 'repeated') return manual(`${REVIEW_ROUND_LIMIT} A verified blocker remains unresolved.`);
+        return manual(`${REVIEW_ROUND_LIMIT} The review still has findings.`);
+      }
+      if (!currentReview) return manual('Factory could not verify blocker identities for this reviewed commit. Check the PR findings.');
+      if (mem.reviewRepairRounds) {
         if (comparison === 'repeated') return manual('The fresh review found the same blocker. Try a targeted repair.');
         if (comparison === 'unknown') return manual('Factory could not tell whether the blockers are new. Check the PR findings.');
         newBlockers = true;
-      }
-      if ((mem.reviewRepairRounds || 0) >= MAX_REVIEW_REPAIRS) {
-        return manual('The fresh review found new blockers. The automatic repair round limit is reached.');
       }
     }
     const explicitEngine = labels.engineOf(issue.labels) || app.engine || 'auto';
@@ -1723,7 +1890,7 @@ class Fixer extends EventEmitter {
       reviewRepairLineage: currentReview
         ? { fromHead: receipt.head, head: null, branch, ticket, pr: pr.number, blockers: receipt.blockers } : null,
     });
-    const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: resolved.engine.name || resolved.engineId, step: 'Starting', slot: this.freeSlot(app), paths: pathsFromIssue(issue), effort: routed.effort };
+    const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: resolved.engine.name || resolved.engineId, step: 'Starting', slot: this.freeSlot(app), effort: routed.effort };
     const run = this.runJob(key, job, () => this.runReviewRepair(app, issue, { prNumber: pr.number, sha, branch, resolved, routed, reviewOnly, requested, previousLineage: mem.reviewRepairLineage, job }), reviewOnly ? 'review' : 'repair')
       .finally(() => this.inflight.delete(run));
     this.inflight.add(run);
@@ -1831,6 +1998,9 @@ class Fixer extends EventEmitter {
         return manual('The fresh review did not complete; review the PR manually');
       }
       const result = reviewResult(reviewed, head, { branch, ticket: ticketFingerprint(issue), changedFiles });
+      if (result.reviewVerdict === 'concerns' && result.reviewRepairStatus === 'manual' && this.memory[key].reviewRepairRounds >= MAX_REVIEW_REPAIRS) {
+        result.blockedReason = `${REVIEW_ROUND_LIMIT} The review still has findings.`;
+      }
       update(result);
       if (result.reviewVerdict === 'clean') this.note(`Review findings on PR #${prNumber} repaired and re-reviewed`);
     } catch (err) {
@@ -1870,8 +2040,8 @@ class Fixer extends EventEmitter {
   // merge remains in that clone for a person to repair.
   async reconcileConflict(app, issue, prNumber, sha) {
     const key = `${app.repo}#${issue.number}`;
-    if (this.cancellationRequested(key) || this.jobs.has(key)) return 'waiting';
-    const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: this.engineFor(app, issue), step: 'Reconciling the PR branch', slot: this.freeSlot(app), paths: pathsFromIssue(issue) };
+    if (this.cancellationRequested(key) || this.jobs.has(key) || this.jobs.size >= this.parallel() || this.otherWorker(app, issue)) return 'waiting';
+    const job = { appId: app.id, repo: app.repo, number: issue.number, title: issue.title, engine: this.engineFor(app, issue), step: 'Reconciling the PR branch', slot: this.freeSlot(app) };
     return this.runJob(key, job, () => this.reconcileConflictInner(app, issue, prNumber, sha, key), 'repair');
   }
 
@@ -2012,9 +2182,9 @@ class Fixer extends EventEmitter {
       if (!this.updateHeld() && !this.getConfig().settings.fixerPaused) {
         const cooled = (candidate) => (this.memory[`${candidate.app.repo}#${candidate.issue.number}`]?.cooldownUntil || 0) <= Date.now();
         const free = this.parallel() - this.jobs.size;
-        for (const { app, issue } of (await this.nextTickets(Math.max(0, free))).filter(cooled)) {
+        for (const { app, issue, scope, knownPulls } of (await this.nextTickets(Math.max(0, free))).filter(cooled)) {
           if (this.updateHeld()) break;
-          started.push(this.launch(app, issue));
+          started.push(this.launch(app, issue, { scope, knownPulls }));
         }
       }
     } finally {

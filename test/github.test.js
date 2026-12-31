@@ -26,6 +26,20 @@ test('listIssues drops pull requests', async () => {
   assert.deepEqual((await gh.listIssues('o/r')).map((i) => i.number), [1]);
 });
 
+test('pullPaths requires a complete immutable comparison and includes both rename paths', async () => {
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const pr = { changed_files: 2, base: { sha: base }, head: { sha: head } };
+  const files = [{ status: 'renamed', filename: 'docs/LICENSE', previous_filename: 'LICENSE' }, { status: 'modified', filename: 'src/app.js' }];
+  const { gh, seen } = ghWith(() => JSON.stringify({ files }));
+  assert.deepEqual(await gh.pullPaths('o/r', pr), ['docs/LICENSE', 'LICENSE', 'src/app.js']);
+  assert.equal(seen[0].args[5], `repos/o/r/compare/${base}...${head}?per_page=1&page=1`);
+  assert.equal(await gh.pullPaths('o/r', { ...pr, changed_files: 3 }), null);
+  assert.equal(await gh.pullPaths('o/r', { ...pr, changed_files: 301 }), null);
+  delete files[0].previous_filename;
+  assert.equal(await gh.pullPaths('o/r', pr), null);
+});
+
 test('ensureLabels ignores labels that already exist', async () => {
   const { gh } = ghWith(() => ({ code: 1, stdout: '', stderr: 'gh: Validation Failed (HTTP 422)' }));
   await gh.ensureLabels('o/r', [{ name: 'factory', color: 'fff' }]);
