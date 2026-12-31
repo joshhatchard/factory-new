@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { SavedField } from '@/components/saved-field';
 import { SettingRow } from '@/components/setting-row';
 import { SettingSwitch } from '@/components/settings/setting-switch';
+import { updateStatusText } from '@/lib/app-switcher';
 import { factory } from '@/lib/factory';
 import { wholeNumber } from '@/lib/parse';
 import type { FactoryState } from '@/lib/types';
@@ -29,7 +30,7 @@ export function General({ state }: { state: FactoryState }) {
         ? state.updater.mode === 'release' ? `Version ${state.updater.revision}` : `Revision ${state.updater.revision.slice(0, 12)}`
         : undefined}>
         <span role="status" className={state.updater.error ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
-          {state.updater.wait ? `${state.updater.wait.headline} ${state.updater.wait.detail}` : state.updater.message}
+          {updateStatusText(state.updater)}
         </span>
       </SettingRow>}
       <SettingRow title="GitHub" description={login === null ? 'Run gh auth login in Terminal, then reopen Settings.' : 'Used through the GitHub CLI.'}>

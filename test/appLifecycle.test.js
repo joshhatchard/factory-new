@@ -1,0 +1,107 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { runInNewContext } = require('node:vm');
+const config = require('../src/main/config');
+const { AppManager } = require('../src/main/appManager');
+const { product } = require('../src/product');
+
+async function launch(selectedAppId) {
+  const cfg = config.normalize({ selectedAppId, apps: [
+    { id: 'factory', path: '/factory', name: 'Factory', repo: product.selfRepo.toUpperCase() },
+    { id: 'checkout', path: '/checkout', name: 'Factory checkout', repo: product.selfRepo },
+    { id: 'variant', path: '/variant', name: 'Variant', repo: 'example/variant' },
+  ] });
+  const calls = [];
+  const handlers = new Map();
+  let ready;
+  let tray;
+  let manager;
+  const electron = {
+    app: Object.assign(new EventEmitter(), {
+      setName() {}, setPath() {}, getPath: () => '/data', focus() {}, requestSingleInstanceLock: () => true,
+      whenReady: () => ({ then: (start) => { ready = start; } }),
+    }),
+    BrowserWindow: class extends EventEmitter {
+      webContents = { send() {} };
+      isDestroyed() { return false; }
+      loadFile() { return Promise.resolve(); }
+      show() { calls.push(['open']); }
+      focus() {}
+    },
+    Tray: class {
+      setTitle() {}
+      setToolTip() {}
+      setContextMenu(items) { tray = items; }
+    },
+    Menu: { setApplicationMenu() {}, buildFromTemplate: (items) => items },
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    nativeImage: { createEmpty: () => ({ isEmpty: () => true }), createFromPath: () => ({ isEmpty: () => true }) },
+  };
+  class TestManager extends AppManager {
+    constructor(options) {
+      super({ ...options, makeRunner: (app) => Object.assign(new EventEmitter(), {
+        status: 'stopped',
+        start() { calls.push(['start', app.id]); this.status = 'running'; this.emit('status'); },
+        stop() { calls.push(['stop', app.id]); this.status = 'stopped'; this.emit('status'); },
+        restart() { calls.push(['restart', app.id]); },
+      }), checkForUpdate: async (dir) => { calls.push(['check', dir]); return { status: 'up-to-date' }; } });
+      manager = this;
+    }
+    startWatching() {}
+  }
+  const filename = require.resolve('../src/main/main');
+  const requireFromMain = createRequire(filename);
+  const overrides = {
+    electron, './config': { ...config, load: () => cfg, save() {} }, './appManager': { AppManager: TestManager },
+    './log': { setup() {} }, './singleton': { clearStaleLock() {} }, './shell': { loadShellPath: async () => {} },
+    './feedback': { setup: () => ({}) }, './fixerExt': { setup: () => ({}) }, './updater': { setup: () => ({}) },
+  };
+  runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    require: (id) => overrides[id] || requireFromMain(id), module: {}, __dirname: path.dirname(filename), process,
+  }, { filename });
+  await ready();
+  return { calls, manager, invoke: (channel, ...args) => handlers.get(channel)(null, ...args), tray: () => tray };
+}
+
+test('launching with Factory selected leaves both checkouts without runners', async () => {
+  const { calls, manager, invoke } = await launch('factory');
+  assert.deepEqual(calls, []);
+  assert.equal(manager.runners.size, 0);
+  assert.equal(invoke('state').selectedAppId, 'factory');
+  assert.equal(invoke('state').apps.find((app) => app.id === 'factory').status, 'running');
+  await invoke('settings:set', 'fixerPaused', true);
+  assert.equal(invoke('state').settings.fixerPaused, true);
+  assert.equal(invoke('state').apps.find((app) => app.id === 'factory').status, 'running');
+  assert.equal(manager.runners.size, 0);
+});
+
+test('selecting or opening a Factory checkout keeps process controls inert', async () => {
+  const { calls, manager, invoke, tray } = await launch('variant');
+  await invoke('app:select', 'checkout');
+  assert.equal(invoke('state').selectedAppId, 'checkout');
+  assert.equal(invoke('state').apps.find((app) => app.id === 'checkout').repo, product.selfRepo);
+  const item = tray().find(({ label }) => label.startsWith('Factory checkout'));
+  assert.match(item.label, /running$/);
+  assert.equal(item.submenu, undefined);
+  item.click();
+  for (const action of ['start', 'stop', 'restart', 'check']) await invoke(`app:${action}`, 'checkout');
+  await manager.checkAll();
+  assert.equal(manager.runners.has('checkout'), false);
+  assert.deepEqual(calls, [['start', 'variant'], ['open'], ['check', '/variant']]);
+});
+
+test('managed apps still start on launch and through tray controls', async () => {
+  const { calls, invoke, tray } = await launch('variant');
+  const control = (label) => tray().find((item) => item.label.startsWith('Variant')).submenu.find((item) => item.label === label);
+  assert.equal(invoke('state').apps.find((app) => app.id === 'variant').status, 'running');
+  assert.equal(control('Restart').enabled, true);
+  await control('Restart').click();
+  await control('Stop').click();
+  assert.equal(control('Restart').enabled, false);
+  await control('Start').click();
+  assert.deepEqual(calls, [['start', 'variant'], ['restart', 'variant'], ['stop', 'variant'], ['start', 'variant']]);
+});

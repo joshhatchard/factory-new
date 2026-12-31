@@ -3,6 +3,7 @@ const { EventEmitter } = require('node:events');
 const { AppRunner } = require('./runner');
 const git = require('./git');
 const { run } = require('./shell');
+const { product } = require('../product');
 
 class AppManager extends EventEmitter {
   constructor({
@@ -30,7 +31,7 @@ class AppManager extends EventEmitter {
 
   runner(id) {
     const app = this.app(id);
-    if (!app) return null;
+    if (!app || product.isSelfRepo(app.repo)) return null;
     let r = this.runners.get(id);
     if (!r) {
       r = this.makeRunner(app);
@@ -62,10 +63,11 @@ class AppManager extends EventEmitter {
 
   // Check one app against GitHub; pull, install and restart when main moved.
   async check(id) {
-    const app = this.app(id);
-    if (!this.canCheck() || !app || this.busy.has(id)) return null;
-    this.busy.add(id);
+    if (!this.canCheck() || this.busy.has(id)) return null;
     const r = this.runner(id);
+    if (!r) return null;
+    const app = r.app;
+    this.busy.add(id);
     try {
       const prevLogged = this.checks[id]?.lastLogged;
       const result = await this.checkForUpdate(app.path, app.branch);

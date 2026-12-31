@@ -4,9 +4,9 @@ const { readProduct, updateMode, UPDATE_DISTRIBUTION, INTERNAL_CHANNEL } = requi
 
 const official = readProduct({ appId: 'com.joshhatchard.factory', selfRepo: 'joshhatchard/factory-new' });
 
-let groupApps;
+let groupApps, ticketWorkStatus, updateStatusText;
 before(async () => {
-  ({ groupApps } = await import('../ui/lib/app-switcher.ts'));
+  ({ groupApps, ticketWorkStatus, updateStatusText } = await import('../ui/lib/app-switcher.ts'));
 });
 
 const variant = { id: 'variant', name: 'Variant', repo: 'joshhatchard/variant' };
@@ -43,6 +43,25 @@ test('all Factory checkouts remain available to the sidebar selector', () => {
   const apps = [other, primary, unrelatedApp, alternate, localApp];
 
   assert.deepEqual(groupApps(apps), { factoryApps: [primary, alternate], otherApps: [other, unrelatedApp, localApp] });
+});
+
+test('Factory ticket work follows the scheduler even when working on another repo', () => {
+  const settings = { fixerPaused: false };
+  const fixer = { jobs: [] };
+  assert.equal(ticketWorkStatus({ settings, fixer }), 'Idle');
+  fixer.jobs.push({ appId: variant.id });
+  assert.equal(ticketWorkStatus({ settings, fixer }), 'Active');
+  settings.fixerPaused = true;
+  assert.equal(ticketWorkStatus({ settings, fixer }), 'Paused');
+});
+
+test('Factory update status shows the real wait and next action', () => {
+  const { updateWait } = require('../src/main/updater');
+  const message = 'Update available.';
+  const wait = updateWait('available', [variant.name], true);
+  assert.match(updateStatusText({ message, wait }), /waiting for Variant to stop.*continues automatically/);
+  assert.match(updateStatusText({ message, wait: updateWait('available', [], true) }), /checks again automatically/);
+  assert.equal(updateStatusText({ message, wait: null }), message);
 });
 
 test('a fork recognizes its own checkouts without enabling signed updates', () => {

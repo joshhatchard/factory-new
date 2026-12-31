@@ -8,7 +8,7 @@ import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
-import { groupApps } from '@/lib/app-switcher';
+import { groupApps, ticketWorkStatus } from '@/lib/app-switcher';
 import { useCall } from '@/lib/calls';
 import { factory, usePrettyShortcut } from '@/lib/factory';
 import { clockTime, needsYouCount } from '@/lib/ticket-view';
@@ -61,12 +61,15 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         size="sm"
         aria-current={app.id === appId || undefined}
         title={app.repo || 'No GitHub repo'}
-        className={cn(ITEM, 'shrink-0', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground', className)}
+        className={cn(ITEM, 'shrink-0', app.isFactory && 'h-auto py-1.5', app.id === appId && 'bg-sidebar-accent text-sidebar-accent-foreground', className)}
         onClick={() => onSelectApp(app.id)}
       >
         <span className={cn('size-2 shrink-0 rounded-full', DOT[app.status])} />
-        <span className="sr-only">{app.status}</span>
-        <span className="min-w-0 flex-1 truncate text-left">{app.name}</span>
+        {!app.isFactory && <span className="sr-only">{app.status}</span>}
+        <span className="min-w-0 flex-1 text-left">
+          <span className="block truncate">{app.name}</span>
+          {app.isFactory && <span className="block text-xs text-muted-foreground">Running · Tickets {ticketWorkStatus(state).toLowerCase()}</span>}
+        </span>
         {count > 0 && <span className="text-xs text-attention" aria-label={`${count} need you`}>{count}</span>}
       </Button>
     );

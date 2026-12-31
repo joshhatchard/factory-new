@@ -45,7 +45,7 @@ export function App() {
         <Sidebar state={state} engines={engines} appId={app?.id || null} tab={tab} onSelectApp={setPicked} onAddApp={async () => { if (app) await addApp(); else setTab('app'); }} onTab={setTab} onOpenUsageLimits={openUsageLimits} />
         <main className="flex min-w-0 flex-1">
           {tab === 'settings' && <SettingsView state={state} engines={engines} onCheckEngines={checkEngines} usageLimitsRequest={usageLimitsRequest} />}
-          {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} />}
+          {tab === 'app' && app && <AppView key={app.id} app={app} engines={engines} state={state} />}
           {/* Stays mounted so scroll, selection and typed text survive a visit elsewhere. */}
           {app && (
             <div className={tab === 'tickets' ? 'flex min-w-0 flex-1' : 'hidden'}>

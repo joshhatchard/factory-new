@@ -1,4 +1,4 @@
-import type { AppInfo } from './types';
+import type { AppInfo, FactoryState } from './types';
 
 export function groupApps(apps: AppInfo[]) {
   const factoryApps: AppInfo[] = [];
@@ -11,4 +11,13 @@ export function groupApps(apps: AppInfo[]) {
     }
   }
   return { factoryApps, otherApps };
+}
+
+export function ticketWorkStatus({ settings, fixer }: Pick<FactoryState, 'settings' | 'fixer'>) {
+  if (settings.fixerPaused) return 'Paused';
+  return fixer?.jobs.length ? 'Active' : 'Idle';
+}
+
+export function updateStatusText({ wait, message }: NonNullable<FactoryState['updater']>) {
+  return wait ? `${wait.headline} ${wait.detail}` : message;
 }
