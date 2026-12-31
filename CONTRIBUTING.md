@@ -15,10 +15,12 @@ npm start
 
 ## Check your change
 
+On a fresh macOS checkout, Node.js, npm, and Git are enough to run `npm run check` and `npm test`. Run `npm ci` before `npm run ui:build` to make the locked build tools available.
+
 ```sh
 npm run check
-npm run ui:build
 npm test
+npm run ui:build
 ```
 
 The test suite uses local fixtures for Git, GitHub, and coding engines. To exercise the installed Codex CLI against a disposable local fixture, run `npm run trial:local -- --live-codex`. That optional trial makes a real engine call and writes its results to a temporary workspace.
