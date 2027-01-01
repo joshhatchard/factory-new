@@ -1,5 +1,5 @@
 // Typed access to window.factory (see src/preload.js) and the live state.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { errorText } from './calls';
 import type { AppInfo, Engine, FactoryState, LogEntry, Settings } from './types';
@@ -36,15 +36,24 @@ export const factory = () => window.factory;
 
 export type TicketActionResult = { ok?: boolean; error?: string };
 
-export function useFactoryState(): FactoryState | null {
+export function useFactoryState() {
   const [state, setState] = useState<FactoryState | null>(null);
-  useEffect(() => {
-    // A broadcast is always newer than the first fetch.
-    const stop = factory().onState(setState);
-    factory().state().then((first) => setState((current) => current || first));
-    return stop;
+  const version = useRef(0);
+  const refresh = useCallback(async () => {
+    const request = ++version.current;
+    const snapshot = await factory().state();
+    if (request === version.current) setState(snapshot);
   }, []);
-  return state;
+
+  useEffect(() => {
+    const stop = factory().onState((snapshot) => {
+      version.current++;
+      setState(snapshot);
+    });
+    void refresh().catch((err) => toast.error(errorText(err)));
+    return () => { version.current++; stop(); };
+  }, [refresh]);
+  return [state, refresh] as const;
 }
 
 export function useEngines(customEngines: Settings['customEngines'] | undefined) {

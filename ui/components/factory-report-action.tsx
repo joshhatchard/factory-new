@@ -10,13 +10,16 @@ import { factory } from '@/lib/factory';
 type ReportLink = { number: number; url: string };
 type Draft = { id: string; repo: string; title: string; body: string; duplicate: ReportLink | null; lookupFailed: boolean };
 
-export function FactoryReportAction({ appId, number, available }: { appId: string; number: number; available: boolean }) {
+type ReportSource = { kind: 'ticket'; appId: string; number: number } | { kind: 'updater' };
+
+export function FactoryReportAction({ source, available }: { source: ReportSource; available: boolean }) {
+  const key = source.kind === 'ticket' ? `${source.appId}#${source.number}` : 'updater';
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [filed, setFiled] = useState<ReportLink | null>(null);
   const [error, setError] = useState('');
-  const [loading, load] = useCall(`preview-report:${appId}#${number}`);
-  const [submitting, submit] = useCall(`submit-report:${appId}#${number}`);
+  const [loading, load] = useCall(`preview-report:${key}`);
+  const [submitting, submit] = useCall(`submit-report:${key}`);
   const busy = loading || submitting;
   const duplicate = draft?.duplicate;
 
@@ -28,7 +31,11 @@ export function FactoryReportAction({ appId, number, available }: { appId: strin
     setFiled(null);
     setError('');
     void load(async () => {
-      try { setDraft(await factory().invoke<Draft>('fixer:preview-report', appId, number)); }
+      try {
+        setDraft(source.kind === 'updater'
+          ? await factory().invoke<Draft>('fixer:preview-updater-report')
+          : await factory().invoke<Draft>('fixer:preview-report', source.appId, source.number));
+      }
       catch (err) { setError(errorText(err)); }
     });
   }
@@ -54,7 +61,7 @@ export function FactoryReportAction({ appId, number, available }: { appId: strin
           <DialogDescription>
             {filed ? 'The ticket is waiting for manual approval.' : draft
               ? `Review what will be posted to ${draft.repo}. Remove any repository or ticket details you want to keep private.`
-              : 'Preparing an editable report from this ticket’s timeline.'}
+              : source.kind === 'updater' ? 'Preparing an editable report from updater status.' : 'Preparing an editable report from this ticket’s timeline.'}
           </DialogDescription>
         </DialogHeader>
         {loading && <p role="status" className="flex items-center gap-2"><Spinner />Checking for existing reports…</p>}

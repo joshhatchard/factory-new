@@ -52,6 +52,7 @@ function setup(ctx) {
     }
     return reports.preview(event.sender, { repo: app?.repo, number, memory: fixer.memory[key], workerLive: fixer.jobs.has(key) });
   });
+  ipcMain.handle('fixer:preview-updater-report', (event) => reports.previewUpdater(event.sender, ctx.updaterHealth?.()));
   ipcMain.handle('fixer:submit-report', async (event, fields) => {
     if (ctx.updateHeld()) throw new Error('Factory is preparing to update.');
     manual++;

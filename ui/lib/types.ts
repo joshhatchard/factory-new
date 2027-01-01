@@ -102,6 +102,7 @@ export interface CiStatus {
   state: 'none' | 'pending' | 'success' | 'failure';
   notStarted: boolean;
   unknown?: boolean;
+  mergeable?: boolean | null;
   blocked?: Pick<Memory, 'blockedReason' | 'blockedEngine' | 'blockedResetAt'>;
 }
 
@@ -123,6 +124,8 @@ export interface Memory {
   cancelled?: boolean;
   blockedReason?: string | null;
   blockedAt?: number;
+  handledSha?: string;
+  ciRetries?: number;
   blockedEngine?: string | null;
   blockedResetAt?: number | null;
   pr?: number;
@@ -178,12 +181,27 @@ export type ProviderUsage = Record<string, {
   output: number;
 }>;
 
+export interface UpdaterHealth {
+  phase: 'unavailable' | 'off' | 'unchecked' | 'checking' | 'current' | 'available' | 'preparing' | 'staged'
+    | 'ci' | 'drain-retry' | 'changed' | 'installing' | 'failed';
+  installed?: string | null;
+  checkedAt?: number | null;
+  failure?: {
+    step: 'installed-build' | 'check' | 'stage' | 'handoff' | 'install';
+    code: 'step-failed' | 'handoff-pending' | 'install-blocked';
+    at?: number;
+  } | null;
+  managedAppIds?: string[];
+  jobsDraining?: boolean;
+}
+
 export interface FactoryState {
   apps: AppInfo[];
   selectedAppId: string | null;
   settings: Settings;
   canOpenAtLogin: boolean;
-  updater?: { available: boolean; revision: string | null; mode: 'local' | 'release' | null; message: string; error: boolean; wait?: WaitText | null };
+  runningBuild?: { version: string; packaged: boolean };
+  updater?: { health?: UpdaterHealth; available: boolean; revision: string | null; mode: 'local' | 'release' | null; message: string; error: boolean; wait?: WaitText | null };
   isMac: boolean;
   tickets?: Record<string, { items: Ticket[]; error: string | null; at: number }>;
   pendingTickets?: PendingTicket[];

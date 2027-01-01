@@ -1660,10 +1660,10 @@ class Fixer extends EventEmitter {
     this.tickets?.refresh(app.id);
   }
 
-  observeCi(key, pr, head, report) {
+  observeCi(key, pr, head, report, mergeable) {
     const state = report?.state ?? report;
     const notStarted = report?.notStarted || state === 'none';
-    this.ciStatus[key] = { pr, head, at: Date.now(), state, notStarted, unknown: report?.unknown };
+    this.ciStatus[key] = { pr, head, at: Date.now(), state, notStarted, unknown: report?.unknown, mergeable };
     if (report?.unknown) {
       // Start the wait history on its first observation, then preserve confirmed updates.
       const previous = this.memory[key]?.timeline?.findLast((row) => row.stage === 'ci');
@@ -1707,7 +1707,7 @@ class Fixer extends EventEmitter {
     const report = await this.gh.checksState(app.repo, sha, { details: true, base: pr.base?.ref });
     const checks = report?.state ?? report;
     const waitingToStart = report?.notStarted || checks === 'none';
-    this.observeCi(key, prNumber, sha, report);
+    this.observeCi(key, prNumber, sha, report, pr.mergeable);
     if (waitingToStart) {
       const now = Date.now();
       const since = Math.min(now, report?.queuedAt ?? now, mem.ciWait?.head === sha ? mem.ciWait.since : now);
@@ -1788,7 +1788,7 @@ class Fixer extends EventEmitter {
     // only this exact, still-reviewed head is ever sent in the merge PUT.
     const finalChecks = await this.gh.checksState(app.repo, sha, { details: true, base: latest.base?.ref });
     if ((finalChecks?.state ?? finalChecks) !== 'success') {
-      this.observeCi(key, prNumber, sha, finalChecks);
+      this.observeCi(key, prNumber, sha, finalChecks, latest.mergeable);
       return 'waiting';
     }
     const live = this.getConfig().settings;

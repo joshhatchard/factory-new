@@ -1,4 +1,4 @@
-import { Box, ChevronDown, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
+import { Activity, Box, ChevronDown, Ellipsis, ListTodo, Plus, Settings as SettingsIcon } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
 import { Logo } from '@/components/logo';
 import { ProviderQuota } from '@/components/provider-quota';
@@ -15,7 +15,7 @@ import { clockTime, needsYouCount } from '@/lib/ticket-view';
 import type { AppInfo, Engine, FactoryState } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
-export type Tab = 'tickets' | 'app' | 'factory' | 'settings';
+import type { Tab } from '@/lib/factory-health';
 
 const TABS = [
   { id: 'tickets', label: 'Tickets', icon: ListTodo },
@@ -87,6 +87,10 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
       <div className="flex min-h-9 flex-col gap-2 overflow-y-auto">
         <section aria-labelledby="factory-section" className="flex flex-col gap-px">
           <h2 id="factory-section" className={SECTION_TITLE}>Factory</h2>
+          <Button variant="ghost" size="sm" aria-current={tab === 'health' ? 'page' : undefined}
+            className={cn(ITEM, tab === 'health' && 'bg-sidebar-accent text-sidebar-accent-foreground')} onClick={() => onTab('health')}>
+            <Activity />Factory Health
+          </Button>
           <div className="flex items-center">
             {renderApp(factoryApp, 'min-w-0 flex-1')}
             {factoryApps.length > 1 && (

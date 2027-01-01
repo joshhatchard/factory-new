@@ -144,3 +144,23 @@ test('a quiet stage must be live, local, uncancelled, and beyond the timeline th
   assert.match(draft.body, /no local activity during coding for 5 minutes/);
   assert.deepEqual(writes, []);
 });
+
+test('updater reports require failed step evidence and match only the same app operation', async () => {
+  const { reports, issues, writes, owner } = setup();
+  const failure = { phase: 'failed', installed: '0.1.0', failure: {
+    step: 'stage', code: 'step-failed', at: now, raw: 'GH_TOKEN=secret /Users/alice',
+  } };
+  await assert.rejects(reports.previewUpdater(owner, { ...failure, phase: 'staged' }), /No updater failure/);
+  await assert.rejects(reports.previewUpdater(owner, { ...failure, failure: { step: 'secret', code: 'secret' } }), /No updater failure/);
+  const draft = await reports.previewUpdater(owner, failure);
+  assert.match(draft.body, /0\.1\.0/);
+  assert.match(draft.body, /step-failed/);
+  assert.match(draft.body, /2026-12-31T00:10:00.000Z/);
+  assert.doesNotMatch(draft.body, /GH_TOKEN|alice|secret/);
+  assert.deepEqual(writes, []);
+  await assert.rejects(reports.submit(owner, { ...draft, confirmed: false }), /Preview and confirm/);
+  const first = await reports.submit(owner, { ...draft, confirmed: true });
+  issues.unshift({ number: -1, body: writes[0].body });
+  assert.deepEqual((await reports.previewUpdater(owner, failure)).duplicate, first);
+  assert.equal((await reports.previewUpdater(owner, { ...failure, failure: { ...failure.failure, step: 'check' } })).duplicate, null);
+});

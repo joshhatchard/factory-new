@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { CallButton } from '@/components/call-button';
@@ -21,11 +21,12 @@ async function tidyAll(appId: string) {
   else toast.success(results.length === 1 ? 'Tidied 1 ticket.' : `Tidied ${results.length} tickets.`);
 }
 
-export function TicketsView({ state, app, engines, active, onOpenSettings }: {
+export function TicketsView({ state, app, engines, active, requestedTicket, onOpenSettings }: {
   state: FactoryState;
   app: AppInfo;
   engines: Engine[];
   active: boolean;
+  requestedTicket?: { number: number };
   onOpenSettings: () => void;
 }) {
   // Selection is remembered for each app.
@@ -35,6 +36,9 @@ export function TicketsView({ state, app, engines, active, onOpenSettings }: {
   const appId = app.id;
   const selected = selection[appId] ?? null;
   const select = useCallback((number: number | null) => setSelection((all) => ({ ...all, [appId]: number })), [appId]);
+  useLayoutEffect(() => {
+    if (requestedTicket) select(requestedTicket.number);
+  }, [requestedTicket, select]);
   // Closing hands the keyboard back to the row it came from.
   const close = useCallback(() => {
     list.current?.querySelector<HTMLElement>(`[data-row="${selected}"]`)?.focus();

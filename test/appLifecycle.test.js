@@ -23,7 +23,7 @@ async function launch(selectedAppId, apps = [
   let manager;
   const electron = {
     app: Object.assign(new EventEmitter(), {
-      setName() {}, setPath() {}, getPath: () => '/data', focus() {}, requestSingleInstanceLock: () => true,
+      setName() {}, setPath() {}, getPath: () => '/data', getVersion: () => '1.2.3', isPackaged: false, focus() {}, requestSingleInstanceLock: () => true,
       whenReady: () => ({ then: (start) => { ready = start; } }),
     }),
     BrowserWindow: class extends EventEmitter {
@@ -72,6 +72,7 @@ test('launching with Factory selected leaves both checkouts without runners', as
   const { calls, manager, invoke } = await launch('factory');
   assert.deepEqual(calls, []);
   assert.equal(manager.runners.size, 0);
+  assert.equal(invoke('state').runningBuild.version, '1.2.3');
   assert.equal(invoke('state').selectedAppId, 'factory');
   assert.equal(invoke('state').apps.find((app) => app.id === 'factory').status, 'running');
   await invoke('settings:set', 'fixerPaused', true);
