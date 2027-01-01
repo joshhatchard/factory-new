@@ -358,7 +358,6 @@ async function start() {
   applyDock();
   for (const ext of extensions) ext.start?.();
   manager.startWatching();
-  if (cfg.selectedAppId) manager.start(cfg.selectedAppId);
   console.log('Factory ready');
 }
 
