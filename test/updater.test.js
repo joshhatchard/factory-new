@@ -193,6 +193,7 @@ for (const route of ['local', 'release']) {
     const ctx = {
       app, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }), isQuitting: () => false,
       updateRunnersActive: () => runners, updateRunningApps: () => runners ? ['Notes'] : [],
+      updateRunningAppIds: () => runners ? ['notes'] : [],
       updateIdle: () => idle, setUpdateHold: (value) => { held = value; }, broadcast: () => {},
     };
     const source = updateSource(route, {
@@ -225,6 +226,8 @@ for (const route of ['local', 'release']) {
     await updater.onSettings('selfUpdate');
     assert.equal(staged, false);
     assert.match(updater.state().updater.wait.headline, /Notes/);
+    assert.deepEqual(updater.state().updater.health.managedAppIds, ['notes']);
+    assert.equal(updater.state().updater.health.installed, current);
     runners = false;
     const heldReady = new Promise((resolve) => {
       ctx.broadcast = () => { if (held) resolve(); };
@@ -234,6 +237,9 @@ for (const route of ['local', 'release']) {
     assert.equal(staged, true);
     assert.equal(handoffs, 0);
     assert.match(updater.state().updater.wait.headline, /jobs to finish/);
+    assert.equal(updater.state().updater.health.phase, 'staged');
+    assert.equal(updater.state().updater.health.failure, null);
+    assert.equal(updater.state().updater.health.installed, current);
     idle = true;
     await poll;
     assert.equal(quit, true);
@@ -318,4 +324,28 @@ test('managed app waits clear as apps stop, then the update proceeds automatical
   assert.match(updateWait('staged', [], false).headline, /jobs to finish/);
   assert.match(updateWait('staged', [], true).headline, /preparing to install/);
   assert.equal(updateWait(null, [], true), null);
+});
+
+test('updater records bounded failure evidence from the failed operation', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-evidence-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'Factory.app');
+  const updater = setup({
+    app: { isPackaged: true }, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, broadcast: () => {},
+  }, {
+    route: 'release', platform: 'darwin', arch: 'arm64', destination, execPath: path.join(destination, EXECUTABLE),
+    source: {
+      checking: 'Checking', installed: async () => '1.2.3',
+      find: async () => { throw new Error('Private path /Users/alice and token abc'); },
+    },
+  });
+  await updater.onSettings('selfUpdate');
+  const { health } = updater.state().updater;
+  assert.equal(health.phase, 'failed');
+  assert.equal(health.installed, '1.2.3');
+  assert.equal(health.checkedAt, null);
+  assert.deepEqual(health.failure, { step: 'check', code: 'step-failed', at: health.failure.at });
+  assert.ok(Number.isSafeInteger(health.failure.at));
+  assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
 });

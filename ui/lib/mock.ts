@@ -91,6 +91,11 @@ export function install() {
   let state: FactoryState = {
     apps: [appInfo('notes', 'Notes', REPO, 'running'), appInfo('timer', 'Focus Timer', 'demo/timer', 'stopped')],
     selectedAppId: 'notes',
+    runningBuild: { version: '0.1.0', packaged: true },
+    updater: {
+      available: true, revision: '0.2.0', mode: 'release', error: true, message: 'Update staging failed.',
+      health: { phase: 'failed', installed: '0.1.0', checkedAt: now, failure: { step: 'stage', code: 'step-failed', at: now } },
+    },
     settings,
     canOpenAtLogin: true,
     isMac: true,
@@ -150,6 +155,11 @@ export function install() {
     'tickets:engine': (appId, n, engine) => editTicket(appId, n, { engine: engine || null }),
     'tickets:close': (appId, n) => editTicket(appId, n, { closed: true }),
     'tickets:tidy-all': () => [],
+    'fixer:preview-updater-report': () => ({
+      id: 'fixture-updater', repo: 'joshhatchard/factory-new', title: 'Factory updater failure: Preparing the candidate',
+      body: 'Factory version: 0.1.0\nFailed step: Preparing the candidate\nReason code: step-failed',
+      duplicate: null, lookupFailed: false,
+    }),
     'fixer:run-again': (appId, n) => {
       update((s) => { delete s.fixer!.memory[`${REPO}#${n}`]?.blockedReason; });
       editTicket(appId, n, { state: 'approved' });

@@ -276,8 +276,14 @@ function setup(ctx, {
   let handedOff = false;
   let generation = 0;
   let waitPhase = null;
-  const status = (text, failed = false, phase = null) => {
-    waitPhase = phase;
+  let installed = null;
+  let checkedAt = null;
+  let phase = 'unchecked';
+  let failure = null;
+  const status = (text, failed = false, nextPhase = 'unchecked', evidence = null) => {
+    phase = nextPhase;
+    waitPhase = ['available', 'staged'].includes(phase) ? phase : null;
+    failure = evidence;
     message = text;
     error = failed;
     ctx.broadcast();
@@ -292,19 +298,26 @@ function setup(ctx, {
     let sealed = false;
     let ownsMarker = false;
     let helper;
+    let step = 'handoff';
+    let code = 'handoff-pending';
     try {
       if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
-      status(source.checking);
-      const installed = await source.installed(destination);
+      step = 'installed-build';
+      code = 'step-failed';
+      revision = null;
+      status(source.checking, false, 'checking');
+      installed = await source.installed(destination);
+      step = 'check';
       const update = await source.find(installed);
+      checkedAt = Date.now();
       revision = update?.revision ?? null;
       const previous = await readReceipt(receipt);
       if (!revision) {
-        status(previous?.revision === installed ? previous.message : 'Factory is up to date.');
+        status(previous?.revision === installed && !previous.blocked ? previous.message : 'Factory is up to date.', false, 'current');
         return;
       }
       if (previous?.blocked && previous.revision === revision) {
-        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true);
+        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: 'install', code: 'install-blocked' });
         return;
       }
       if (!permitted()) return;
@@ -312,7 +325,8 @@ function setup(ctx, {
         status('Update available.', false, 'available');
         return;
       }
-      status(source.preparing);
+      step = 'stage';
+      status(source.preparing, false, 'preparing');
       workspace = await fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')).catch(() => {
         throw new Error('Cannot stage in /Applications. Check directory write access and App Management permission.');
       });
@@ -329,11 +343,18 @@ function setup(ctx, {
           status('Update available.', false, 'available');
           return;
         }
-        throw new Error('Factory jobs did not finish in time. The update will retry later.');
+        status('Factory jobs did not finish in time. The update will retry later.', true, 'drain-retry');
+        return;
       }
+      step = 'check';
       const latest = await source.find(installed);
-      if (latest?.revision !== revision || latest.id !== update.id) throw new Error('The available update changed while staging. Factory will retry.');
+      checkedAt = Date.now();
+      if (!latest || latest.revision !== revision || latest.id !== update.id) {
+        status('The available update changed while staging. Factory will retry.', true, 'changed');
+        return;
+      }
       if (!permitted()) return;
+      step = 'handoff';
       await writeJson(marker, { workspace, revision, installed, pid: process.pid, mode: route, ...proof }, { flag: 'wx' });
       ownsMarker = true;
       helper = spawnHelper(execPath, ['--factory-update-helper', workspace, String(process.pid), revision], {
@@ -345,11 +366,16 @@ function setup(ctx, {
       writeFileSync(path.join(workspace, 'armed'), '', { flag: 'wx' });
       handedOff = true;
       helper.unref();
-      status('Restarting Factory to install the verified update.');
+      status('Restarting Factory to install the verified update.', false, 'installing');
       ctx.app.quit();
     } catch (err) {
-      if (err instanceof UpdateCiPending) status(`${err.message} Factory checks again automatically.`);
-      else status(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message, true);
+      if (err instanceof UpdateCiPending) {
+        checkedAt = Date.now();
+        status(`${err.message} Factory checks again automatically.`, false, 'ci');
+      } else {
+        status(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message,
+          true, 'failed', { step, code, at: Date.now() });
+      }
     } finally {
       if (!handedOff) {
         helper?.kill();
@@ -365,10 +391,28 @@ function setup(ctx, {
     state: () => {
       const active = enabled();
       const wait = active && waitPhase ? updateWait(waitPhase, ctx.updateRunningApps(), ctx.updateIdle()) : null;
-      return { updater: { available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
+      const health = {
+        phase: !available ? 'unavailable' : !active ? 'off' : phase,
+        installed: typeof installed === 'string' && (route === 'local' ? SHA : VERSION).test(installed) ? installed : null,
+        checkedAt,
+        failure: active && phase === 'failed' ? failure : null,
+        managedAppIds: active && waitPhase ? ctx.updateRunningAppIds?.() ?? [] : [],
+        jobsDraining: active && phase === 'staged' && !ctx.updateIdle(),
+      };
+      return { updater: { health, available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
     },
     start() {
       if (!available) return;
+      // The installed executable and the stamp beside it are independent of
+      // any candidate. This local read also works with automatic updates off.
+      if (route === 'local') {
+        void fs.readFile(path.join(destination, STAMP), 'utf8').then((stamp) => {
+          if (!installed && SHA.test(stamp.trim())) {
+            installed = stamp.trim();
+            ctx.broadcast();
+          }
+        }).catch(() => {});
+      }
       const timer = setInterval(poll, POLL_MS);
       const first = setTimeout(poll, 10000);
       ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); });

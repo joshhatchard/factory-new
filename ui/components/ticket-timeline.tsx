@@ -51,7 +51,7 @@ export function TicketTimeline({ memory, workerLive, appId, number, closed }: {
   const rows = timelineRows(memory, workerLive, now);
   const available = !closed && !memory?.cancelRequested && !memory?.cancelled && !memory?.outcomeRecorded
     && (!!memory?.reportFailure || rows.some((row) => row.quiet));
-  const reportAction = <FactoryReportAction appId={appId} number={number} available={available} />;
+  const reportAction = <FactoryReportAction source={{ kind: 'ticket', appId, number }} available={available} />;
   if (!rows.length) return available ? reportAction : null;
   return (
     <section aria-label="Ticket timeline" className="flex flex-col gap-2">

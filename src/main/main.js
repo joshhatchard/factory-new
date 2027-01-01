@@ -75,6 +75,7 @@ function state() {
     selectedAppId: cfg.selectedAppId,
     settings: cfg.settings,
     canOpenAtLogin: canOpenAtLogin(),
+    runningBuild: { version: app.getVersion(), packaged: app.isPackaged },
     isMac: process.platform === 'darwin',
   };
   for (const ext of extensions) if (ext.state) Object.assign(base, ext.state());
@@ -273,6 +274,7 @@ function context() {
     updateHeld: () => updateHold,
     setUpdateHold: (value) => { updateHold = value; },
     updateRunnersActive: () => [...manager.runners.values()].some((runner) => runner.child),
+    updateRunningAppIds: () => [...manager.runners.values()].filter((runner) => runner.child).map((runner) => runner.app.id),
     updateRunningApps: () => [...manager.runners.values()].filter((runner) => runner.child).map((runner) => runner.app.name),
     updateIdle: () => appActions === 0 && manager.busy.size === 0 && extensions.every((ext) => !ext.updateBusy?.()),
     send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
@@ -287,7 +289,9 @@ function loadExtensions() {
     const mod = require(`./${name}`);
     extensions.push(mod.setup(context()));
   }
-  extensions.push(setupUpdater(context()));
+  const updater = setupUpdater(context());
+  context().updaterHealth = () => updater.state().updater.health;
+  extensions.push(updater);
 }
 
 app.whenReady().then(async () => {

@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const labels = require('./labels');
+const { VERSION } = require('../product');
 
 const REPO = 'joshhatchard/factory-new';
 const QUIET_MS = 5 * 60 * 1000; // The ticket timeline's quiet-stage threshold.
@@ -56,7 +57,16 @@ function recordableFailure(memory, error, context) {
   };
 }
 
-const issueLink = (number) => ({ number, url: `https://github.com/${REPO}/issues/${number}` });
+const validNumber = (number) => Number.isSafeInteger(number) && number > 0;
+const issueLink = (number) => {
+  if (!validNumber(number)) throw new Error('GitHub did not confirm a valid Factory ticket.');
+  return { number, url: `https://github.com/${REPO}/issues/${number}` };
+};
+const UPDATE_STEPS = new Map([
+  ['installed-build', 'Reading the installed build'], ['check', 'Checking for updates'],
+  ['stage', 'Preparing the candidate'], ['handoff', 'Handing off the update'], ['install', 'Installing the update'],
+]);
+const UPDATE_CODES = new Set(['step-failed', 'handoff-pending', 'install-blocked']);
 
 class FactoryReports {
   constructor({ gh, version }) {
@@ -91,18 +101,44 @@ class FactoryReports {
       ...(timeline.length ? [`### Ticket timeline (UTC)\n${timeline.join('\n')}`] : []),
     ].join('\n\n');
 
-    const id = randomUUID();
     const operationKey = operation?.toLowerCase().replaceAll(' ', '-') || 'unknown';
     const signature = `<!-- factory-bug-report: ${kind}/${stage || 'unknown'}/${type || 'generic'}/${operationKey} `;
+    return this.prepare(owner, { title, body, signature, match: !!operation });
+  }
+
+  async previewUpdater(owner, health) {
+    const { step, code, at } = health?.failure || {};
+    if (health?.phase !== 'failed' || !UPDATE_STEPS.has(step) || !UPDATE_CODES.has(code)) {
+      throw new Error('No updater failure is available to report.');
+    }
+    const build = health.installed;
+    const details = [
+      ...(typeof this.version === 'string' && VERSION.test(this.version) ? [`Factory version: ${this.version}`] : []),
+      ...(typeof build === 'string' && (VERSION.test(build) || /^[a-f0-9]{40}$/.test(build)) ? [`Installed build: ${build}`] : []),
+      `Failed step: ${UPDATE_STEPS.get(step)}`,
+      `Reason code: ${code}`,
+      ...(Number.isSafeInteger(at) && at > 0 && at <= 8.64e15 ? [`Observed at (UTC): ${new Date(at).toISOString()}`] : []),
+    ];
+    return this.prepare(owner, {
+      title: `Factory updater failure: ${UPDATE_STEPS.get(step)}`,
+      body: details.join('\n') + '\n\n### What did you observe?\n',
+      signature: `<!-- factory-bug-report: factory-app/updater/${step}/${code} `,
+      match: true,
+    });
+  }
+
+  async prepare(owner, { title, body, signature, match }) {
+    if (this.drafts.get(owner)?.submitting) throw new Error('A Factory ticket is already being submitted.');
+    const id = randomUUID();
     this.drafts.set(owner, { id, signature });
     let duplicate = null;
     let lookupFailed = false;
     // An incident without a known operation is too broad to match.
-    if (operation) {
+    if (match) {
       try {
         // GitHub can omit requested labels when a reporter lacks write access.
         const issues = await this.gh.listIssues(REPO, '', 'all');
-        const match = issues.find((issue) => Number.isSafeInteger(issue.number) && issue.body?.includes(signature));
+        const match = issues.find((issue) => validNumber(issue.number) && typeof issue.body === 'string' && issue.body.includes(signature));
         if (match) duplicate = issueLink(match.number);
       } catch {
         lookupFailed = true;
@@ -128,8 +164,9 @@ class FactoryReports {
       const issue = existing || await this.gh.createIssue(REPO, {
         title: title.trim(), body: `${body.trim()}\n\n${marker}`, labels: labels.withState([], 'draft'),
       });
+      const link = issueLink(issue?.number);
       this.drafts.delete(owner);
-      return issueLink(issue.number);
+      return link;
     } finally {
       draft.submitting = false;
     }
