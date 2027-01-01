@@ -14,22 +14,31 @@ async function launch(selectedAppId, apps = [
     { id: 'factory', path: '/factory', name: 'Factory', repo: product.selfRepo.toUpperCase() },
     { id: 'checkout', path: '/checkout', name: 'Factory checkout', repo: product.selfRepo, runCommand: 'npm start' },
     { id: 'variant', path: '/variant', name: 'Variant', repo: 'example/variant' },
-]) {
+], { updateTrial = false } = {}) {
   const cfg = config.normalize({ selectedAppId, apps });
   const calls = [];
   const handlers = new Map();
   let ready;
   let tray;
   let manager;
+  const startup = [];
+  const ipcMain = Object.assign(new EventEmitter(), { handle: (channel, handler) => handlers.set(channel, handler) });
   const electron = {
     app: Object.assign(new EventEmitter(), {
-      setName() {}, setPath() {}, getPath: () => '/data', getVersion: () => '1.2.3', isPackaged: false, focus() {}, requestSingleInstanceLock: () => true,
+      setName() {}, setPath() {}, getPath: () => '/data', getVersion: () => '1.2.3', isPackaged: updateTrial, focus() {}, requestSingleInstanceLock: () => true,
+      setLoginItemSettings() {},
       whenReady: () => ({ then: (start) => { ready = start; } }),
     }),
     BrowserWindow: class extends EventEmitter {
       webContents = { send() {} };
       isDestroyed() { return false; }
-      loadFile() { return Promise.resolve(); }
+      loadFile(_path, { hash }) {
+        startup.push(['window', hash]);
+        const frame = {};
+        this.webContents.mainFrame = frame;
+        ipcMain.emit('factory:rendered', { sender: this.webContents, senderFrame: frame });
+        return Promise.resolve();
+      }
       show() { calls.push(['open']); }
       focus() {}
     },
@@ -39,7 +48,7 @@ async function launch(selectedAppId, apps = [
       setContextMenu(items) { tray = items; }
     },
     Menu: { setApplicationMenu() {}, buildFromTemplate: (items) => items },
-    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    ipcMain,
     nativeImage: { createEmpty: () => ({ isEmpty: () => true }), createFromPath: () => ({ isEmpty: () => true }) },
   };
   class TestManager extends AppManager {
@@ -52,20 +61,24 @@ async function launch(selectedAppId, apps = [
       }), checkForUpdate: async (dir) => { calls.push(['check', dir]); return { status: 'up-to-date' }; } });
       manager = this;
     }
-    startWatching() {}
+    startWatching() { startup.push(['watch']); }
   }
   const filename = require.resolve('../src/main/main');
   const requireFromMain = createRequire(filename);
   const overrides = {
     electron, './config': { ...config, load: () => cfg, save() {} }, './appManager': { AppManager: TestManager },
     './log': { setup() {} }, './singleton': { clearStaleLock() {} }, './shell': { loadShellPath: async () => {} },
-    './feedback': { setup: () => ({}) }, './fixerExt': { setup: () => ({}) }, './updater': { setup: () => ({}) },
+    './feedback': { setup: () => ({}) },
+    './fixerExt': { setup: () => ({ start: () => startup.push(['ticket work']) }) },
+    './updater': { setup: () => ({}), startupTrial: async () => async () => startup.push(['trial accepted']) },
   };
   runInNewContext(fs.readFileSync(filename, 'utf8'), {
-    require: (id) => overrides[id] || requireFromMain(id), module: {}, __dirname: path.dirname(filename), process,
+    require: (id) => overrides[id] || requireFromMain(id), module: {}, __dirname: path.dirname(filename),
+    process: { platform: updateTrial ? 'darwin' : process.platform, env: updateTrial ? { FACTORY_UPDATE_TRIAL: 'test' } : {} },
+    setTimeout, clearTimeout,
   }, { filename });
   await ready();
-  return { calls, manager, invoke: (channel, ...args) => handlers.get(channel)(null, ...args), tray: () => tray };
+  return { calls, manager, startup, invoke: (channel, ...args) => handlers.get(channel)(null, ...args), tray: () => tray };
 }
 
 test('launching with Factory selected leaves both checkouts without runners', async () => {
@@ -93,7 +106,7 @@ test('selecting or opening a Factory checkout keeps process controls inert', asy
   for (const action of ['start', 'stop', 'restart', 'check']) await invoke(`app:${action}`, 'checkout');
   await manager.checkAll();
   assert.equal(manager.runners.has('checkout'), false);
-  assert.deepEqual(calls, [['start', 'variant'], ['open'], ['check', '/variant']]);
+  assert.deepEqual(calls, [['open'], ['check', '/variant']]);
 });
 
 test('clearing the ticket repo keeps a Factory checkout protected through relaunch', async (t) => {
@@ -129,9 +142,15 @@ test('a saved Factory checkout without a repo is identified from its package met
   assert.deepEqual(calls, []);
 });
 
-test('managed apps still start on launch and through tray controls', async () => {
-  const { calls, invoke, tray } = await launch('variant');
+test('managed apps stay stopped at launch and still start through IPC and tray controls', async () => {
+  const { calls, manager, startup, invoke, tray } = await launch('variant');
   const control = (label) => tray().find((item) => item.label.startsWith('Variant')).submenu.find((item) => item.label === label);
+  assert.deepEqual(startup, [['window', ''], ['ticket work'], ['watch']]);
+  assert.equal(invoke('state').selectedAppId, 'variant');
+  assert.equal(invoke('state').apps.find((app) => app.id === 'variant').status, 'stopped');
+  assert.equal(manager.runners.size, 0);
+  assert.equal(control('Restart').enabled, false);
+  await invoke('app:start', 'variant');
   assert.equal(invoke('state').apps.find((app) => app.id === 'variant').status, 'running');
   assert.equal(control('Restart').enabled, true);
   await control('Restart').click();
@@ -139,4 +158,13 @@ test('managed apps still start on launch and through tray controls', async () =>
   assert.equal(control('Restart').enabled, false);
   await control('Start').click();
   assert.deepEqual(calls, [['start', 'variant'], ['restart', 'variant'], ['stop', 'variant'], ['start', 'variant']]);
+});
+
+test('a self-update trial relaunch resumes ticket work with managed apps stopped', async () => {
+  const { calls, manager, startup, invoke } = await launch('variant', undefined, { updateTrial: true });
+  assert.deepEqual(startup, [['window', ''], ['trial accepted'], ['ticket work'], ['watch']]);
+  assert.deepEqual(calls, [['open']]);
+  assert.equal(invoke('state').selectedAppId, 'variant');
+  assert.equal(invoke('state').apps.find((app) => app.id === 'variant').status, 'stopped');
+  assert.equal(manager.runners.size, 0);
 });

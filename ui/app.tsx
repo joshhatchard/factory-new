@@ -43,7 +43,6 @@ export function App() {
   // does not switch away from something half typed.
   if (app && app.id !== picked) setPicked(app.id);
   const selectApp = (id: string) => {
-    setPicked(id);
     navigate({ tab: 'tickets', appId: id });
   };
   const addApp = async (engine?: SetupEngine) => {
@@ -67,7 +66,7 @@ export function App() {
           {/* Stays mounted so scroll, selection and typed text survive a visit elsewhere. */}
           {app && (
             <div className={tab === 'tickets' ? 'flex min-w-0 flex-1' : 'hidden'}>
-              <TicketsView state={state} app={app} engines={engines} active={tab === 'tickets'} requestedTicket={'number' in route && route.appId === app.id && 'number' in route ? route : undefined} onOpenSettings={() => setTab('settings')} />
+              <TicketsView state={state} app={app} engines={engines} active={tab === 'tickets'} requestedTicket={'number' in route && route.appId === app.id ? route : undefined} onOpenSettings={() => setTab('settings')} />
             </div>
           )}
           {!app && (tab === 'app' || tab === 'tickets') && <SetupView onAddApp={addApp} />}

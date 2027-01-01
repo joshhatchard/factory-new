@@ -92,3 +92,19 @@ test('typed navigation round trips exact ticket IDs and links reject unsafe dest
   assert.equal(githubLink('example/..', 'pull', 3), null);
   assert.equal(githubLink('example/notes', 'pull', 3), 'https://github.com/example/notes/pull/3');
 });
+
+test('app-scoped ticket lists round trip without a ticket parameter', async () => {
+  const { parseFactoryRoute, factoryRouteHash } = await import('../ui/lib/factory-health.ts');
+  const target = { tab: 'tickets', appId: 'Factory #1' };
+  assert.equal(factoryRouteHash(target), '#tickets?app=Factory+%231');
+  assert.deepEqual(parseFactoryRoute(factoryRouteHash(target)), target);
+});
+
+test('a malformed ticket parameter drops the entire ticket target', async () => {
+  const { parseFactoryRoute } = await import('../ui/lib/factory-health.ts');
+  for (const ticket of ['', '0', '-1', '1.5', '01', '1e2', '9007199254740992']) {
+    assert.deepEqual(parseFactoryRoute(`#tickets?app=notes&ticket=${ticket}`), { tab: 'tickets' }, ticket);
+  }
+  assert.deepEqual(parseFactoryRoute('#tickets?ticket=7'), { tab: 'tickets' });
+  assert.deepEqual(parseFactoryRoute('#view=tickets?app=notes&ticket=7'), { tab: 'tickets', appId: 'notes', number: 7 });
+});
