@@ -134,6 +134,12 @@ function ticketFingerprint(issue) {
   return crypto.createHash('sha1').update(`${issue.title || ''}\n${issue.body || ''}`).digest('hex');
 }
 
+function verifyTicketState(latest, number, ticket, state, message = 'The ticket or its approval changed. Check the ticket before trying again.') {
+  if (latest?.number !== number || labels.stateOf(latest.labels) !== state || ticketFingerprint(latest) !== ticket) {
+    throw new TicketChanged(message);
+  }
+}
+
 function sameOpenPull(before, after) {
   return after?.state === 'open' && !after.merged && before.number === after.number
     && before.head?.sha === after.head?.sha && before.base?.sha === after.base?.sha
@@ -1149,8 +1155,11 @@ class Fixer extends EventEmitter {
   async workInner(app, issue, opts, { ciFailure, settings, engineId, engine, routed, job, key }) {
     const branch = branchFor(issue.number);
     const { scope } = opts;
+    const checkpointCandidate = !ciFailure && !!this.memory[key]?.checkpointHead && !this.memory[key]?.pr;
+    const ticket = ticketFingerprint(issue);
+    let expectedState = checkpointCandidate || opts.knownPulls ? 'approved' : labels.stateOf(issue.labels);
+    const verifyOwned = (latest) => verifyTicketState(latest, issue.number, ticket, expectedState);
     try {
-      const checkpointCandidate = !ciFailure && !!this.memory[key]?.checkpointHead && !this.memory[key]?.pr;
       this.remember(app.repo, issue.number, { claimed: true, ...(checkpointCandidate ? {} : { branch }), blockedReason: null, ...(ciFailure ? {} : { reviewRepairStatus: null }), taskClass: taskClass({ ...issue, size: labels.sizeOf(issue.labels) }), engine: engineId });
 
       if (!engine) throw new UserFacing(`Engine "${engineId}" is not set up in Factory.\n\nWhat you can do: pick another engine for this ticket in Factory, then click **Run again**.`);
@@ -1158,20 +1167,11 @@ class Fixer extends EventEmitter {
         const have = await this.installed();
         if (!have[engineId]) throw new UserFacing(`${engine.name} isn't installed on this Mac (or Factory can't find it), so nothing was changed.\n\nWhat you can do: install it, or pick another engine in Factory's Settings, then click **Run again**.`);
       }
-      const verifyApproval = (latest) => {
-        if (latest?.number !== issue.number || labels.stateOf(latest.labels) !== 'approved'
-          || ticketFingerprint(latest) !== ticketFingerprint(issue)) {
-          throw new UserFacing('The checkpoint ticket changed or is no longer approved. Check its approval before trying again.');
-        }
-      };
-      await this.setState(
-        app,
-        issue.number,
-        'working',
-        ciFailure
-          ? `Factory: GitHub checks failed on the PR, so ${engine.name} is fixing them on \`${branch}\`.`
-          : `Factory: ${engine.name} is working on this on branch \`${branch}\`.`,
-        checkpointCandidate ? verifyApproval : undefined,
+      await this.setState(app, issue.number, 'working', null, verifyOwned);
+      expectedState = 'working';
+      await this.gh.comment(app.repo, issue.number, ciFailure
+        ? `Factory: GitHub checks failed on the PR, so ${engine.name} is fixing them on \`${branch}\`.`
+        : `Factory: ${engine.name} is working on this on branch \`${branch}\`.`,
       );
 
       this.step('Preparing a clean copy of the repo');
@@ -1305,7 +1305,6 @@ class Fixer extends EventEmitter {
         await this.git(['push', '--quiet', '-u', 'origin', scope ? `${pushedHead}:refs/heads/${branch}` : branch], dir);
       };
       if (!checkResult.ok && !ciFailure) {
-        const ticket = ticketFingerprint(issue);
         const declared = issueScope(issue);
         const checkpointPaths = scope?.paths || (declared.length ? declared : changedFiles);
         if (scope || declared.length) {
@@ -1319,7 +1318,7 @@ class Fixer extends EventEmitter {
         });
         await this.git(['push', '--quiet', '-u', 'origin', `${pushedHead}:refs/heads/${branch}`], dir);
         await this.verifyCheckpoint(dir, branch, pushedHead, checkpointOrigin);
-        return await this.queueLocalRepair(app, issue, localRepair);
+        return await this.queueLocalRepair(app, issue, localRepair, ticket);
       }
       if (!scope || !checkResult.ok) await push();
 
@@ -1358,7 +1357,7 @@ class Fixer extends EventEmitter {
         // unrelated manual retry of the same ticket.
         this.remember(app.repo, issue.number, { ciFailure: null });
         const prNumber = opts.prNumber || this.memory[key].pr;
-        await this.setState(app, issue.number, 'prOpen', `Factory pushed a fix for the failed checks to PR #${prNumber}. GitHub is running the checks again.`);
+        await this.setState(app, issue.number, 'prOpen', `Factory pushed a fix for the failed checks to PR #${prNumber}. GitHub is running the checks again.`, verifyOwned);
         this.note(`Pushed a fix for the failed checks on PR #${prNumber}`);
         return { number: prNumber };
       }
@@ -1366,7 +1365,7 @@ class Fixer extends EventEmitter {
       this.step('Opening a pull request', null, 'pr-opening');
       const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary, checks, scope });
       this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
-      await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
+      await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`, verifyOwned);
       this.note(`PR #${pr.number} opened for #${issue.number}`);
       this.emit('pr', { app, issue, pr });
       return pr;
@@ -1375,14 +1374,17 @@ class Fixer extends EventEmitter {
       if (err instanceof ProviderCooldown) {
         if (err instanceof ProviderDeferred) {
           this.remember(app.repo, issue.number, { claimed: false, blockedReason: err.message, blockedEngine: err.engineId, blockedResetAt: err.resetsAt });
-          try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
-          return null;
+        } else {
+          const msg = 'Engine capacity was exhausted and the provider cooldown is active.';
+          this.lastError = msg;
+          this.note(msg);
+          this.remember(app.repo, issue.number, { claimed: false, blockedReason: 'Engine rate limited; retrying automatically after cooldown', blockedEngine: this.memory[key]?.blockedEngine });
         }
-        const msg = 'Engine capacity was exhausted; Factory requeued this ticket after the provider cooldown.';
-        this.lastError = msg;
-        this.note(msg);
-        this.remember(app.repo, issue.number, { claimed: false, blockedReason: 'Engine rate limited; retrying automatically after cooldown', blockedEngine: this.memory[key]?.blockedEngine });
-        try { await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved'); } catch {}
+        try {
+          await this.setState(app, issue.number, ciFailure && !this.memory[key]?.pendingLocalRetry ? 'prOpen' : 'approved', null, verifyOwned);
+        } catch (stateError) {
+          if (stateError instanceof TicketChanged) this.remember(app.repo, issue.number, { blockedReason: stateError.message });
+        }
         return null;
       }
       const msg = err instanceof UserFacing
@@ -1394,16 +1396,16 @@ class Fixer extends EventEmitter {
         claimed: false, blockedReason: msg,
         ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
       });
-      try { await this.setState(app, issue.number, 'needsHelp', msg); } catch {}
+      if (!(err instanceof TicketChanged)) {
+        try { await this.setState(app, issue.number, 'needsHelp', msg, verifyOwned); } catch {}
+      }
       return null;
     }
   }
 
   async verifyCheckpointTicket(app, issue, scope, ticket) {
     const latest = await this.openIssue(app.repo, issue.number);
-    if (latest?.number !== issue.number || labels.stateOf(latest.labels) !== 'working' || ticketFingerprint(latest) !== ticket) {
-      throw new UserFacing('The checkpoint ticket or its approval changed. Check the ticket and saved branch before trying again.');
-    }
+    verifyTicketState(latest, issue.number, ticket, 'working', 'The checkpoint ticket or its approval changed. Check the ticket and saved branch before trying again.');
     await this.verifyWorkScope(app, issue, scope, latest);
   }
 
@@ -1438,10 +1440,11 @@ class Fixer extends EventEmitter {
     }
   }
 
-  async queueLocalRepair(app, issue, repair) {
+  async queueLocalRepair(app, issue, repair, ticket) {
     const blockedReason = `${repair.command} still fails on the saved branch. Factory will try a targeted repair when a worker is available.`;
+    await this.setState(app, issue.number, 'approved', null,
+      (latest) => verifyTicketState(latest, issue.number, ticket, 'working'));
     this.note(blockedReason);
-    await this.setState(app, issue.number, 'approved');
     this.remember(app.repo, issue.number, { claimed: false, blockedReason });
     return null;
   }
@@ -1541,7 +1544,7 @@ class Fixer extends EventEmitter {
     if (saved.attempts >= MAX_LOCAL_REPAIRS) {
       throw new UserFacing(`${saved.command} still fails on the latest saved repair. Factory reached the two-attempt local repair limit. Resolve the failure on the saved branch before opening a PR.`);
     }
-    await this.queueLocalRepair(app, issue, saved);
+    await this.queueLocalRepair(app, issue, saved, ticket);
     return null;
   }
 
@@ -1618,7 +1621,8 @@ class Fixer extends EventEmitter {
     this.step('Opening a pull request', null, 'pr-opening');
     const pr = await this.openPull(app, issue, branch, { engine: engine.name, summary: 'Resumed verified checkpoint.', checks, scope, verifyPublish });
     this.remember(app.repo, issue.number, { pr: pr.number, claimed: false });
-    await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`);
+    await this.setState(app, issue.number, 'prOpen', `Factory opened ${pr.html_url}`,
+      (latest) => verifyTicketState(latest, issue.number, ticket, 'working'));
     this.note(`PR #${pr.number} opened for #${issue.number}`);
     this.emit('pr', { app, issue, pr });
     return pr;
@@ -2477,5 +2481,6 @@ class Fixer extends EventEmitter {
 }
 
 class UserFacing extends Error {}
+class TicketChanged extends UserFacing {}
 
 module.exports = { checksFromWorkflows, needsPlaywright, parseFixSummary, Fixer, detectChecks, branchFor, fixPrompt, reviewPrompt, cleanReview, parseReview, failureKind, UserFacing };

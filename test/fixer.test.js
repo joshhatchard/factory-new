@@ -642,6 +642,127 @@ for (const drift of ['remote', 'dirty', 'missing', 'ticket', 'remote during repa
   });
 }
 
+for (const phase of ['initial checkpoint', 'first saved repair']) {
+  test(`checkpoint requeue preserves external state after remote verification of the ${phase}`, async (t) => {
+    const s = localCheckFixture(t, (o) => {
+      fs.writeFileSync(path.join(o.cwd, 'app.js'), 'still broken with changes');
+      return { ok: true };
+    });
+    const resumed = phase === 'first saved repair';
+    if (resumed) await s.fixer.tick();
+    const previous = resumed ? s.remote() : null;
+    const verifyCheckpoint = s.fixer.verifyCheckpoint.bind(s.fixer);
+    let labelWrites;
+    let external;
+    s.fixer.verifyCheckpoint = async (dir, branch, head, origin, opts) => {
+      await verifyCheckpoint(dir, branch, head, origin, opts);
+      if (labelWrites !== undefined || head === previous || (opts && opts.remote !== head)) return;
+      labelWrites = s.gh.calls.filter(([op]) => op === 'labels').length;
+      external = { ...s.issues[7] };
+      if (resumed) external.body = 'Changed acceptance';
+      else external.labels = [{ name: 'factory' }, { name: labels.STATES.draft }];
+      s.issues[7] = { ...external };
+    };
+
+    await s.fixer.tick();
+    assert.ok(external, 'changed the issue after verifying the pushed checkpoint');
+    assert.notEqual(s.remote(), previous);
+    await s.fixer.tick();
+    assert.equal(s.gh.calls.filter(([op]) => op === 'labels').length, labelWrites);
+    assert.deepEqual(s.issues[7].labels, external.labels);
+    assert.equal(s.engineRuns.length, resumed ? 3 : 2);
+    assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  });
+}
+
+test('withdrawing checkpoint approval before the working label fetch leaves labels untouched', async (t) => {
+  const s = localCheckFixture(t, () => assert.fail('repair ran after approval was withdrawn'));
+  await s.fixer.tick();
+  const labelWrites = s.gh.calls.filter(([op]) => op === 'labels').length;
+  const getIssue = s.gh.getIssue;
+  const withdrawn = [{ name: 'factory' }, { name: labels.STATES.draft }];
+  let changed = false;
+  s.gh.getIssue = async (...args) => {
+    if (!changed && s.fixer.jobs.has(s.key)) {
+      changed = true;
+      s.issues[7] = { ...s.issues[7], labels: withdrawn };
+    }
+    return getIssue(...args);
+  };
+  await s.fixer.tick();
+  await s.fixer.tick();
+  assert.ok(changed);
+  assert.deepEqual(s.issues[7].labels, withdrawn);
+  assert.equal(s.gh.calls.filter(([op]) => op === 'labels').length, labelWrites);
+  assert.equal(s.engineRuns.length, 2);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+});
+
+for (const outcome of ['checkpoint verification', 'provider deferral', 'provider cooldown']) {
+  test(`${outcome} preserves an externally changed checkpoint ticket`, async (t) => {
+    const s = localCheckFixture(t, () => {
+      if (outcome === 'provider cooldown') return { ok: false, stderr: 'quota exceeded', text: '' };
+      assert.fail('unexpected checkpoint repair');
+    });
+    await s.fixer.tick();
+    const labelWrites = s.gh.calls.filter(([op]) => op === 'labels').length;
+    const withdrawn = [{ name: 'factory' }, { name: labels.STATES.draft }];
+    const getIssue = s.gh.getIssue;
+    let changed = false;
+    let cooldownFetches = 0;
+    const withdraw = () => {
+      changed = true;
+      s.issues[7] = { ...s.issues[7], labels: withdrawn };
+    };
+    if (outcome === 'provider deferral') {
+      const refresh = s.fixer.providerUsage.refresh.bind(s.fixer.providerUsage);
+      s.fixer.providerUsage.refresh = async (cwd) => {
+        await refresh(cwd);
+        if (cwd) {
+          s.cfg.settings.engineRemainingPercent = { claude: 0 };
+          withdraw();
+        }
+      };
+    } else {
+      s.gh.getIssue = async (...args) => {
+        const issue = await getIssue(...args);
+        if (!changed && labels.stateOf(issue.labels) === 'working'
+          && (outcome !== 'provider cooldown' || (s.mem().cooldownUntil > Date.now() && ++cooldownFetches === 2))) {
+          withdraw();
+          return s.issues[7];
+        }
+        return issue;
+      };
+    }
+    await s.fixer.tick();
+    await s.fixer.tick();
+    assert.ok(changed);
+    assert.deepEqual(s.issues[7].labels, withdrawn);
+    assert.equal(s.gh.calls.filter(([op]) => op === 'labels').length, labelWrites + 1);
+    assert.equal(s.engineRuns.length, outcome === 'provider cooldown' ? 3 : 2);
+    assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  });
+}
+
+test('a checkpoint failure leaves an edited ticket alone at the needs-help write', async (t) => {
+  const s = localCheckFixture(t, () => assert.fail('repair ran without its saved workspace'));
+  await s.fixer.tick();
+  fs.renameSync(s.dir, s.dir + '-saved');
+  const labelWrites = s.gh.calls.filter(([op]) => op === 'labels').length;
+  const getIssue = s.gh.getIssue;
+  s.gh.getIssue = async (...args) => {
+    const issue = await getIssue(...args);
+    if (labels.stateOf(issue.labels) === 'working') s.issues[7] = { ...issue, body: 'Changed acceptance' };
+    return s.issues[7];
+  };
+  await s.fixer.tick();
+  assert.equal(s.issues[7].body, 'Changed acceptance');
+  assert.equal(labels.stateOf(s.issues[7].labels), 'working');
+  assert.equal(s.gh.calls.filter(([op]) => op === 'labels').length, labelWrites + 1);
+  assert.equal(s.engineRuns.length, 2);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+});
+
 test('a provider reserve deferral at launch preserves the checkpoint and spends no repair attempt', async (t) => {
   const s = localCheckFixture(t, (o) => {
     fs.writeFileSync(path.join(o.cwd, 'app.js'), 'fixed');
