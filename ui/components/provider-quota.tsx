@@ -43,13 +43,14 @@ export function ProviderQuota({ providers, engines, defaultEngine, cooldowns, on
         {rows.map(({ id, name, installed }) => {
           const { windows, more } = summarizeQuota(providers?.[id]?.windows);
           const selected = id === defaultEngine;
+          const canSelect = installed && !busy;
           const until = cooldowns?.[id];
           return (
             <li key={id} className="min-w-0">
-              <Button variant="ghost" size="xs" aria-pressed={selected} disabled={busy}
-                title={`Set ${name} as default engine`}
+              <Button variant="ghost" size="xs" aria-pressed={selected} disabled={!canSelect}
+                title={installed ? `Set ${name} as default engine` : undefined}
                 className="w-full justify-start px-1 aria-pressed:bg-sidebar-accent aria-pressed:text-sidebar-accent-foreground"
-                onClick={() => { if (!selected) run(() => factory().setSetting('defaultEngine', id)); }}>
+                onClick={() => { if (canSelect && !selected) run(() => factory().setSetting('defaultEngine', id)); }}>
                 <span className="flex size-3 shrink-0 items-center" aria-hidden="true">{selected && <Check />}</span>
                 <span className="min-w-0 flex-1 truncate text-left">{name}</span>
                 <span className={cn('shrink-0 font-normal', installed && until ? 'text-attention' : 'text-muted-foreground')}>

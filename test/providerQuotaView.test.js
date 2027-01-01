@@ -1,5 +1,10 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
+const { resolve } = require('node:path');
+const { compileFunction } = require('node:vm');
+const { buildSync } = require('esbuild');
+const React = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
 
 let quotaUsed, quotaResetCountdown, summarizeQuota;
 before(async () => {
@@ -57,4 +62,34 @@ test('reset countdown follows the clock and handles missing and elapsed resets',
   assert.equal(quotaResetCountdown(reset, reset), 'Reset due');
   assert.equal(quotaResetCountdown(reset, reset + 1000), 'Reset due');
   assert.equal(quotaResetCountdown(null, reset), null);
+});
+
+test('Factory regression 1: unavailable engines show quota with selection disabled', () => {
+  const { outputFiles: [bundle] } = buildSync({
+    absWorkingDir: resolve(__dirname, '..'), entryPoints: ['ui/components/provider-quota.tsx'],
+    bundle: true, packages: 'external', platform: 'node', write: false,
+  });
+  const component = { exports: {} };
+  // The client-only busy store has no server snapshot. Read its idle snapshot for this render.
+  const renderReact = { ...React, useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot() };
+  compileFunction(bundle.text, ['require', 'module'])(
+    (id) => id === 'react' ? renderReact : require(id), component,
+  );
+  const { ProviderQuota } = component.exports;
+  const resetsAt = Date.now() + 3600_000;
+  const claude = { id: 'claude', name: 'Claude Code', builtIn: true, canDraft: true, installed: false };
+  const aider = { id: 'aider', name: 'Aider', builtIn: true, canDraft: false, installed: true };
+  const markup = renderToStaticMarkup(React.createElement(ProviderQuota, {
+    engines: [claude, aider], defaultEngine: 'aider', onOpen() {},
+    providers: {
+      claude: { output: 0, windows: [{ ...windowAt('five_hour', 60), resetsAt }] },
+      codex: { output: 0, windows: [{ ...windowAt('codex · 300 min', 75), resetsAt }] },
+    },
+  }));
+
+  assert.match(markup, /40% used/);
+  assert.match(markup, /25% used/);
+  assert.equal([...markup.matchAll(/Resets in /g)].length, 2);
+  const engineButtons = [...markup.matchAll(/<button\b[^>]*aria-pressed="(?:true|false)"[^>]*>/g)].map(([button]) => button);
+  assert.deepEqual(engineButtons.map((button) => /\sdisabled=""/.test(button)), [true, true, false]);
 });
