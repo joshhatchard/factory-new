@@ -7,13 +7,14 @@ const { runFile } = require('./shell');
 async function captureRegion(dir, exec = runFile, platform = process.platform) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `capture-${Date.now()}.png`);
-  if (platform === 'darwin') {
-    // -i interactive (drag a region, or Space then click a window), -x no sound
-    await exec('screencapture', ['-i', '-x', file]);
-  } else {
-    // Development fallback (Linux): whole screen via ImageMagick.
-    await exec('import', ['-window', 'root', file]);
-  }
+  const mac = platform === 'darwin';
+  // On macOS, -i lets the user select a region and -x suppresses the sound.
+  const { code, stderr } = await (mac
+    ? exec('screencapture', ['-i', '-x', file], { timeoutMs: 120000 })
+    : exec('import', ['-window', 'root', file], { timeoutMs: 120000 }));
+  // macOS exits with status 1 and no diagnostic when the user presses Esc.
+  if (mac && code === 1 && !stderr?.trim()) return null;
+  if (code !== 0) throw new Error(stderr?.trim() || `Screenshot capture exited with status ${code}.`);
   return fs.existsSync(file) && fs.statSync(file).size > 0 ? file : null;
 }
 

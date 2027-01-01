@@ -108,7 +108,7 @@ class TicketService extends EventEmitter {
       );
       if (matches.length) {
         const parent = matches.find((item) => !tickets.partParent(item.body));
-        await this.refresh(appId);
+        await this.refreshAfterFiling(appId);
         return parent || await this.gh.getIssue(app.repo, tickets.partParent(matches[0].body));
       }
       let screenshotName = null;
@@ -133,6 +133,9 @@ class TicketService extends EventEmitter {
         labels: labels.withState([], 'drafting'),
       });
 
+      if (!Number.isSafeInteger(issue?.number) || issue.number <= 0) {
+        throw new Error('GitHub did not confirm a filed ticket.');
+      }
       this.pending = this.pending.filter((p) => p !== pendingItem);
       Object.assign(pendingItem, { number: issue.number, repo: app.repo, controller });
       this.writing.add(pendingItem);
@@ -173,8 +176,9 @@ class TicketService extends EventEmitter {
       }
       signal.throwIfAborted();
       const updated = await this.gh.updateIssue(app.repo, issue.number, fields);
+      if (updated?.number !== issue.number) throw new Error('GitHub did not confirm the ticket update.');
       this.cacheIssue(appId, updated);
-      await this.refresh(appId);
+      await this.refreshAfterFiling(appId);
       return signal.aborted ? null : updated;
     } catch (err) {
       if (signal.aborted) return null;
@@ -185,6 +189,11 @@ class TicketService extends EventEmitter {
       this.pending = this.pending.filter((p) => p !== pendingItem);
       this.emit('change');
     }
+  }
+
+  async refreshAfterFiling(appId) {
+    // A failed refresh does not undo a confirmed GitHub write.
+    await this.refresh(appId).catch((err) => console.error('Could not refresh filed ticket:', err.message));
   }
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.

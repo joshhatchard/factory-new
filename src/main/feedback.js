@@ -19,6 +19,7 @@ function setup(ctx) {
   let popup = null;
   let pendingShot = null;
   let capturing = false;
+  let submitting = false;
   let actions = 0;
   const ticketAction = (fn, allowDraft = false) => async (...args) => {
     if (ctx.updateHeld() && !(allowDraft && popup)) throw new Error("Factory is preparing to update.");
@@ -33,39 +34,62 @@ function setup(ctx) {
     if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
   }
 
-  async function startFeedback({ requestAccess = false } = {}) {
-    if (ctx.updateHeld() || capturing) return;
+  function draftWindow(event) {
+    if (!popup || popup.webContents !== event.sender) throw new Error('The feedback draft is no longer open.');
+    return popup;
+  }
+
+  async function attachScreenshot(event, { requestAccess = false, tryAnyway = false } = {}) {
+    const window = draftWindow(event);
+    if (capturing || submitting) throw new Error('Finish the current feedback action first.');
+    if (tryAnyway) trustScreenAccess = true;
+    const permission = screenPermission(systemPreferences);
+    if (!canCapture(permission) && !trustScreenAccess) {
+      screenNotice = 'blocked';
+      return attachment();
+    }
+    if (permission === 'not-determined' && !requestAccess && !trustScreenAccess) {
+      screenNotice = 'intro';
+      return attachment();
+    }
+
     capturing = true;
+    screenNotice = null;
     try {
-      const permission = screenPermission(systemPreferences);
-      console.log(`Feedback started (screen recording: ${permission})`);
-      if (!canCapture(permission) && !trustScreenAccess) {
-        // Asking again would only bring back the macOS prompt; offer the fix instead.
-        screenNotice = 'blocked';
-        openPopup(null);
-        return;
-      }
-      if (permission === 'not-determined' && !requestAccess && !trustScreenAccess) {
-        screenNotice = 'intro';
-        openPopup(null);
-        return;
-      }
-      screenNotice = null;
-      popup?.hide();
+      window.hide();
       const shot = await captureRegion(path.join(dataDir, 'captures'));
+      if (shot) pendingShot = shot;
       if (!shot && !trustScreenAccess && !canCapture(screenPermission(systemPreferences))) screenNotice = 'blocked';
-      openPopup(shot);
+      return attachment();
+    } catch (err) {
+      if (trustScreenAccess || canCapture(screenPermission(systemPreferences))) throw err;
+      screenNotice = 'blocked';
+      return attachment();
     } finally {
       capturing = false;
+      if (!window.isDestroyed()) {
+        window.show();
+        window.focus();
+      }
     }
   }
 
-  function openPopup(shot) {
-    pendingShot = shot;
-    if (popup && !popup.isDestroyed()) popup.close();
-    popup = new BrowserWindow({
+  function attachment() {
+    return { screenshot: pendingShot, screenNotice };
+  }
+
+  async function startFeedback() {
+    if (popup) {
+      if (!capturing) {
+        popup.show();
+        popup.focus();
+      }
+      return;
+    }
+    if (ctx.updateHeld()) return;
+    const opened = popup = new BrowserWindow({
       width: 520,
-      height: shot ? 620 : screenNotice ? 460 : 360,
+      height: 460,
       title: 'Give feedback',
       alwaysOnTop: true,
       resizable: true,
@@ -75,10 +99,25 @@ function setup(ctx) {
       backgroundColor: '#08090a',
       webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false },
     });
-    popup.loadFile(path.join(__dirname, '..', 'ui-dist', 'feedback.html'));
-    // The window being replaced closes late and must not forget this one.
-    const opened = popup;
-    opened.on('closed', () => { if (popup === opened) popup = null; });
+    opened.on('close', (event) => {
+      if (capturing || submitting) event.preventDefault();
+    });
+    opened.on('closed', () => {
+      popup = null;
+      pendingShot = null;
+      screenNotice = null;
+    });
+    try {
+      await opened.loadFile(path.join(__dirname, '..', 'ui-dist', 'feedback.html'));
+    } catch (err) {
+      if (opened.isDestroyed()) return;
+      opened.close();
+      throw err;
+    }
+  }
+
+  function startFromMenu() {
+    void startFeedback().catch((err) => notify('Could not open feedback', err.message));
   }
 
   function registerShortcut() {
@@ -87,7 +126,7 @@ function setup(ctx) {
     shortcutError = null;
     const pretty = prettyShortcut(accel);
     try {
-      if (!globalShortcut.register(accel, startFeedback)) shortcutError = `${pretty} is taken by another app. Pick another shortcut in Settings.`;
+      if (!globalShortcut.register(accel, startFromMenu)) shortcutError = `${pretty} is taken by another app. Pick another shortcut in Settings.`;
     } catch (err) {
       shortcutError = `${pretty || 'That'} is not a valid shortcut. Pick another in Settings.`;
     }
@@ -99,7 +138,8 @@ function setup(ctx) {
   }
 
   ipcMain.handle('feedback:start', () => startFeedback());
-  ipcMain.handle('feedback:init', () => {
+  ipcMain.handle('feedback:init', (event) => {
+    draftWindow(event);
     const cfg = getConfig();
     const running = cfg.apps.find((a) => ctx.manager.status(a.id) === 'running');
     return {
@@ -110,23 +150,23 @@ function setup(ctx) {
       screenNotice,
     };
   });
-  ipcMain.handle('feedback:submit', ticketAction(async (_e, { appId, comment, includeScreenshot }) => {
-    const shot = includeScreenshot ? pendingShot : null;
-    pendingShot = null;
-    popup?.close();
+  ipcMain.handle('feedback:submit', ticketAction(async (event, { appId, comment, includeScreenshot }) => {
+    const window = draftWindow(event);
+    if (capturing || submitting) throw new Error('Finish the current feedback action first.');
+    submitting = true;
+    let issue;
     try {
-      const issue = await service.file({ appId, comment, screenshotPath: shot });
-      if (!issue) return;
-      const state = getConfig().settings.autoApprove ? 'approved and queued' : 'waiting for your approval';
-      notify(`Ticket #${issue.number} filed`, `${issue.title} (${state})`);
-    } catch (err) {
-      notify('Could not file ticket', err.message);
+      issue = await service.file({ appId, comment, screenshotPath: includeScreenshot ? pendingShot : null });
+      if (!Number.isSafeInteger(issue?.number) || issue.number <= 0) {
+        throw new Error('GitHub did not confirm a filed ticket.');
+      }
+    } finally {
+      submitting = false;
     }
+    window.close();
+    notify(`Ticket #${issue.number} filed`, issue.title || 'Feedback filed on GitHub.');
   }, true));
-  ipcMain.handle('feedback:cancel', () => {
-    pendingShot = null;
-    popup?.close();
-  });
+  ipcMain.handle('feedback:cancel', (event) => draftWindow(event).close());
 
   ipcMain.handle('tickets:refresh', ticketAction((_e, appId) => (appId ? service.refresh(appId) : service.refreshAll())));
   ipcMain.handle('tickets:approve', ticketAction((_e, appId, n) => service.approve(appId, n)));
@@ -143,12 +183,9 @@ function setup(ctx) {
     return engines.list(custom).map((e) => ({ ...e, installed: !!have[e.id] }));
   });
   ipcMain.handle('feedback:screen-settings', () => shell.openExternal(SCREEN_SETTINGS_URL));
-  ipcMain.handle('feedback:request-screen', () => startFeedback({ requestAccess: true }));
-  ipcMain.handle('feedback:try-anyway', async () => {
-    trustScreenAccess = true;
-    popup?.close();
-    await startFeedback();
-  });
+  ipcMain.handle('feedback:attach', (event) => attachScreenshot(event));
+  ipcMain.handle('feedback:request-screen', (event) => attachScreenshot(event, { requestAccess: true }));
+  ipcMain.handle('feedback:try-anyway', (event) => attachScreenshot(event, { tryAnyway: true }));
   ipcMain.handle('feedback:relaunch', () => {
     if (ctx.updateHeld()) return;
     app.relaunch();
@@ -170,12 +207,12 @@ function setup(ctx) {
     start() {
       registerShortcut();
       poll();
-      if (process.env.FACTORY_DEV_FEEDBACK) setTimeout(startFeedback, 1500);
+      if (process.env.FACTORY_DEV_FEEDBACK) setTimeout(startFromMenu, 1500);
       timer = setInterval(poll, 60 * 1000);
     },
     updateBusy: () => !!popup || capturing || actions || service.refreshes.size,
     menuItems: () => [
-      { label: `Give feedback…  ${shortcutError ? '' : prettyShortcut(getConfig().settings.shortcut)}`.trim(), click: startFeedback },
+      { label: `Give feedback…  ${shortcutError ? '' : prettyShortcut(getConfig().settings.shortcut)}`.trim(), click: startFromMenu },
       ...(shortcutError ? [{ label: `⚠ Shortcut not working: open Settings`, click: () => ctx.showWindow('settings') }] : []),
     ],
     state: () => ({ ...service.state(), shortcutError, screenPermission: screenPermission(systemPreferences) }),

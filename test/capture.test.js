@@ -27,3 +27,10 @@ test('permission status decides whether to capture', () => {
   assert.equal(screenPermission({ getMediaAccessStatus: () => 'denied' }, 'linux'), 'unknown');
   assert.equal(screenPermission({ getMediaAccessStatus: () => { throw new Error('x'); } }, 'darwin'), 'unknown');
 });
+
+test('surfaces capture command failures and bounds the interactive wait', async () => {
+  await assert.rejects(captureRegion(tmpdir(), async (_bin, _args, options) => {
+    assert.ok(options.timeoutMs > 0);
+    return { code: 1, stderr: 'could not create image' };
+  }, 'darwin'), /could not create image/);
+});
