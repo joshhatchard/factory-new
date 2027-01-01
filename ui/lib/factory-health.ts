@@ -4,6 +4,7 @@ export type Tab = 'tickets' | 'app' | 'factory' | 'health' | 'settings';
 export type FactoryRoute =
   | { tab: Tab }
   | { tab: 'app'; appId: string }
+  | { tab: 'tickets'; appId: string }
   | { tab: 'tickets'; appId: string; number: number };
 
 export type HealthAction =
@@ -15,11 +16,13 @@ export function parseFactoryRoute(value: string): FactoryRoute {
   const [name, query] = value.replace(/^#/, '').replace(/^view=/, '').split('?');
   const params = new URLSearchParams(query);
   const appId = params.get('app');
-  const number = Number(params.get('ticket'));
   if (name === 'health' || name === 'factory' || name === 'settings') return { tab: name };
   if (name === 'app' || name === 'apps') return appId ? { tab: 'app', appId } : { tab: 'app' };
-  if (name === 'tickets' && appId && /^[1-9]\d*$/.test(params.get('ticket') || '') && Number.isSafeInteger(number)) {
-    return { tab: 'tickets', appId, number };
+  if (name === 'tickets' && appId) {
+    const ticket = params.get('ticket');
+    if (ticket === null) return { tab: 'tickets', appId };
+    const number = Number(ticket);
+    if (/^[1-9]\d*$/.test(ticket) && Number.isSafeInteger(number)) return { tab: 'tickets', appId, number };
   }
   return { tab: 'tickets' };
 }

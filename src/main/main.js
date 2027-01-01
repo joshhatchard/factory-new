@@ -358,7 +358,7 @@ async function start() {
   applyDock();
   for (const ext of extensions) ext.start?.();
   manager.startWatching();
-  if (cfg.selectedAppId) manager.start(cfg.selectedAppId);
+  // A saved selection is for the window. Starting a managed app requires a Start action.
   console.log('Factory ready');
 }
 

@@ -43,8 +43,7 @@ export function App() {
   // does not switch away from something half typed.
   if (app && app.id !== picked) setPicked(app.id);
   const selectApp = (id: string) => {
-    setPicked(id);
-    if (tab === 'factory' || tab === 'health') navigate({ tab: 'app', appId: id });
+    navigate({ tab: 'tickets', appId: id });
   };
   const addApp = async (engine?: SetupEngine) => {
     const added = await factory().addApp(engine);
