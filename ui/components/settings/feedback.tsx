@@ -12,7 +12,7 @@ const DEFAULT_SHORTCUT = 'Control+Alt+F';
 
 const PERMISSION: Record<string, string> = {
   granted: 'Allowed. Screenshots work.',
-  'not-determined': 'Not asked yet. macOS asks the first time you give feedback.',
+  'not-determined': 'Not asked yet. macOS asks the first time you take a feedback screenshot.',
 };
 
 function Shortcut({ shortcut, error }: { shortcut: string; error?: string | null }) {
