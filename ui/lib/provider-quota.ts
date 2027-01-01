@@ -3,8 +3,8 @@ import type { ProviderUsage } from './types';
 type QuotaWindow = ProviderUsage[string]['windows'][number];
 
 export const quotaProviders = [
-  { id: 'claude', name: 'Claude' },
-  { id: 'codex', name: 'GPT' },
+  { id: 'claude', name: 'Claude Code' },
+  { id: 'codex', name: 'Codex' },
 ] as const;
 
 const windowLabels: Readonly<Record<string, string>> = {
@@ -20,6 +20,18 @@ const windowLabels: Readonly<Record<string, string>> = {
 export function quotaUsed(window: QuotaWindow): number | null {
   const { fresh, remaining } = window;
   return fresh && Number.isFinite(remaining) && remaining >= 0 && remaining <= 100 ? 100 - remaining : null;
+}
+
+export function quotaResetCountdown(resetsAt: number | null, now: number): string | null {
+  if (resetsAt === null) return null;
+  if (resetsAt <= now) return 'Reset due';
+  const seconds = Math.ceil((resetsAt - now) / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return `Resets in ${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours) return `Resets in ${hours}h ${minutes % 60}m`;
+  if (minutes) return `Resets in ${minutes}m`;
+  return `Resets in ${seconds}s`;
 }
 
 export function summarizeQuota(windows: QuotaWindow[] = []) {
