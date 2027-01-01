@@ -1,9 +1,9 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
 
-let quotaUsed, summarizeQuota;
+let quotaUsed, quotaResetCountdown, summarizeQuota;
 before(async () => {
-  ({ quotaUsed, summarizeQuota } = await import('../ui/lib/provider-quota.ts'));
+  ({ quotaUsed, quotaResetCountdown, summarizeQuota } = await import('../ui/lib/provider-quota.ts'));
 });
 
 const windowAt = (name, remaining = 60, fresh = true) => ({ name, remaining, fresh, at: 10, resetsAt: 20 });
@@ -45,4 +45,16 @@ test('missing quota is empty and stale readings carry no used percentage', () =>
   assert.equal(windows[0].fresh, false);
   assert.equal(windows[0].used, null);
   assert.equal(windows[1].used, 20);
+});
+
+test('reset countdown follows the clock and handles missing and elapsed resets', () => {
+  const reset = 200_000_000;
+  assert.equal(quotaResetCountdown(reset, reset - 90_000_000), 'Resets in 1d 1h');
+  assert.equal(quotaResetCountdown(reset, reset - 5_700_000), 'Resets in 1h 35m');
+  assert.equal(quotaResetCountdown(reset, reset - 60_000), 'Resets in 1m');
+  assert.equal(quotaResetCountdown(reset, reset - 59_000), 'Resets in 59s');
+  assert.equal(quotaResetCountdown(reset, reset - 1), 'Resets in 1s');
+  assert.equal(quotaResetCountdown(reset, reset), 'Reset due');
+  assert.equal(quotaResetCountdown(reset, reset + 1000), 'Reset due');
+  assert.equal(quotaResetCountdown(null, reset), null);
 });

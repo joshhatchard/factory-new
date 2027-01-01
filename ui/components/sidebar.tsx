@@ -11,7 +11,7 @@ import { Switch } from '@/components/ui/switch';
 import { groupApps, ticketWorkStatus } from '@/lib/app-switcher';
 import { useCall } from '@/lib/calls';
 import { factory, usePrettyShortcut } from '@/lib/factory';
-import { clockTime, needsYouCount } from '@/lib/ticket-view';
+import { needsYouCount } from '@/lib/ticket-view';
 import type { AppInfo, Engine, FactoryState } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -138,19 +138,8 @@ export function Sidebar({ state, engines, appId, tab, onSelectApp, onAddApp, onT
         ))}
       </div>
       <div className="flex-1" />
-      <Separator />
-      <ul aria-label="Engines" className="flex max-h-24 flex-col overflow-y-auto px-2 text-xs">
-        {engines.filter((e) => e.installed).map((e) => {
-          const until = state.fixer?.cooldowns[e.id];
-          return (
-            <li key={e.id} className="flex justify-between gap-2 py-0.5">
-              <span className="truncate">{e.name}</span>
-              <span className={cn('shrink-0', until ? 'text-attention' : 'text-muted-foreground')}>{until ? `Resets ${clockTime(until)}` : 'Ready'}</span>
-            </li>
-          );
-        })}
-      </ul>
-      <ProviderQuota providers={state.fixer?.providers} onOpen={onOpenUsageLimits} />
+      <ProviderQuota providers={state.fixer?.providers} engines={engines} defaultEngine={settings.defaultEngine}
+        cooldowns={state.fixer?.cooldowns} onOpen={onOpenUsageLimits} />
       <div>
         <SettingSwitch name="autoApprove" label="Auto-approve" checked={settings.autoApprove} />
         <SettingSwitch name="autoMerge" label="Auto-merge" checked={settings.autoMerge} />
