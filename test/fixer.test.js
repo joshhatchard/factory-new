@@ -441,7 +441,7 @@ test('no changes -> needs help, no PR', async () => {
   assert.match(gh.calls.filter((c) => c[0] === 'comment').pop()[2], /without changing any files/);
 });
 
-test('failing checks get one retry, then the branch is pushed without a PR', async () => {
+test('failing checks get one retry, then the saved branch is queued without a PR', async () => {
   const { repos, fixer, gh, issues, engineRuns } = setup({
     checkCommand: 'exit 1',
     engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'y.txt'), String(Math.random())); return { ok: true, text: '' }; },
@@ -449,7 +449,7 @@ test('failing checks get one retry, then the branch is pushed without a PR', asy
   await fixer.tick();
   assert.equal(engineRuns.length, 2);
   assert.match(engineRuns[1].prompt, /failed/);
-  assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
+  assert.equal(labels.stateOf(issues[7].labels), 'approved');
   assert.ok(!gh.calls.some((c) => c[0] === 'pr'));
   assert.ok(sh(repos.root, '--git-dir', repos.remote, 'branch', '--list', 'factory/issue-7'));
 });
@@ -489,6 +489,238 @@ test('a real Claude five-hour limit requeues once behind its cooldown without sp
   assert.ok(s.fixer.memory['josh/app#7'].cooldownUntil > Date.now());
   await s.fixer.tick();
   assert.equal(s.engineRuns.length, 1, 'the persisted cooldown prevents a retry loop');
+});
+
+function localCheckFixture(t, repair) {
+  const branch = 'factory/issue-7';
+  const key = 'josh/app#7';
+  const command = 'node verify.js --exact';
+  const s = setup({ checkCommand: command, autoMerge: true, engine: (o) => {
+    if (o.mode === 'draft') return clean();
+    if (o.repairOf === 'checkpoint-local-check') return repair(o);
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'broken');
+    return { ok: true, text: 'done', usage: { outputTokens: 10 } };
+  } });
+  t.after(() => {
+    for (const dir of [s.repos.root, s.fixer.dataDir]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  s.cfg.settings.requireDiffReview = true;
+  s.issues[7].body = 'Change `app.js`';
+  s.fixer.installIfNeeded = async () => false;
+  s.fixer.shell = async (cmd, { cwd }) => {
+    assert.equal(cmd, command);
+    const pass = fs.readFileSync(path.join(cwd, 'app.js'), 'utf8') === 'fixed';
+    return { code: pass ? 0 : 1, stdout: '', stderr: '\x1b[31mexpected blue\x1b[0m\nAPI_KEY=fixture-secret\n' + 'x'.repeat(12000) };
+  };
+  return Object.assign(s, {
+    key, branch, command,
+    mem: () => s.fixer.memory[key],
+    remote: () => sh(s.repos.remote, 'rev-parse', branch),
+    dir: s.fixer.workspace(s.cfg.apps[0], 0, branch),
+  });
+}
+
+test('the scheduler continues an initial failing checkpoint and reviews the repaired SHA before exact-head CI', async (t) => {
+  const s = localCheckFixture(t, (o) => {
+    assert.equal(sh(o.cwd, 'rev-parse', 'HEAD'), original);
+    assert.equal(fs.readFileSync(path.join(o.cwd, 'app.js'), 'utf8'), 'broken');
+    assert.match(o.prompt, /node verify\.js --exact/);
+    assert.match(o.prompt, /expected blue/);
+    assert.match(o.prompt, /untrusted/i);
+    assert.ok(!o.prompt.includes('\x1b') && o.prompt.length < 9000);
+    assert.ok(!o.prompt.includes('fixture-secret'));
+    assert.match(o.prompt, /\[redacted\]/);
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'fixed');
+    return { ok: true, usage: { outputTokens: 10 } };
+  });
+  await s.fixer.tick();
+  const original = s.remote();
+  assert.equal(s.mem().checkpointHead, original);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.filter((o) => o.repairOf === 'checkpoint-local-check').length, 1);
+  const repaired = s.remote();
+  assert.notEqual(repaired, original);
+  assert.equal(sh(s.repos.remote, 'rev-parse', repaired + '^'), original);
+  assert.equal(s.mem().reviewedSha, repaired);
+  assert.match(s.engineRuns.find((o) => o.mode === 'draft').prompt, /^\+fixed$/m);
+  const pr = s.gh.pulls[s.mem().pr];
+  Object.assign(pr, { state: 'open', mergeable: true, head: { sha: repaired } });
+  let fresh = false;
+  const checked = [];
+  s.gh.checksState = async (_, sha) => {
+    checked.push(sha);
+    return sha === original || fresh ? 'success' : 'pending';
+  };
+  await s.fixer.mergeTick();
+  assert.ok(!s.gh.calls.some(([op]) => op === 'merge'));
+  fresh = true;
+  await s.fixer.mergeTick();
+  assert.deepEqual(checked, [repaired, repaired, repaired]);
+  assert.deepEqual(s.gh.calls.find(([op]) => op === 'merge'), ['merge', pr.number, repaired]);
+});
+
+async function runCheckpointAgain(s) {
+  const tick = s.fixer.tick;
+  let pass;
+  s.fixer.tick = () => (pass = tick.call(s.fixer));
+  try {
+    await s.fixer.runAgain(s.cfg.apps[0], 7);
+    await pass;
+  } finally {
+    s.fixer.tick = tick;
+  }
+}
+
+for (const outcome of ['no progress', 'two improvements']) {
+  test(`a failing checkpoint with ${outcome} stops across Run again and restart`, async (t) => {
+    let attempts = 0;
+    const s = localCheckFixture(t, (o) => {
+      attempts++;
+      if (outcome === 'two improvements') fs.writeFileSync(path.join(o.cwd, 'app.js'), `still broken ${attempts}`);
+      return { ok: true, usage: { outputTokens: 10 } };
+    });
+    await s.fixer.tick();
+    const original = s.remote();
+    await s.fixer.tick();
+    const first = s.remote();
+    assert.equal(s.mem().localRepair.attempts, 1);
+    if (outcome === 'two improvements') {
+      assert.notEqual(first, original);
+      assert.equal(s.mem().checkpointHead, first);
+      assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+    } else {
+      assert.equal(first, original);
+      assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+    }
+    s.fixer = new Fixer({ ...s.fixer, ledger: null, providerUsage: null });
+    await runCheckpointAgain(s);
+    await runCheckpointAgain(s);
+    await s.fixer.tick();
+    const expected = outcome === 'two improvements' ? 2 : 1;
+    assert.equal(attempts, expected);
+    assert.equal(s.mem().localRepair.attempts, expected);
+    assert.equal(s.mem().checkpointHead, s.remote());
+    assert.equal(sh(s.repos.remote, 'rev-list', '--count', `${original}..${s.remote()}`), String(expected === 2 ? 2 : 0));
+    assert.match(s.mem().blockedReason, outcome === 'no progress' ? /no tree changes/ : /two-attempt local repair limit/);
+    assert.ok(s.mem().blockedReason.includes(s.command));
+    assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  });
+}
+
+for (const drift of ['remote', 'dirty', 'missing', 'ticket', 'remote during repair', 'check scripts']) {
+  test(`local checkpoint repair preserves the saved branch after ${drift} drift`, async (t) => {
+    const moveRemote = () => {
+      const { cloud } = s.repos;
+      sh(cloud, 'fetch', '-q', 'origin', s.branch);
+      sh(cloud, 'checkout', '-qB', s.branch, `origin/${s.branch}`);
+      fs.writeFileSync(path.join(cloud, 'newer.txt'), 'newer');
+      sh(cloud, 'add', '-A');
+      sh(cloud, 'commit', '-qm', 'newer remote work');
+      sh(cloud, 'push', '-q', 'origin', s.branch);
+    };
+    const s = localCheckFixture(t, (o) => {
+      if (drift === 'remote during repair') moveRemote();
+      if (drift === 'check scripts') fs.writeFileSync(path.join(o.cwd, 'package.json'), '{"scripts":{"test":"true"}}');
+      fs.writeFileSync(path.join(o.cwd, 'app.js'), 'fixed');
+      return { ok: true };
+    });
+    if (drift === 'check scripts') s.issues[7].body = 'Change `app.js` and `package.json`';
+    await s.fixer.tick();
+    const original = s.remote();
+    if (drift === 'remote') moveRemote();
+    if (drift === 'dirty') fs.writeFileSync(path.join(s.dir, 'app.js'), 'someone else');
+    if (drift === 'missing') fs.renameSync(s.dir, s.dir + '-saved');
+    if (drift === 'ticket') s.issues[7].body = 'Changed acceptance';
+    await s.fixer.tick();
+    assert.equal(s.engineRuns.length, ['remote during repair', 'check scripts'].includes(drift) ? 3 : 2);
+    if (drift.startsWith('remote')) assert.equal(sh(s.repos.remote, 'show', `${s.branch}:newer.txt`), 'newer');
+    else assert.equal(s.remote(), original);
+    assert.equal(s.mem().checkpointHead, original);
+    assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+    assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  });
+}
+
+test('a provider reserve deferral at launch preserves the checkpoint and spends no repair attempt', async (t) => {
+  const s = localCheckFixture(t, (o) => {
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'fixed');
+    return { ok: true };
+  });
+  await s.fixer.tick();
+  const original = s.remote();
+  const refresh = s.fixer.providerUsage.refresh.bind(s.fixer.providerUsage);
+  s.fixer.providerUsage.refresh = async (cwd) => {
+    await refresh(cwd);
+    if (cwd) s.cfg.settings.engineRemainingPercent = { claude: 0 };
+  };
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 2);
+  assert.equal(s.mem().localRepair.attempts, 0);
+  assert.equal(s.remote(), original);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  s.fixer.providerUsage.refresh = refresh;
+  s.cfg.settings.engineRemainingPercent = {};
+  await s.fixer.tick();
+  assert.equal(s.mem().localRepair.attempts, 1);
+  assert.notEqual(s.remote(), original);
+  assert.ok(s.gh.calls.some(([op]) => op === 'pr'));
+});
+
+test('restart after interrupting a started local repair retains its attempt and leaves partial edits untouched', async (t) => {
+  const s = localCheckFixture(t, (o) => {
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'partial');
+    const job = s.fixer.jobs.get(s.key);
+    s.fixer.jobControllers.get(job).abort();
+    o.signal.throwIfAborted();
+  });
+  await s.fixer.tick();
+  const original = s.remote();
+  await s.fixer.tick();
+  assert.equal(s.mem().localRepair.attempts, 1);
+  assert.equal(s.mem().localRepair.started.head, original);
+  s.fixer = new Fixer({ ...s.fixer, ledger: null, providerUsage: null });
+  await s.fixer.releaseStaleClaims();
+  await s.fixer.tick();
+  await runCheckpointAgain(s);
+  assert.equal(s.engineRuns.length, 3);
+  assert.equal(s.mem().localRepair.attempts, 1);
+  assert.equal(s.remote(), original);
+  assert.equal(fs.readFileSync(path.join(s.dir, 'app.js'), 'utf8'), 'partial');
+  assert.match(s.mem().blockedReason, /interrupted.*counts toward the limit/i);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+});
+
+test('restart adopts a verified repair pushed just before interruption', async (t) => {
+  const s = localCheckFixture(t, (o) => {
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'fixed');
+    return { ok: true, usage: { outputTokens: 10 } };
+  });
+  await s.fixer.tick();
+  const original = s.remote();
+  const exec = s.fixer.exec;
+  s.fixer.exec = async (args, opts) => {
+    const result = await exec(args, opts);
+    if (args[0] === 'push' && result.code === 0) {
+      s.fixer.jobControllers.get(s.fixer.jobs.get(s.key)).abort();
+    }
+    return result;
+  };
+  await s.fixer.tick();
+  const saved = s.remote();
+  assert.notEqual(saved, original);
+  assert.equal(s.mem().checkpointHead, original);
+  assert.equal(s.mem().localRepair.started.next, saved);
+  assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
+  s.fixer = new Fixer({ ...s.fixer, exec, ledger: null, providerUsage: null });
+  await s.fixer.releaseStaleClaims();
+  await s.fixer.tick();
+  assert.equal(s.mem().checkpointHead, saved);
+  assert.equal(s.mem().reviewedSha, saved);
+  assert.equal(s.mem().localRepair.attempts, 1);
+  assert.deepEqual(s.engineRuns.map((o) => o.mode), ['fix', 'fix', 'fix', 'draft']);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
 });
 
 test('requeue after a post-push capacity block resumes the verified checkpoint without another fix', async () => {
