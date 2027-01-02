@@ -7,7 +7,8 @@ const git = require('./git');
 const { loadShellPath } = require('./shell');
 const { HELP, checkSetup, projectBranch } = require('./setup');
 const { AppManager } = require('./appManager');
-const { setup: setupUpdater, startupTrial, updateFiles } = require('./updater');
+const { setup: setupUpdater, startupTrial, updateFiles, clearOrphanMarker } = require('./updater');
+const errors = require('./errors');
 const { product } = require('../product');
 
 // The installed app and a copy run with `npm start` use separate data
@@ -23,6 +24,7 @@ const { shared: codexModels } = require('./codexModels');
 console.log(`Single-instance check: ${clearStaleLock(app.getPath('userData'))}`);
 
 const signedUpdates = product.supportsSelfUpdate && app.isPackaged && process.platform === 'darwin';
+if (signedUpdates && !process.env.FACTORY_UPDATE_TRIAL) clearOrphanMarker(updateFiles(app.getPath('userData')).marker);
 const pending = signedUpdates && !process.env.FACTORY_UPDATE_TRIAL
   && fs.existsSync(updateFiles(app.getPath('userData')).marker);
 const gotLock = !pending && app.requestSingleInstanceLock();
@@ -211,7 +213,22 @@ async function addApp(engine) {
   return entry;
 }
 
+// Every failed window request is logged in full and explained in plain words.
+function explainIpcErrors() {
+  const handle = ipcMain.handle.bind(ipcMain);
+  ipcMain.handle = (channel, listener) => {
+    const fail = (err) => { throw errors.surface(err, `Factory action ${channel}`); };
+    return handle(channel, (...args) => {
+      let result;
+      try { result = listener(...args); } catch (err) { fail(err); }
+      return typeof result?.then === 'function' ? result.then(undefined, fail) : result;
+    });
+  };
+}
+
 function registerIpc() {
+  explainIpcErrors();
+  ipcMain.handle('errors:details', (_e, message) => errors.detailsFor(String(message)));
   ipcMain.handle('state', () => state());
   ipcMain.handle('logs', (_e, id) => manager.runner(id)?.logs || []);
   ipcMain.handle('app:add', appAction((_e, engine) => addApp(engine)));
@@ -303,9 +320,9 @@ app.whenReady().then(async () => {
   try {
     await start();
   } catch (err) {
-    console.error('Factory failed to start:', err && err.stack ? err.stack : err);
+    const failure = errors.report(err, { what: 'Starting Factory' });
     if (trialLaunch) { app.exit(1); return; }
-    dialog.showErrorBox('Factory could not start', `${err && err.message}\n\nDetails are in ${log.path()}`);
+    dialog.showErrorBox('Factory could not start', `${failure.message}\n\nDetails are in ${errors.shortPath(log.path())}`);
   }
 });
 

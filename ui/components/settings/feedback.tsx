@@ -1,4 +1,5 @@
 // The feedback shortcut and the screen recording permission.
+import { CopyDetails } from '@/components/copy-details';
 import { useState, type KeyboardEvent } from 'react';
 import { CallButton } from '@/components/call-button';
 import { SettingRow } from '@/components/setting-row';
@@ -44,7 +45,7 @@ function Shortcut({ shortcut, error }: { shortcut: string; error?: string | null
           <Button variant="ghost" size="sm" disabled={busy || shortcut === DEFAULT_SHORTCUT} onClick={() => save(DEFAULT_SHORTCUT)}>Reset to {original}</Button>
         </div>
       </SettingRow>
-      {error && <p role="alert" className="text-xs text-failed">{error}</p>}
+      {error && <p role="alert" className="text-xs text-failed">{error}<CopyDetails message={error} /></p>}
       <p className="text-xs text-muted-foreground">Give feedback is also in the menu bar.</p>
     </>
   );

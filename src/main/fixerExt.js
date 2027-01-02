@@ -3,6 +3,7 @@ const { app: electronApp, ipcMain, Notification } = require('electron');
 const { Fixer } = require('./fixer');
 const { FactoryReports } = require('./factoryReports');
 const { ActionNotifications } = require('./actionNotifications');
+const { surface, report } = require('./errors');
 
 function setup(ctx) {
   const { getConfig, saveConfig, broadcast, dataDir } = ctx;
@@ -71,17 +72,18 @@ function setup(ctx) {
     if (ctx.updateHeld()) return { error: 'Factory is preparing to update.' };
     manual++;
     try { await action(app, Number(number), arg); return { ok: true }; }
-    catch (err) { return { error: err.message }; }
+    catch (err) { return { error: surface(err, `Factory action ${channel} on ticket #${number}`).message }; }
     finally { manual--; }
   });
   onTicket('fixer:run-again', (app, n) => fixer.runAgain(app, n));
   onTicket('fixer:fix-again', (app, n, note) => fixer.fixAgain(app, n, note));
   onTicket('fixer:acknowledge-impact', (app, n, id) => fixer.acknowledgeImpact(app, n, id), ctx.isMainWindowSender);
 
+  const tick = () => fixer.tick().catch((err) => report(err, { what: 'Starting ticket work', retries: true }));
   const toggle = (key) => () => {
     getConfig().settings[key] = !getConfig().settings[key];
     saveConfig();
-    if (key !== 'fixerPaused' || !getConfig().settings[key]) fixer.tick().catch(() => {});
+    if (key !== 'fixerPaused' || !getConfig().settings[key]) tick();
   };
 
   electronApp.on('will-quit', () => fixer.stop());
@@ -100,7 +102,7 @@ function setup(ctx) {
     },
     state: () => fixer.state(),
     onSettings: (key) => {
-      if (['autoMerge', 'fixerPaused'].includes(key) || /^codex\w+Model$/.test(key)) fixer.tick().catch(() => {});
+      if (['autoMerge', 'fixerPaused'].includes(key) || /^codex\w+Model$/.test(key)) tick();
     },
   };
 }

@@ -4,7 +4,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { DESTINATION, EXECUTABLE, STAMP, SYSTEM_ENV, SHA, verifyPair, verifyReleasePair } = require('./mac');
+const { DESTINATION, EXECUTABLE, SYSTEM_ENV, SHA, installedRevision, verifyPair, verifyReleasePair } = require('./mac');
+const rawFs = require('./rawFs').promises;
 const { exists, swap, waitFor, writeJson } = require('./transaction');
 const { mode, VERSION } = require('../product');
 
@@ -53,7 +54,7 @@ async function runHelper([workspace, oldPid, revision], dataDir) {
     destination: DESTINATION, workspace, revision, launch,
     verify: async (installed, staged, target) => {
       if (mode === 'release') return verifyReleasePair(installed, staged, pending.installed, target);
-      if ((await fs.readFile(path.join(installed, STAMP), 'utf8')).trim() !== pending.installed) {
+      if (await installedRevision(installed) !== pending.installed) {
         throw new Error('The installed revision changed during handoff.');
       }
       await verifyPair(installed, staged, target, workspace, Buffer.from(pending.certificate, 'base64'));
@@ -67,7 +68,7 @@ async function runHelper([workspace, oldPid, revision], dataDir) {
   await writeJson(receipt, result);
   if (result.recovery) return; // Keep the startup interlock and recovery bundle.
   await fs.unlink(marker);
-  await fs.rm(workspace, { recursive: true, force: true }).catch(() => {});
+  await rawFs.rm(workspace, { recursive: true, force: true }).catch(() => {});
   try { (await launch(DESTINATION)).release(); } catch {}
 }
 

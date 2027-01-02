@@ -2,14 +2,16 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const { createWriteStream, writeFileSync } = require('node:fs');
+const { createWriteStream, writeFileSync, readFileSync, existsSync, unlinkSync } = require('node:fs');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const {
   DESTINATION, EXECUTABLE, STAMP, SHA, TOOL_PATH, SYSTEM_ENV, command, certificate, verifyPair, sign, signingIdentity,
-  bundleVersion, verifyReleaseBundle, verifyReleasePair, unpackRelease,
+  installedRevision, bundleVersion, verifyReleaseBundle, verifyReleasePair, unpackRelease,
 } = require('../update/mac');
 const { exists, waitFor, writeJson } = require('../update/transaction');
+const rawFs = require('../update/rawFs').promises;
+const { report, note, inspect, shortPath } = require('./errors');
 const { mode, UPDATE_DISTRIBUTION, VERSION, releaseTag, releaseAsset, newerVersion } = require('../product');
 
 const { repo: REPO, channel: CHANNEL, arch: ARCH } = UPDATE_DISTRIBUTION;
@@ -19,6 +21,13 @@ const MAX_STAGING_FAILURES = 3;
 // How often a staged update looks for an idle moment to swap in.
 const IDLE_MS = 15 * 1000;
 const MAX_DOWNLOAD = 512 * 1024 * 1024;
+const STEP_NAMES = {
+  'installed-build': 'Reading the installed Factory version',
+  check: 'Checking for a Factory update',
+  stage: 'Preparing the Factory update',
+  handoff: 'Handing over to the update helper',
+};
+const removeTree = (dir) => rawFs.rm(dir, { recursive: true, force: true });
 
 function github(args, options) {
   return command('gh', ['api', '--hostname', 'github.com', ...args], {
@@ -90,7 +99,7 @@ async function build(revision, root) {
   await command('/usr/bin/tar', ['-xzf', archive, '--strip-components', '1', '-C', source], {
     message: 'Could not unpack the verified Factory source.',
   });
-  const env = { PATH: TOOL_PATH, HOME: home, TMPDIR: root, CSC_IDENTITY_AUTO_DISCOVERY: 'false' };
+  const env = { PATH: TOOL_PATH, HOME: home, TMPDIR: root, CSC_IDENTITY_AUTO_DISCOVERY: 'false', FACTORY_BUILD_COMMIT: revision };
   const steps = [
     ['npm', ['ci', '--no-audit', '--no-fund'], 'Dependency installation failed. Check Node and registry access.'],
     ['npm', ['run', 'ui:build'], 'Factory UI build failed.'],
@@ -100,14 +109,18 @@ async function build(revision, root) {
     await new Promise((resolve, reject) => {
       const child = spawn(file, args, {
         env,
-        cwd: source, detached: true, stdio: 'ignore',
+        cwd: source, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       });
+      // The end of the output is the only evidence of why a build failed.
+      let output = '';
+      for (const stream of [child.stdout, child.stderr]) stream?.on('data', (data) => { output = (output + data).slice(-4000); });
+      const failed = (code) => Object.assign(new Error(message), { code, stderr: output });
       const timer = setTimeout(() => {
         try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-        reject(new Error(message));
+        reject(failed('ETIMEDOUT'));
       }, 5 * 60 * 1000);
-      child.on('error', () => { clearTimeout(timer); reject(new Error(message)); });
-      child.on('exit', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error(message)); });
+      child.on('error', (err) => { clearTimeout(timer); reject(new Error(message, { cause: err })); });
+      child.on('close', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(failed(code)); });
     });
   }
   const dist = path.join(source, 'dist');
@@ -126,19 +139,20 @@ function errorReason(err) {
     : /^SIG[A-Z0-9]+$/.test(signal ?? '') ? signal : null;
 }
 
+// Names the step that failed and keeps the original error as its cause.
 async function updateStep(label, action) {
   try {
     return await action();
   } catch (err) {
     if (err instanceof UpdateStepError) throw err;
     const reason = errorReason(err);
-    throw new UpdateStepError(`${label} failed${reason ? ` (${reason})` : ''}.`);
+    throw Object.assign(new UpdateStepError(`${label} failed${reason ? ` (${reason})` : ''}.`, { cause: err }), { updateStep: label });
   }
 }
 
 async function cleanup(label, action, failures) {
   try { await updateStep(label, action); }
-  catch (err) { failures.push(err.message); }
+  catch (err) { failures.push(err); }
 }
 
 async function stage({ revision, root, workspace, destination, buildBundle = build, copy, readCertificate, signBundle, verify }) {
@@ -223,7 +237,7 @@ function updateSource(route, {
       const candidate = await unpack(archive, unpacked);
       await verifyRelease(destination, candidate, installed, update.revision);
       await fs.rename(candidate, path.join(workspace, 'Candidate.app'));
-      await fs.rm(unpacked, { recursive: true, force: true });
+      await removeTree(unpacked);
       await fs.unlink(archive);
       return {};
     },
@@ -231,17 +245,7 @@ function updateSource(route, {
   if (route === 'local') return {
     checking: 'Checking canonical main and required CI.',
     preparing: 'Building and verifying the signed update.',
-    async installed(destination) {
-      // A build copied in by hand has no stamp: that is an unknown revision, not a file access problem.
-      const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8').catch((err) => {
-        if (err.code !== 'ENOENT') throw err;
-        throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'missing-stamp' });
-      })).trim();
-      if (!SHA.test(installed)) {
-        throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'unknown-revision' });
-      }
-      return installed;
-    },
+    installed: (destination) => installedRevision(destination),
     async find(installed) {
       const revision = await findRevision(installed);
       return revision && { revision };
@@ -258,11 +262,11 @@ function updateSource(route, {
           readCertificate: certificate, signBundle: sign, verify: verifyPair,
         });
       } catch (err) {
-        failures.push(err.message);
+        failures.push(err);
       } finally {
-        await cleanup('Remove local build workspace', () => fs.rm(root, { recursive: true, force: true }), failures);
+        await cleanup('Remove local build workspace', () => removeTree(root), failures);
       }
-      if (failures.length) throw new UpdateStepError(failures.join(' '));
+      if (failures.length) throw Object.assign(failures[0], { also: failures.slice(1) });
       return { certificate: cert.toString('base64') };
     },
   };
@@ -279,6 +283,22 @@ function updateFiles(dataDir) {
 
 async function readReceipt(file) {
   try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return null; }
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; }
+}
+
+// A handoff marker whose workspace is gone can never finish, and it stops
+// Factory from starting. Safe to run before the app does.
+function clearOrphanMarker(marker) {
+  try {
+    const { workspace } = JSON.parse(readFileSync(marker, 'utf8'));
+    if (typeof workspace !== 'string' || existsSync(workspace)) return false;
+    unlinkSync(marker);
+    console.log(`Cleared an update marker whose workspace is gone: ${shortPath(workspace)}`);
+    return true;
+  } catch { return false; }
 }
 
 function updateWait(phase, apps, idle) {
@@ -306,6 +326,7 @@ function updateWait(phase, apps, idle) {
 function setup(ctx, {
   route = mode, source = updateSource(route), destination = DESTINATION, platform = process.platform,
   arch = process.arch, execPath = process.execPath, spawnHelper = spawn,
+  tempDir = destination === DESTINATION ? os.tmpdir() : null,
 } = {}) {
   const available = !!source && ctx.app.isPackaged && platform === 'darwin'
     && (route !== 'release' || arch === ARCH) && execPath === path.join(destination, EXECUTABLE);
@@ -327,11 +348,14 @@ function setup(ctx, {
   let checkedAt = null;
   let phase = 'unchecked';
   let failure = null;
+  let severity = 'routine';
   let stagingFailure = null;
   const status = (text, failed = false, nextPhase = 'unchecked', evidence = null) => {
     phase = nextPhase;
+    if (failed) note(text, undefined, { what: 'Factory update', step: nextPhase });
     waitPhase = ['available', 'staged'].includes(phase) ? phase : null;
     failure = evidence;
+    if (!failed) severity = 'routine';
     message = text;
     error = failed;
     ctx.broadcast();
@@ -341,8 +365,63 @@ function setup(ctx, {
     const saved = await readReceipt(stagedFile);
     stagedAt = null;
     if (!saved) return;
-    if (stagingDir(saved.workspace)) await fs.rm(saved.workspace, { recursive: true, force: true }).catch(() => {});
+    if (stagingDir(saved.workspace)) await removeTree(saved.workspace).catch((err) => console.warn(`Could not remove a staged update: ${shortPath(err.message)}`));
     await fs.unlink(stagedFile).catch(() => {});
+  }
+
+  // Removes workspaces and build folders an earlier run left behind. Anything
+  // holding a previous app bundle, or still referenced, is kept.
+  async function sweepLeftovers() {
+    const keep = new Set([(await readReceipt(stagedFile))?.workspace, (await readReceipt(marker))?.workspace]);
+    const backup = (await readReceipt(receipt))?.backup;
+    if (backup) keep.add(path.dirname(backup));
+    let removed = 0;
+    async function sweep(parent, pattern, stale) {
+      for (const name of await fs.readdir(parent).catch(() => [])) {
+        const dir = path.join(parent, name);
+        if (!pattern.test(name) || keep.has(dir)) continue;
+        try {
+          const info = await fs.lstat(dir);
+          if (!info.isDirectory() || info.uid !== process.getuid() || !(await stale(dir, info))) continue;
+          await removeTree(dir);
+          removed++;
+        } catch (err) { console.warn(`Could not clear a leftover update folder: ${shortPath(err.message)}`); }
+      }
+    }
+    await sweep(path.dirname(destination), /^\.factory-update-\w+$/, async (dir) => !(await exists(path.join(dir, 'Previous.app'))));
+    if (tempDir) await sweep(tempDir, /^factory-build-\w+$/, async (_dir, info) => Date.now() - info.mtimeMs > 60 * 60 * 1000);
+    if (removed) console.log(`Cleared ${removed} leftover update folder(s).`);
+  }
+
+  // A marker left while this Factory is running normally has no helper behind it.
+  async function clearStaleHandoff() {
+    const pending = await readReceipt(marker);
+    const workspace = stagingDir(pending?.workspace) ? pending.workspace : null;
+    if (workspace && await exists(path.join(workspace, 'Previous.app'))) {
+      throw Object.assign(new Error('An update handoff did not finish.'), { explain: {
+        cause: `an earlier update stopped part way. The previous app is saved in ${shortPath(workspace)}.`,
+        action: `Check Factory works, then delete ${shortPath(marker)} to allow updates again.`,
+        severity: 'urgent',
+      } });
+    }
+    if (pending && workspace && await exists(workspace) && pending.pid !== process.pid && alive(pending.pid)) {
+      throw Object.assign(new Error('Another update handoff is running.'), { explain: {
+        cause: `another Factory process (${pending.pid}) is still handing over an update.`, action: 'Factory checks again automatically.',
+      } });
+    }
+    await fs.unlink(marker);
+    console.log('Cleared a stale update handoff marker.');
+  }
+
+  // Failures that clearing leftover state or simply trying again can fix.
+  function healable(err) {
+    const { code, path: file } = inspect(err);
+    if (['EBUSY', 'ENOTEMPTY', 'network', 'timeout'].includes(code)) return true;
+    return code === 'ENOENT' && !!file && ownedPath(file);
+  }
+
+  function ownedPath(file) {
+    return /\/(\.factory-update-|factory-build-)\w/.test(file) || file.startsWith(ctx.dataDir + path.sep);
   }
 
   // A candidate staged earlier, even before a relaunch, if it is still the
@@ -358,6 +437,20 @@ function setup(ctx, {
   async function poll() {
     if (!enabled() || running || handedOff || ctx.isQuitting()) return;
     running = true;
+    try {
+      await sweepLeftovers().catch((err) => console.warn(`Could not clear leftover update files: ${shortPath(err.message)}`));
+      // One automatic retry, then the error is shown with what was tried.
+      if (await run(false)) {
+        await sweepLeftovers().catch(() => {});
+        await run(true);
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  // Resolves true when the failure should be retried straight away.
+  async function run(retried) {
     const attempt = generation;
     const permitted = () => enabled() && attempt === generation && !ctx.isQuitting();
     let workspace;
@@ -369,10 +462,12 @@ function setup(ctx, {
     let code = 'handoff-pending';
     let previous;
     let staging = false;
+    let retry = false;
+    let problem = null;
     const failures = [];
-    let evidence = {};
+    let origin = {}; // route and cause of an installed-build failure
     try {
-      if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
+      if (await exists(marker)) await clearStaleHandoff();
       step = 'installed-build';
       code = 'step-failed';
       revision = null;
@@ -386,14 +481,14 @@ function setup(ctx, {
       if (!revision) {
         await discardStaged();
         status(previous?.revision === installed && !previous.blocked ? previous.message : 'Factory is up to date.', false, 'current');
-        return;
+        return false;
       }
       if (previous?.blocked && previous.revision === revision) {
         await discardStaged();
         status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: previous.stagingFailures ? 'stage' : 'install', code: 'install-blocked' });
-        return;
+        return false;
       }
-      if (!permitted()) return;
+      if (!permitted()) return false;
       let ready = await reusableStaged(update);
       if (!ready) {
         step = 'stage';
@@ -411,17 +506,17 @@ function setup(ctx, {
       const { proof } = ready;
       keep = true;
       const waitForApps = () => status('Update staged. It installs when managed apps stop or Factory relaunches.', false, 'staged');
-      if (!permitted()) return;
-      if (ctx.updateRunnersActive()) return waitForApps();
+      if (!permitted()) return false;
+      if (ctx.updateRunnersActive()) { waitForApps(); return false; }
       sealed = true;
       ctx.setUpdateHold(true);
       status('Update staged.', false, 'staged');
       const drained = await waitFor(() => !permitted() || (ctx.updateIdle() && !ctx.updateRunnersActive()), 120000);
-      if (!permitted()) return;
+      if (!permitted()) return false;
       if (!drained) {
-        if (ctx.updateRunnersActive()) return waitForApps();
-        status('Factory jobs did not finish in time. The update will retry later.', true, 'drain-retry');
-        return;
+        if (ctx.updateRunnersActive()) waitForApps();
+        else status('Factory jobs did not finish within two minutes. The update retries automatically.', true, 'drain-retry');
+        return false;
       }
       step = 'check';
       const latest = await source.find(installed);
@@ -429,9 +524,9 @@ function setup(ctx, {
       if (!latest || latest.revision !== revision || latest.id !== update.id) {
         keep = false;
         status('The available update changed while staging. Factory will retry.', true, 'changed');
-        return;
+        return false;
       }
-      if (!permitted()) return;
+      if (!permitted()) return false;
       step = 'handoff';
       // From here the handoff owns the workspace.
       keep = false;
@@ -443,7 +538,7 @@ function setup(ctx, {
       });
       helper.on('error', () => {});
       if (!(await waitFor(() => exists(path.join(workspace, 'ready')), 5000))) throw new Error('The signed update helper could not start.');
-      if (!permitted()) return;
+      if (!permitted()) return false;
       writeFileSync(path.join(workspace, 'armed'), '', { flag: 'wx' });
       handedOff = true;
       helper.unref();
@@ -452,17 +547,21 @@ function setup(ctx, {
     } catch (err) {
       if (step === 'installed-build' && route === 'local' && err.reason === 'missing-stamp') {
         installed = null;
-        status('The local build stamp is missing. Run the signed bootstrap to enable updates.', true, 'bootstrap-required');
+        const explained = report(err, { what: STEP_NAMES[step], step });
+        severity = explained.severity;
+        status(explained.message, true, 'bootstrap-required');
       } else if (err instanceof UpdateCiPending) {
         checkedAt = Date.now();
         status(`${err.message} Factory checks again automatically.`, false, 'ci');
       } else {
         // The step alone does not say why the installed build could not be read.
         if (step === 'installed-build') {
-          const cause = err.reason ?? errorReason(err);
-          evidence = { route, ...(cause ? { cause } : {}) };
+          const cause = err.reason ?? inspect(err).system ?? errorReason(err);
+          origin = { route, ...(cause ? { cause } : {}) };
         }
-        failures.push(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message);
+        problem = err;
+        retry = !retried && permitted() && healable(err);
+        if (retry) console.warn(`Update attempt failed, clearing leftovers and retrying: ${shortPath(err.stack || err.message)}`);
       }
     } finally {
       if (!handedOff) {
@@ -470,26 +569,35 @@ function setup(ctx, {
         if (ownsMarker) await cleanup('Remove update handoff marker', () => fs.unlink(marker), failures);
         if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
         const beforeCleanup = failures.length;
-        if (workspace && !keep) {
-          await cleanup('Remove update workspace', () => fs.rm(workspace, { recursive: true, force: true }), failures);
+        if (workspace && (!keep || retry)) {
+          await cleanup('Remove update workspace', () => removeTree(workspace), failures);
           await fs.unlink(stagedFile).catch(() => {});
         }
-        if (failures.length) {
-          const detail = failures.join(' ');
+        if (failures.length) retry = false; // a failed clean-up is shown with the error
+        if (!retry && (problem || failures.length)) {
+          const tried = retried ? 'Factory cleared leftover update files and retried once' : '';
+          const describe = (err) => report(err.updateStep ? err.cause : err, {
+            what: err.updateStep || /^(.+?) failed \(/.exec(err.message)?.[1] || STEP_NAMES[step], step, tried, retries: true,
+            owned: ownedPath(inspect(err).path || ''),
+          });
+          const described = [...(problem ? [problem] : []), ...failures].map(describe);
+          const detail = described.map((item) => item.message).join(' ');
+          const evidence = { step: staging ? 'stage' : step, code: staging ? 'step-failed' : code, ...origin, at: Date.now() };
+          severity = described.some((item) => item.severity === 'urgent') ? 'urgent' : 'routine';
           if (staging || failures.length > beforeCleanup) {
             const count = previous?.revision === revision && Number.isInteger(previous.stagingFailures)
               ? previous.stagingFailures + 1 : 1;
             const blocked = count >= MAX_STAGING_FAILURES || failures.length > beforeCleanup;
-            const summary = blocked ? 'Staging stopped for this update. See the self-update guide.'
+            const summary = blocked ? `Factory stopped trying to prepare this update after ${count} failed attempt(s). The next commit on main is tried afresh.`
               : `Staging attempt ${count} of ${MAX_STAGING_FAILURES} failed. Factory checks again automatically.`;
             stagingFailure = { revision, blocked, stagingFailures: count, message: summary, detail };
             await cleanup('Save update result', () => writeJson(receipt, stagingFailure), failures);
-            status(`${summary} ${failures.join(' ')}`, true, 'failed', { step: 'stage', code: 'step-failed', at: Date.now() });
-          } else status(detail, true, 'failed', { step, code, ...evidence, at: Date.now() });
+            status(`${summary} ${detail}`, true, 'failed', { ...evidence, step: 'stage' });
+          } else status(detail, true, 'failed', evidence);
         }
       }
-      running = false;
     }
+    return retry;
   }
 
   return {
@@ -505,19 +613,19 @@ function setup(ctx, {
         stagedAt: active && phase === 'staged' ? stagedAt : null,
         jobsDraining: active && phase === 'staged' && !ctx.updateIdle(),
       };
-      return { updater: { health, available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
+      return { updater: { health, available, revision, mode: route, error: active && error, severity, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
     },
     start() {
       if (!available) return;
       // The installed executable and the stamp beside it are independent of
       // any candidate. This local read also works with automatic updates off.
       if (route === 'local') {
-        void fs.readFile(path.join(destination, STAMP), 'utf8').then((stamp) => {
-          if (!installed && SHA.test(stamp.trim())) {
-            installed = stamp.trim();
+        void installedRevision(destination).then((current) => {
+          if (!installed) {
+            installed = current;
             ctx.broadcast();
           }
-        }).catch(() => {});
+        }).catch((err) => console.warn(`Could not read the installed build stamp: ${shortPath(err.message)}`));
       }
       const timer = setInterval(poll, POLL_MS);
       const first = setTimeout(poll, 10000);
@@ -547,12 +655,12 @@ async function startupTrial(dataDir) {
   if (!trial || trial !== pending.workspace || !/^\/Applications\/\.factory-update-[\w]+$/.test(trial)
       || process.execPath !== path.join(DESTINATION, EXECUTABLE)
       || !mode || route !== mode) {
-    throw new Error('Factory has a pending update handoff. See the self-update guide if it does not finish.');
+    throw new Error(`Factory could not start because an update handoff is pending and does not match this launch. Quit Factory and open it again. If it repeats, delete ${shortPath(marker)}.`);
   }
   if (route === 'release') {
     if (!VERSION.test(pending.revision)) throw new Error('Invalid Factory release handoff.');
     await verifyReleaseBundle(DESTINATION, pending.revision);
-  } else if ((await fs.readFile(path.join(DESTINATION, STAMP), 'utf8')).trim() !== pending.revision) {
+  } else if (await installedRevision(DESTINATION) !== pending.revision) {
     throw new Error('Installed Factory does not match the pending update revision.');
   }
   return async () => {
@@ -563,4 +671,4 @@ async function startupTrial(dataDir) {
   };
 }
 
-module.exports = { setup, startupTrial, updateFiles, eligibleRevision, eligibleRelease, verifyBootstrap, stage, updateSource, updateWait };
+module.exports = { setup, clearOrphanMarker, startupTrial, updateFiles, eligibleRevision, eligibleRelease, verifyBootstrap, stage, updateSource, updateWait };

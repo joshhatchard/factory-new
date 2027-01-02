@@ -1,11 +1,12 @@
 // A text field that saves on blur or Enter. While someone is typing it shows
 // their text, so a state broadcast never overwrites it.
+import { CopyDetails } from '@/components/copy-details';
 import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { SettingRow } from '@/components/setting-row';
 import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { errorText } from '@/lib/calls';
+import { errorText, toastError } from '@/lib/calls';
 import { text, type Parsed } from '@/lib/parse';
 import { cn } from '@/lib/utils';
 
@@ -46,7 +47,7 @@ export function SavedField<T extends string | number = string>({ label, descript
       setDraft((now) => (now === draft ? null : now));
       setStatus({ text: 'Saved' });
     } catch (err) {
-      toast.error(errorText(err));
+      toastError(errorText(err));
     } finally {
       saving.current = null;
     }
@@ -74,7 +75,7 @@ export function SavedField<T extends string | number = string>({ label, descript
     />
   );
   const note = (
-    <span role="status" className={cn('text-xs', status?.bad ? 'text-failed' : 'text-muted-foreground')}>{status?.text}</span>
+    <span role="status" className={cn('text-xs', status?.bad ? 'text-failed' : 'text-muted-foreground')}>{status?.text}{status?.bad && <CopyDetails message={status.text} />}</span>
   );
 
   if (row) {

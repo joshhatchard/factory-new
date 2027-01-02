@@ -25,7 +25,7 @@ class ActionNotifications {
         this.delivered = new Set(ids);
       } catch (error) {
         this.delivered = error.code === 'ENOENT' ? new Set() : null;
-        if (!this.delivered) this.onError('Factory could not read its action alert receipts.');
+        if (!this.delivered) this.onError(`Factory could not read its action alert receipts (${this.file}), so alerts are off until it is fixed or deleted: ${error.message}`);
       }
     }
     if (!this.delivered || this.delivered.has(id)) return false;
@@ -35,8 +35,8 @@ class ActionNotifications {
       fs.writeFileSync(`${this.file}.tmp`, JSON.stringify([...this.delivered]), { mode: 0o600 });
       fs.renameSync(`${this.file}.tmp`, this.file);
       return true;
-    } catch {
-      this.onError('Factory could not save its action alert receipt.');
+    } catch (error) {
+      this.onError(`Factory could not save its action alert receipt, so this alert was not shown: ${error.message}`);
       return false;
     }
   }
@@ -49,7 +49,7 @@ class ActionNotifications {
         || (action.pr != null && !validNumber(action.pr))
         || typeof action.request !== 'string' || !action.request.trim() || !this.reserve(action.id)) return;
     try { this.app.dock?.bounce('informational'); }
-    catch { this.onError('Factory could not bounce the Dock icon.'); }
+    catch (error) { this.onError(`Factory could not bounce the Dock icon: ${error.message}`); }
     try {
       if (!this.Notification?.isSupported()) return;
       const { appId, ticket, pr, repo } = action;
@@ -68,8 +68,8 @@ class ActionNotifications {
       notice.once('failed', release);
       this.active.add(notice);
       try { notice.show(); } catch (error) { release(); throw error; }
-    } catch {
-      this.onError('Factory could not show an action notification.');
+    } catch (error) {
+      this.onError(`Factory could not show an action notification: ${error.message}`);
     }
   }
 
