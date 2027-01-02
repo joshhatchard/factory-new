@@ -44,7 +44,10 @@ test('an action alerts once across polls and restarts, and click only navigates'
   assert.deepEqual(f.targets, []);
   f.shown[0].emit('click');
   assert.deepEqual(f.targets, [{ appId: 'fixture', ticket: 7, pr: 12, repo: 'demo/fixture' }]);
-  restarted.publish({ ...f.action, id: 'b'.repeat(64), kind: 'inspect-ci' });
+  // A hold that is not on the alert list stays quiet until it stalls.
+  restarted.publish({ ...f.action, id: 'c'.repeat(64), kind: 'inspect-ci' });
+  assert.equal(f.shown.length, 1);
+  restarted.publish({ ...f.action, id: 'b'.repeat(64), kind: 'repair-exhausted' });
   assert.equal(f.shown.length, 2);
   assert.equal(f.bounces.length, 2);
 });

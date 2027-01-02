@@ -3,6 +3,8 @@ const path = require('node:path');
 
 const validId = (id) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
 const validNumber = (number) => Number.isSafeInteger(number) && number > 0;
+// Only these interrupt. Other holds stay visible, and alert if they stall.
+const ALERT_KINDS = new Set(['remove-secret', 'approve-impact', 'inspect-impact', 'repair-exhausted', 'factory-blocked', 'stalled']);
 
 class ActionNotifications {
   constructor({ app, Notification, dataDir, platform = process.platform, navigate, onError = () => {} }) {
@@ -40,15 +42,18 @@ class ActionNotifications {
   }
 
   publish(action) {
-    if (this.platform !== 'darwin' || !validId(action?.id) || !validNumber(action.ticket)
-        || (action.pr != null && !validNumber(action.pr)) || !action.appId || !action.repo
+    // A Factory-wide block belongs to no ticket.
+    const general = action?.kind === 'factory-blocked' && action.ticket == null;
+    if (this.platform !== 'darwin' || !validId(action?.id) || !ALERT_KINDS.has(action.kind)
+        || (!general && (!validNumber(action.ticket) || !action.appId || !action.repo))
+        || (action.pr != null && !validNumber(action.pr))
         || typeof action.request !== 'string' || !action.request.trim() || !this.reserve(action.id)) return;
     try { this.app.dock?.bounce('informational'); }
     catch { this.onError('Factory could not bounce the Dock icon.'); }
     try {
       if (!this.Notification?.isSupported()) return;
       const { appId, ticket, pr, repo } = action;
-      const reference = `${repo} #${ticket}${pr ? `, PR #${pr}` : ''}`;
+      const reference = general ? 'Factory' : `${repo} #${ticket}${pr ? `, PR #${pr}` : ''}`;
       const notice = new this.Notification({
         title: action.kind === 'approve-impact' ? 'Factory needs your acknowledgement' : 'Factory needs your help',
         body: `${reference}\n${action.request}`,
@@ -68,15 +73,17 @@ class ActionNotifications {
     }
   }
 
-  poll(apps, memory) {
+  poll(apps, memory, factoryAlert = null) {
+    if (factoryAlert) this.publish(factoryAlert);
     for (const [key, entry] of Object.entries(memory)) {
-      const action = entry.actionRequired;
-      if (!action || entry.cancelled || entry.cancelRequested || entry.outcomeRecorded || entry.pullClosed
-          || key !== `${action.repo}#${action.ticket}`
-          || !apps.some((app) => app.id === action.appId && app.repo === action.repo)) continue;
-      this.publish(action);
+      if (entry.cancelled || entry.cancelRequested || entry.outcomeRecorded || entry.pullClosed) continue;
+      for (const action of [entry.actionRequired, entry.stallAlert]) {
+        if (!action || key !== `${action.repo}#${action.ticket}`
+            || !apps.some((app) => app.id === action.appId && app.repo === action.repo)) continue;
+        this.publish(action);
+      }
     }
   }
 }
 
-module.exports = { ActionNotifications };
+module.exports = { ActionNotifications, ALERT_KINDS };

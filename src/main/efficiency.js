@@ -68,16 +68,18 @@ class UsageLedger {
   }
 }
 
+// A failed call is not an attempt when it demonstrably did no work: it ended
+// within seconds, reported zero tokens, or the provider refused it on a limit.
+const UNSTARTED_MS = 5000;
+
 function unpaidFailure(run) {
   if (run.outcome !== 'failed') return false;
-  const usage = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
   const noPositiveCache = (!Number.isFinite(run.cacheReadTokens) || run.cacheReadTokens <= 0)
     && (!Number.isFinite(run.cacheWriteTokens) || run.cacheWriteTokens <= 0);
   const explicitZeroWork = Number.isFinite(run.inputTokens) && run.inputTokens === 0
     && Number.isFinite(run.outputTokens) && run.outputTokens === 0 && noPositiveCache;
-  const noUsage = usage.every((key) => !Number.isFinite(run[key]));
   const quotaDenied = /rate.limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(String(run.reason || ''));
-  return explicitZeroWork || (quotaDenied && noUsage);
+  return quotaDenied || explicitZeroWork || (Number.isFinite(run.durationMs) && run.durationMs < UNSTARTED_MS);
 }
 
 // This is deliberately based on persisted observations only. An absent usage

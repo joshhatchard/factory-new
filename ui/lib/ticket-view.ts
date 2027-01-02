@@ -252,6 +252,7 @@ function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, ctx: TicketC
   if (mem.cancelError) return needs('Cancellation unconfirmed', 'Factory could not confirm cancellation.', mem.cancelError, ['retry-cancellation'], { waiting: true });
   if (mem.cancelRequested) return { ...working('Factory is cancelling this ticket.', 'Factory is waiting for the worker to stop, then it will confirm closure with GitHub.', 'Cancelling'), status: 'Cancelling', waiting: true };
   if (ticket.closed) return done('Closed', 'closed', 'This ticket is closed.', 'Nothing to do.');
+  if (mem.stallAlert) return needs('Stalled', mem.stallAlert.reason, 'Factory has not seen any progress.', mem.pr ? ['open-pr'] : []);
   if (job?.phase === 'local-checks') return { ...working('Waiting for local checks.', `${job.step}. Factory continues automatically when this step finishes.`, job.step), waiting: true };
   if (job) return working('An engine is working on this ticket.', job.step, job.step);
   if (mem.actionRequired) {

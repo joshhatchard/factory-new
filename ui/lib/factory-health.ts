@@ -158,6 +158,7 @@ function ticketDiagnosis(state: FactoryState, appId: string, repo: string, ticke
   function diagnose(): Diagnosis {
     if (mem.cancelError) return need('Factory could not confirm cancellation.');
     if (mem.cancelRequested) return waiting('Factory is confirming cancellation.');
+    if (mem.stallAlert) return need(mem.stallAlert.reason, mem.pr ? review : open);
     if (job) {
       const stage = mem.timeline?.slice().reverse().find((row) => row.local && row.endedAt == null);
       if (stage?.progressAt != null && now - stage.progressAt >= 300_000) {
@@ -246,6 +247,8 @@ export function diagnoseFactory(state: FactoryState, now: number) {
   const items: HealthItem[] = [];
   const updater = updaterDiagnosis(state);
   if (updater) items.push({ id: 'updater', subject: 'Factory updater', ...updater });
+  const blocked = state.fixer?.factoryAlert;
+  if (blocked) items.push({ id: 'factory', subject: 'Factory', group: 'needs', reason: blocked.request });
   for (const app of state.apps) {
     if (!app.repo) continue;
     const source = state.tickets?.[app.id];

@@ -439,9 +439,13 @@ test('a ticket label picks the engine', async () => {
   assert.equal(engineRuns[0].engineId, 'codex');
 });
 
-test('no changes -> needs help, no PR', async () => {
-  const { fixer, gh, issues } = setup({ engine: () => ({ ok: true, text: 'Nothing to do' }) });
+test('no changes -> one different retry, then needs help, no PR', async () => {
+  const { fixer, gh, issues, engineRuns } = setup({ engine: () => ({ ok: true, text: 'Nothing to do' }) });
   await fixer.tick();
+  assert.equal(labels.stateOf(issues[7].labels), 'approved');
+  await fixer.tick();
+  assert.doesNotMatch(engineRuns[0].prompt, /previous attempt/);
+  assert.match(engineRuns[1].prompt, /previous attempt[\s\S]+changed no files[\s\S]+Nothing to do/);
   assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
   assert.ok(!gh.calls.some((c) => c[0] === 'pr'));
   assert.match(gh.calls.filter((c) => c[0] === 'comment').pop()[2], /without changing any files/);
@@ -579,7 +583,7 @@ async function runCheckpointAgain(s) {
 }
 
 for (const outcome of ['no progress', 'two improvements']) {
-  test(`a failing checkpoint with ${outcome} stops across Run again and restart`, async (t) => {
+  test(`a failing checkpoint with ${outcome} stops after two attempts, and Run again changes the prompt`, async (t) => {
     let attempts = 0;
     const s = localCheckFixture(t, (o) => {
       attempts++;
@@ -591,25 +595,23 @@ for (const outcome of ['no progress', 'two improvements']) {
     await s.fixer.tick();
     const first = s.remote();
     assert.equal(s.mem().localRepair.attempts, 1);
-    if (outcome === 'two improvements') {
-      assert.notEqual(first, original);
-      assert.equal(s.mem().checkpointHead, first);
-      assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
-    } else {
-      assert.equal(first, original);
-      assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
-    }
+    assert.equal(first === original, outcome === 'no progress');
+    assert.equal(s.mem().checkpointHead, first);
+    assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
     s.fixer = new Fixer({ ...s.fixer, ledger: null, providerUsage: null });
-    await runCheckpointAgain(s);
-    await runCheckpointAgain(s);
     await s.fixer.tick();
-    const expected = outcome === 'two improvements' ? 2 : 1;
-    assert.equal(attempts, expected);
-    assert.equal(s.mem().localRepair.attempts, expected);
-    assert.equal(s.mem().checkpointHead, s.remote());
-    assert.equal(sh(s.repos.remote, 'rev-list', '--count', `${original}..${s.remote()}`), String(expected === 2 ? 2 : 0));
+    assert.equal(attempts, 2);
+    assert.match(s.engineRuns.at(-1).prompt, /previous targeted repair did not fix/);
+    assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+    assert.equal(s.mem().actionRequired.kind, 'repair-exhausted');
+    await s.fixer.tick();
+    assert.equal(attempts, 2, 'stopped until a person acts');
     assert.match(s.mem().blockedReason, outcome === 'no progress' ? /no tree changes/ : /two-attempt local repair limit/);
     assert.ok(s.mem().blockedReason.includes(s.command));
+    await runCheckpointAgain(s);
+    assert.equal(attempts, 3);
+    assert.match(s.engineRuns.at(-1).prompt, /previous targeted repair did not fix/);
+    assert.equal(s.mem().checkpointHead, s.remote());
     assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
   });
 }
@@ -1287,12 +1289,19 @@ test('a usage limit during the fresh review retries only the review', async () =
   assert.equal(s.mem().reviewVerdict, 'clean');
 });
 
-test('a review repair that fails local checks is not pushed', async () => {
-  const s = await prWithConcerns({ repair: repairFile, review: clean }, { checkCommand: 'test ! -f repair.txt' });
+test('a review repair that fails local checks is not pushed, and is retried once with the failure', async () => {
+  const s = await prWithConcerns({ repair: (o) => repairFile(o), review: clean }, { checkCommand: 'test ! -f repair.txt' });
   const before = s.head();
   await s.tick();
   assert.equal(s.head(), before);
+  assert.equal(s.mem().reviewRepairStatus, null);
+  await s.tick();
+  await s.tick();
+  assert.equal(s.calls.repair, 2);
+  assert.match(s.engineRuns.at(-1).prompt, /last repair attempt failed[\s\S]+test ! -f repair\.txt/);
+  assert.equal(s.head(), before);
   assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.equal(s.mem().actionRequired.kind, 'repair-exhausted');
   assert.equal(s.calls.review, 1);
 });
 

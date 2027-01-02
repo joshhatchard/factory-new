@@ -31,14 +31,15 @@ function setup(ctx) {
     app: electronApp, Notification, dataDir,
     onError: (message) => console.warn(message),
     navigate: ({ appId, ticket, repo }) => {
-      if (getConfig().apps.some((app) => app.id === appId && app.repo === repo)) {
+      if (!ticket) ctx.showWindow('health');
+      else if (getConfig().apps.some((app) => app.id === appId && app.repo === repo)) {
         ctx.showWindow(`tickets?app=${encodeURIComponent(appId)}&ticket=${ticket}`);
       }
     },
   });
   fixer.on('change', broadcast);
   fixer.on('change', () => {
-    if (!fixer.choosing && !ctx.isQuitting()) alerts.poll(getConfig().apps, fixer.memory);
+    if (!fixer.choosing && !ctx.isQuitting()) alerts.poll(getConfig().apps, fixer.memory, fixer.factoryAlert);
   });
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));
   fixer.on('merged', ({ app }) => {

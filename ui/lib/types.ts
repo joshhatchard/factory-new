@@ -149,6 +149,7 @@ export interface Memory {
     next: string;
     request: string;
   } | null;
+  stallAlert?: { reason: string } | null;
   outcomeRecorded?: boolean;
   outcome?: string;
   mergedAt?: number;
@@ -229,5 +230,6 @@ export interface FactoryState {
     usage: Record<string, Usage>;
     providers?: ProviderUsage;
     memory: Record<string, Memory>;
+    factoryAlert?: { request: string } | null;
   };
 }
