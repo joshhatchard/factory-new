@@ -1,3 +1,4 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useEffect, useState } from 'react';
 import { SavedField } from '@/components/saved-field';
 import { SettingRow } from '@/components/setting-row';
@@ -30,12 +31,13 @@ export function General({ state }: { state: FactoryState }) {
         ? state.updater.mode === 'release' ? `Version ${state.updater.revision}` : `Revision ${state.updater.revision.slice(0, 12)}`
         : undefined}>
         <span role="status" className={state.updater.error ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
-          {updateStatusText(state.updater)}
+          {updateStatusText(state.updater)}{state.updater.error && <CopyDetails message={state.updater.message} />}
         </span>
       </SettingRow>}
       <SettingRow title="GitHub" description={login === null ? 'Run gh auth login in Terminal, then reopen Settings.' : 'Used through the GitHub CLI.'}>
         <span className={login === null ? 'text-xs text-failed' : 'text-xs text-muted-foreground'}>
           {login === undefined ? 'Checking…' : login ? `Signed in as ${login}` : 'Not signed in'}
+          {login === null && <CopyDetails message="GitHub CLI is not signed in" />}
         </span>
       </SettingRow>
       <SavedField row label="Check for new commits (seconds)" description="15 or more." inputClassName="w-28" value={String(settings.pollSeconds)}

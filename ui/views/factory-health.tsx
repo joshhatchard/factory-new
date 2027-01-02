@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { CallButton } from '@/components/call-button';
+import { CopyDetails } from '@/components/copy-details';
 import { FactoryReportAction } from '@/components/factory-report-action';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -112,6 +113,7 @@ export function FactoryHealthView({ state, refresh, navigate }: {
                         )}
                       </div>
                       <p className="text-sm">{reason}</p>
+                      {id === 'updater' && state.updater?.error && <p className="text-xs text-failed">{state.updater.message}<CopyDetails message={state.updater.message} /></p>}
                       {tried && <p className="text-xs text-muted-foreground">{tried}</p>}
                       {action ? <NextAction action={action} navigate={navigate} /> : <p className="text-xs text-muted-foreground">No action needed</p>}
                       {evidence?.length ? (

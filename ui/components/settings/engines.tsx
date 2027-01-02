@@ -1,4 +1,5 @@
 // Which coding engine does the work, and any you have added yourself.
+import { CopyDetails } from '@/components/copy-details';
 import { useId, useState, type FormEvent } from 'react';
 import { CallButton } from '@/components/call-button';
 import { EngineSelect } from '@/components/engine-select';
@@ -67,7 +68,7 @@ function CustomEngines({ settings, engines }: { settings: Settings; engines: Eng
         {field('command', 'Engine command', 'Command, e.g. opencode run', 'min-w-72 flex-1 font-mono')}
         <Button type="submit" variant="outline" disabled={busy}>{busy && <Spinner />}Add engine</Button>
       </form>
-      {problem && <p role="alert" className="text-xs text-failed">{problem}</p>}
+      {problem && <p role="alert" className="text-xs text-failed">{problem}<CopyDetails message={problem} /></p>}
     </div>
   );
 }

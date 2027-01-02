@@ -1,3 +1,4 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useId } from 'react';
 import { SavedField } from '@/components/saved-field';
 import { SettingRow } from '@/components/setting-row';
@@ -33,7 +34,7 @@ function CodexModel({ settingKey, title, value, codex }: {
   const missing = !!value && !!codex?.known && !listed.includes(value);
   return (
     <SettingRow id={id} title={title}
-      description={missing ? <span role="alert" className="text-failed">{value} is not on your account's model list. Factory uses the best available instead.</span> : undefined}>
+      description={missing ? <span role="alert" className="text-failed">{value} is not on your account's model list. Factory uses the best available instead.<CopyDetails message={`${value} is not on your account's model list`} /></span> : undefined}>
       <Select value={value || AUTO} disabled={busy}
         onValueChange={(next) => run(() => factory().setSetting(settingKey, next === AUTO ? '' : next))}>
         <SelectTrigger id={id} size="sm"><SelectValue /></SelectTrigger>

@@ -1,7 +1,7 @@
 // The running app's own output. Follows new lines only when already at the end.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { errorText } from '@/lib/calls';
+import { errorText, toastError } from '@/lib/calls';
 import { factory } from '@/lib/factory';
 import type { LogEntry } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -29,7 +29,7 @@ function useAppLog(appId: string): Line[] {
     // The snapshot already holds any line that arrived before it did.
     factory().logs(appId).then(
       (all) => live && setLines(all.slice(-MAX_LINES).map(number)),
-      (err) => toast.error(errorText(err)),
+      (err) => toastError(errorText(err)),
     );
     return () => {
       live = false;

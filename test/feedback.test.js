@@ -188,7 +188,7 @@ test('one submission stays open until confirmed, routes by app, and survives a G
   assert.match(payload.body, /Keep these draft words/);
   finishUpdate();
   await filing;
-  assert.equal(service.state().tickets.factory.error, 'GitHub refresh unavailable');
+  assert.equal(service.state().tickets.factory.error, 'Loading tickets for owner/factory-fork failed: GitHub refresh unavailable. Factory kept the last list it loaded. Factory retries automatically.');
   assert.equal(popup.isDestroyed(), true);
   assert.equal(notifications[0].title, 'Ticket #42 filed');
   assert.equal(gh.createIssue.mock.callCount(), 1);

@@ -6,6 +6,7 @@ const { makeGh } = require('./github');
 const { TicketService } = require('./ticketService');
 const engines = require('./engines');
 const { prettyShortcut } = require('./config');
+const { report, note } = require('./errors');
 
 function setup(ctx) {
   const { getConfig, broadcast, dataDir } = ctx;
@@ -117,7 +118,7 @@ function setup(ctx) {
   }
 
   function startFromMenu() {
-    void startFeedback().catch((err) => notify('Could not open feedback', err.message));
+    void startFeedback().catch((err) => notify('Could not open feedback', report(err, { what: 'Opening feedback' }).message));
   }
 
   function registerShortcut() {
@@ -129,6 +130,7 @@ function setup(ctx) {
       if (!globalShortcut.register(accel, startFromMenu)) shortcutError = `${pretty} is taken by another app. Pick another shortcut in Settings.`;
     } catch (err) {
       shortcutError = `${pretty || 'That'} is not a valid shortcut. Pick another in Settings.`;
+      note(shortcutError, err, { what: 'Registering the feedback shortcut' });
     }
     if (shortcutError) {
       console.error(`Feedback shortcut: ${shortcutError}`);

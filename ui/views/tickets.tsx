@@ -1,6 +1,8 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
+import { toastError } from '@/lib/calls';
 import { CallButton } from '@/components/call-button';
 import { EngineLog } from '@/components/engine-log';
 import { TicketList } from '@/components/ticket-list';
@@ -17,7 +19,7 @@ type TidyResult = { number: number; ok: boolean; error?: string };
 async function tidyAll(appId: string) {
   const results = await factory().invoke<TidyResult[]>('tickets:tidy-all', appId);
   const failed = results.filter((r) => !r.ok);
-  if (failed.length) toast.error(`Tidied ${results.length - failed.length} of ${results.length}. ${failed.map((f) => `#${f.number}: ${f.error}`).join(' ')}`);
+  if (failed.length) toastError(`Tidied ${results.length - failed.length} of ${results.length}. ${failed.map((f) => `#${f.number}: ${f.error}`).join(' ')}`);
   else toast.success(results.length === 1 ? 'Tidied 1 ticket.' : `Tidied ${results.length} tickets.`);
 }
 
@@ -82,7 +84,7 @@ export function TicketsView({ state, app, engines, active, requestedTicket, onOp
           </CallButton>
         </header>
         {notices.map((notice) => (
-          <p key={String(notice)} role="alert" className="border-b border-attention/30 bg-attention/5 px-4 py-2 break-words">{notice}</p>
+          <p key={String(notice)} role="alert" className="border-b border-attention/30 bg-attention/5 px-4 py-2 break-words">{notice}{notice === data?.error && <CopyDetails message={String(notice)} />}{notice === state.shortcutError && <CopyDetails message={String(notice)} />}</p>
         ))}
         <div ref={list} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
           {groups.length ? (
