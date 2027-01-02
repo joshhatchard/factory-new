@@ -362,6 +362,14 @@ test('updater records bounded failure evidence from the failed operation', async
   assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
 });
 
+test('a missing build stamp asks for the signed bootstrap', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-stamp-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { updateSource } = require('../src/main/updater');
+  await assert.rejects(updateSource('local').installed(path.join(root, 'Factory.app')),
+    { message: 'Installed revision is unknown. Run the signed bootstrap.' });
+});
+
 test('local staging distinguishes a partial copy, a missing stamp directory and signing failure', async (t) => {
   const { root } = await releaseFixture(t);
   const workspace = path.join(root, 'stage');
