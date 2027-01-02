@@ -362,6 +362,27 @@ test('updater records bounded failure evidence from the failed operation', async
   assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
 });
 
+test('an unreadable installed build records its route and cause', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-cause-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'Factory.app');
+  const ctx = {
+    app: { isPackaged: true }, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, broadcast: () => {},
+  };
+  const failureFrom = async (source) => {
+    const updater = setup(ctx, { route: 'local', platform: 'darwin', destination, execPath: path.join(destination, EXECUTABLE), source });
+    await updater.onSettings('selfUpdate');
+    const { at, ...failure } = updater.state().updater.health.failure;
+    return failure;
+  };
+  const expected = { step: 'installed-build', code: 'step-failed', route: 'local' };
+  assert.deepEqual(await failureFrom(updateSource('local')), { ...expected, cause: 'unknown-revision' });
+  assert.deepEqual(await failureFrom({
+    installed: async () => { throw Object.assign(new Error('/Users/alice'), { code: 'EACCES' }); },
+  }), { ...expected, cause: 'EACCES' });
+});
+
 test('a missing build stamp asks for the signed bootstrap', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-stamp-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

@@ -67,6 +67,8 @@ const UPDATE_STEPS = new Map([
   ['stage', 'Preparing the candidate'], ['handoff', 'Handing off the update'], ['install', 'Installing the update'],
 ]);
 const UPDATE_CODES = new Set(['step-failed', 'handoff-pending', 'install-blocked']);
+const UPDATE_ROUTES = new Set(['local', 'release']);
+const UPDATE_CAUSE = /^(unknown-revision|exit \d{1,3}|[A-Z][A-Z0-9_]{1,24})$/;
 
 class FactoryReports {
   constructor({ gh, version }) {
@@ -107,22 +109,25 @@ class FactoryReports {
   }
 
   async previewUpdater(owner, health) {
-    const { step, code, at } = health?.failure || {};
+    const { step, code, at, route, cause } = health?.failure || {};
     if (health?.phase !== 'failed' || !UPDATE_STEPS.has(step) || !UPDATE_CODES.has(code)) {
       throw new Error('No updater failure is available to report.');
     }
     const build = health.installed;
+    const knownCause = typeof cause === 'string' && UPDATE_CAUSE.test(cause) ? cause : null;
     const details = [
       ...(typeof this.version === 'string' && VERSION.test(this.version) ? [`Factory version: ${this.version}`] : []),
       ...(typeof build === 'string' && (VERSION.test(build) || /^[a-f0-9]{40}$/.test(build)) ? [`Installed build: ${build}`] : []),
       `Failed step: ${UPDATE_STEPS.get(step)}`,
       `Reason code: ${code}`,
+      ...(UPDATE_ROUTES.has(route) ? [`Update route: ${route}`] : []),
+      ...(knownCause ? [`Cause: ${knownCause}`] : []),
       ...(Number.isSafeInteger(at) && at > 0 && at <= 8.64e15 ? [`Observed at (UTC): ${new Date(at).toISOString()}`] : []),
     ];
     return this.prepare(owner, {
       title: `Factory updater failure: ${UPDATE_STEPS.get(step)}`,
       body: details.join('\n') + '\n\n### What did you observe?\n',
-      signature: `<!-- factory-bug-report: factory-app/updater/${step}/${code} `,
+      signature: `<!-- factory-bug-report: factory-app/updater/${step}/${code}${knownCause ? `/${knownCause}` : ''} `,
       match: true,
     });
   }

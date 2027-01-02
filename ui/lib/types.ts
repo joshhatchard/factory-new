@@ -202,6 +202,8 @@ export interface UpdaterHealth {
   failure?: {
     step: 'installed-build' | 'check' | 'stage' | 'handoff' | 'install';
     code: 'step-failed' | 'handoff-pending' | 'install-blocked';
+    route?: 'local' | 'release';
+    cause?: string;
     at?: number;
   } | null;
   managedAppIds?: string[];
