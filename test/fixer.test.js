@@ -1906,8 +1906,11 @@ test('a confidently new blocker gets a targeted repair and only the clean checke
   const review = s.engineRuns.at(-1);
   assert.equal(review.mode, 'draft');
   assert.ok(!review.sessionId);
-  assert.match(review.prompt, /diff --git a\/blue.txt/);
+  // The re-review sees the listed blocker and the repaired hunks only.
+  assert.match(review.prompt, /re-review of a targeted repair/);
+  assert.match(review.prompt, /loses the selection/);
   assert.match(review.prompt, /diff --git a\/second.txt/);
+  assert.doesNotMatch(review.prompt, /diff --git a\/blue.txt|diff --git a\/repair.txt/);
   s.gh.pulls.checks = 'pending';
   await s.tick();
   assert.equal(s.merges().length, 0);
@@ -1918,21 +1921,39 @@ test('a confidently new blocker gets a targeted repair and only the clean checke
 });
 
 for (const [name, next, reason] of [
-  ['unchanged A', [blockerA], /same blocker/],
-  ['reworded A', [{ ...blockerA, text: 'Saved data is lost on deletion.', identity: undefined }], /could not tell/],
-  ['mixed A and B', [blockerA, blockerB], /same blocker/],
-  ['new B at the paid call cap', [blockerB], /new blockers.*paid calls/i],
+  ['unchanged A', [blockerA], /round limit.*blocker remains unresolved/i],
+  ['reworded A', [{ ...blockerA, text: 'Saved data is lost on deletion.', identity: undefined }], /round limit.*blocker remains unresolved/i],
+  ['mixed A and B', [blockerA, blockerB], /round limit.*blocker remains unresolved/i],
 ]) {
-  test(`${name} holds without another repair call`, async () => {
-    const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: () => findings(...next) }, { autoMerge: true });
-    s.cfg.settings.ticketAttemptLimit = name.includes('cap') ? 5 : 6;
-    await s.tick(); await s.tick();
-    assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  test(`${name} gets a second, different repair and then holds at the cap`, async () => {
+    // One regression per listed blocker.
+    const repair = (o, calls) => {
+      const result = repairFile(o, calls);
+      fs.appendFileSync(path.join(o.cwd, `test/repair-${calls.repair}.test.js`), `require('node:test')('Factory regression 2: repair ${calls.repair}', () => {});\n`);
+      return result;
+    };
+    const s = await prWithConcerns({ initial: findings(blockerA), repair, review: () => findings(...next) }, { autoMerge: true });
+    s.cfg.settings.ticketAttemptLimit = 10;
+    await s.tick(); await s.tick(); await s.tick(); await s.tick();
+    const repairs = s.engineRuns.filter((o) => o.reviewRepair);
+    assert.equal(repairs.length, 2, s.mem().blockedReason);
+    assert.doesNotMatch(repairs[0].prompt, /previous repair did not resolve/);
+    assert.match(repairs[1].prompt, /previous repair did not resolve/);
     assert.equal(s.mem().reviewRepairStatus, 'manual');
     assert.match(s.mem().blockedReason, reason);
     assert.equal(s.merges().length, 0);
   });
 }
+
+test('new B at the paid call cap holds without another repair call', async () => {
+  const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: () => findings(blockerB) }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 5;
+  await s.tick(); await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().blockedReason, /new blockers.*paid calls/i);
+  assert.equal(s.merges().length, 0);
+});
 
 test('new blockers at the output budget hold after the existing fresh review allowance', async () => {
   const s = await prWithConcerns({
@@ -2045,7 +2066,7 @@ function mockFollowUpIssues(s) {
   return create;
 }
 
-test('minor-only review merges and files one issue for all concrete findings', async () => {
+test('minor-only review merges and files one issue for all minor findings', async () => {
   const s = await prWithConcerns({ initial: findings(...minorFindings) }, { autoMerge: true });
   const create = mockFollowUpIssues(s);
   await s.tick();
@@ -2053,10 +2074,9 @@ test('minor-only review merges and files one issue for all concrete findings', a
   assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
   assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 1 });
   assert.equal(create.length, 1);
-  assert.match(create[0].body, /Test deletion[\s\S]+empty canvas/);
-  assert.doesNotMatch(create[0].body, /padding/);
+  assert.match(create[0].body, /Test deletion[\s\S]+empty canvas[\s\S]+padding/);
   assert.ok(create[0].labels.includes(labels.FOLLOW_UP));
-  assert.ok(s.gh.calls.some(([op, n, body]) => op === 'comment' && n === s.mem().pr && /padding/.test(body)));
+  assert.ok(!s.gh.calls.some(([op, n]) => op === 'comment' && n === s.mem().pr), 'the one follow-up issue carries every minor');
   s.issues[200] = { number: 200, title: 'Normal ticket', labels: [{ name: labels.STATES.approved }] };
   assert.deepEqual((await s.fixer.nextTickets(2)).map(({ issue }) => issue.number), [200]);
   delete s.issues[200];
@@ -2449,7 +2469,8 @@ for (const outcome of ['malformed section', 'section blocker', 'changed head', '
       assert.match(fixer.memory['josh/app#7'].blockedReason, /complete review evidence/);
     } else {
       assert.ok(!mem.reviewedSha);
-      assert.equal(reviews, ['changed head', 'limited budget'].includes(outcome) ? 1 : 2);
+      // A section blocker still gets the whole-PR pass.
+      assert.equal(reviews, ['changed head', 'limited budget'].includes(outcome) ? 1 : outcome === 'section blocker' ? 3 : 2);
       if (outcome === 'malformed section') assert.match(mem.blockedReason, /section 2 of 2/);
       if (outcome === 'section blocker') assert.match(mem.reviewOutcome, /drops the existing format/);
       if (outcome === 'changed head') assert.match(mem.blockedReason, /changed ticket, head, base or workspace/);
@@ -2559,6 +2580,7 @@ test('unattended fixture resumes a large review, fixes a bug and CI, then parks 
         }
         return { ok: true, text: 'REVIEW: clean\nSUMMARY: Checked fixture format and release wiring.' };
       }
+      if (/re-review of a targeted repair/.test(o.prompt)) return clean();
       assert.match(o.prompt, /whole-PR integration pass/);
       return fs.readFileSync(path.join(o.cwd, 'first.txt'), 'utf8').endsWith('valid\n')
         ? clean()
@@ -2803,4 +2825,50 @@ test('an unresolved merge conflict produces one action for the exact PR head', a
   assert.equal(mem().actionRequired.id, action.id);
   assert.equal(s.engineRuns.filter((o) => o.mode === 'draft').length, 1);
   assert.ok(!gh.calls.some(([call]) => call === 'merge'));
+});
+
+test('blockers plus minors: the repair gets only the blockers and the minors reach one follow-up after merge', async () => {
+  const s = await prWithConcerns({ initial: findings(blockerA, ...minorFindings), repair: repairFile, review: clean }, { autoMerge: true });
+  const create = mockFollowUpIssues(s);
+  await s.tick();
+  const [repair] = s.engineRuns.filter((o) => o.reviewRepair);
+  assert.equal(repair.sessionId, 'worker-session');
+  assert.match(repair.prompt, /removes saved data/);
+  assert.doesNotMatch(repair.prompt, /padding|empty canvas|open dialog/);
+  await s.tick();
+  assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
+  assert.equal(create.length, 1);
+  assert.match(create[0].body, /open dialog[\s\S]+empty canvas[\s\S]+padding/);
+});
+
+test('a repair review keeps the sensitive impact established by the full review', async () => {
+  const impact = `\nIMPACT: ${JSON.stringify([{ category: 'data loss', path: 'blue.txt', evidence: 'Deletes saved rows.' }])}`;
+  const s = await prWithConcerns({
+    initial: { ok: true, text: findings(blockerA).text + impact }, repair: repairFile, review: clean,
+  }, { autoMerge: true });
+  await s.tick(); await s.tick();
+  assert.deepEqual(s.mem().reviewImpact.categories, ['data loss']);
+  assert.equal(s.merges().length, 0);
+  assert.equal(s.mem().actionRequired.kind, 'approve-impact');
+});
+
+test('section blockers still get the whole-PR pass, so the repair review builds on complete coverage', async () => {
+  const s = await prWithConcerns({
+    initial: { ok: true, text: 'unused' }, repair: repairFile, review: clean,
+  });
+  const review = { head: 'h', base: 'main', baseHead: 'b', mergeBase: 'm', changedFiles: ['a.txt'], impact: { categories: [], ambiguous: false }, reason: null };
+  review.diff = ['a', 'b'].map((name) => `diff --git a/${name}.txt b/${name}.txt\n--- a/${name}.txt\n+++ b/${name}.txt\n@@ -0,0 +1 @@\n+${'x'.repeat(30000)}\n`).join('');
+  Object.assign(review, require('../src/main/reviewCoverage').partitionDiff(review.diff));
+  const prompts = [];
+  s.fixer.verifyReviewLineage = async () => {};
+  s.fixer.runTrackedEngine = async (_app, _issue, _opts, prompt) => {
+    prompts.push(prompt);
+    return /whole-PR integration/.test(prompt) ? findings(blockerB)
+      : { ok: true, text: `${findings(blockerA, minorFindings[0]).text}\nSUMMARY: section` };
+  };
+  const result = await s.fixer.reviewPatch(s.cfg.apps[0], s.issues[7], { branch: 'factory/issue-7', review, engineOpts: { engineId: 'claude' } });
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[2], /Recorded blockers/);
+  assert.match(result.reviewOutcome, /removes saved data[\s\S]+loses the selection/);
+  assert.equal(result.reviewMinors.length, 1);
 });
