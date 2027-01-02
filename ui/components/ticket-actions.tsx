@@ -1,5 +1,4 @@
-// The buttons under "What's happening". Ticket fixes (run again, fix again,
-// merge anyway) answer with { error }, which is shown right here.
+// Ticket actions display refusals returned by the main process.
 import { useState } from 'react';
 import { CallButton } from '@/components/call-button';
 import { Markdown } from '@/components/markdown';
@@ -14,10 +13,9 @@ import { errorText, once, useCall } from '@/lib/calls';
 import { factory, type TicketActionResult } from '@/lib/factory';
 import { runReview, type ActionId, type TicketView } from '@/lib/ticket-view';
 
-export function TicketActions({ view, appId, checkpointHead, onOpenSettings, primaryOnly = false }: {
+export function TicketActions({ view, appId, onOpenSettings, primaryOnly = false }: {
   view: TicketView;
   appId: string;
-  checkpointHead?: string;
   onOpenSettings: () => void;
   primaryOnly?: boolean;
 }) {
@@ -26,7 +24,7 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings, pri
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
   // What the merge dialog showed when it opened. A newer commit must be refused.
-  const [merging, setMerging] = useState<{ head?: string; notes: string } | null>(null);
+  const [acknowledging, setAcknowledging] = useState<{ id?: string; head?: string | null; detail: string } | null>(null);
   // Share one request per ticket across fixing, review and merge actions.
   const [fixing] = useCall(`fix:${key}`);
 
@@ -68,23 +66,24 @@ export function TicketActions({ view, appId, checkpointHead, onOpenSettings, pri
         return <Button key={id} {...common} disabled={fixing} onClick={() => { setNoteOpen(false); void act(() => runReview(factory(), appId, view.number)); }}>{fixing && <Spinner />}{label}</Button>;
       case 'fix-again':
         return <Button key={id} {...common} variant={noteOpen ? 'outline' : variant} disabled={fixing} aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>{label}</Button>;
-      case 'merge-anyway':
+      case 'acknowledge-impact':
         return (
-          <AlertDialog key={id} open={!!merging} onOpenChange={(open) => setMerging(open ? { head: checkpointHead, notes: view.notes || view.detail } : null)}>
+          <AlertDialog key={id} open={!!acknowledging} onOpenChange={(open) => setAcknowledging(open ? { id: view.actionId, head: view.actionHead, detail: view.detail } : null)}>
             <AlertDialogTrigger asChild>
               <Button variant={variant} size="sm" disabled={fixing}>{label}</Button>
             </AlertDialogTrigger>
             <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
               <AlertDialogHeader>
-                <AlertDialogTitle>Merge PR #{view.prNumber} anyway?</AlertDialogTitle>
-                <AlertDialogDescription>GitHub checks must still pass. You are accepting these concerns.</AlertDialogDescription>
+                <AlertDialogTitle>Acknowledge impact on PR #{view.prNumber}?</AlertDialogTitle>
+                <AlertDialogDescription>Factory requires a clean review and passing checks on this head.</AlertDialogDescription>
               </AlertDialogHeader>
               <div className="max-h-64 min-w-0 overflow-auto">
-                <Markdown text={merging?.notes || ''} />
+                <Markdown text={acknowledging?.detail || ''} />
+                <p className="break-all font-mono text-xs">{acknowledging?.head}</p>
               </div>
               <AlertDialogFooter>
                 <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-                <AlertDialogAction size="sm" onClick={() => fix('fixer:merge-anyway', merging?.head)}>Merge anyway</AlertDialogAction>
+                <AlertDialogAction size="sm" onClick={() => fix('fixer:acknowledge-impact', acknowledging?.id)}>Acknowledge</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>

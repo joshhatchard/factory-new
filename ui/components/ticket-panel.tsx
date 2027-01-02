@@ -84,7 +84,7 @@ export function TicketPanel({ view, ticket, appId, engines, memory, usage, onClo
             <p className="break-words text-secondary-foreground">{view.detail}</p>
           </div>
           {view.actions.length
-            ? <TicketActions view={view} appId={appId} checkpointHead={memory?.checkpointHead} onOpenSettings={onOpenSettings} />
+            ? <TicketActions view={view} appId={appId} onOpenSettings={onOpenSettings} />
             : !view.waiting && <Button size="sm" className="self-start" onClick={() => factory().openUrl(ticket.url)}>Open issue</Button>}
         </section>
 

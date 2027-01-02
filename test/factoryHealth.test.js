@@ -108,3 +108,11 @@ test('a malformed ticket parameter drops the entire ticket target', async () => 
   assert.deepEqual(parseFactoryRoute('#tickets?ticket=7'), { tab: 'tickets' });
   assert.deepEqual(parseFactoryRoute('#view=tickets?app=notes&ticket=7'), { tab: 'tickets', appId: 'notes', number: 7 });
 });
+
+test('a recorded action hold is the diagnosis, with its reason and PR link', async () => {
+  const held = await item(snapshot({ pr: 3, actionRequired: { id: 'a', kind: 'approve-impact', pr: 3, head: 'current',
+    reason: 'This change affects deployment controls.', tried: 'Factory completed the review.', next: '', request: '' } }, pr));
+  assert.equal(held.group, 'needs');
+  assert.equal(held.reason, 'This change affects deployment controls.');
+  assert.equal(held.action.kind, 'pull');
+});

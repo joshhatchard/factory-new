@@ -270,6 +270,8 @@ function context() {
     broadcast,
     manager,
     showWindow,
+    isMainWindowSender: (event) => !!mainWindow && event.sender === mainWindow.webContents
+      && event.senderFrame === mainWindow.webContents.mainFrame,
     isQuitting: () => quitting,
     updateHeld: () => updateHold,
     setUpdateHold: (value) => { updateHold = value; },

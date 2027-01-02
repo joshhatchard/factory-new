@@ -139,6 +139,16 @@ export interface Memory {
   reviewRepairStatus?: 'running' | 'review-pending' | 'reviewed' | 'manual' | null;
   reviewIncomplete?: boolean;
   reviewHighRisk?: boolean;
+  actionRequired?: {
+    id: string;
+    kind: string;
+    head: string | null;
+    pr: number | null;
+    reason: string;
+    tried: string;
+    next: string;
+    request: string;
+  } | null;
   outcomeRecorded?: boolean;
   outcome?: string;
   mergedAt?: number;

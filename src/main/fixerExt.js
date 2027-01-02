@@ -2,7 +2,7 @@
 const { app: electronApp, ipcMain, Notification } = require('electron');
 const { Fixer } = require('./fixer');
 const { FactoryReports } = require('./factoryReports');
-const { product } = require('../product');
+const { ActionNotifications } = require('./actionNotifications');
 
 function setup(ctx) {
   const { getConfig, saveConfig, broadcast, dataDir } = ctx;
@@ -27,18 +27,21 @@ function setup(ctx) {
     return fixer.cancel(app, number);
   };
   let manual = 0;
+  const alerts = new ActionNotifications({
+    app: electronApp, Notification, dataDir,
+    onError: (message) => console.warn(message),
+    navigate: ({ appId, ticket, repo }) => {
+      if (getConfig().apps.some((app) => app.id === appId && app.repo === repo)) {
+        ctx.showWindow(`tickets?app=${encodeURIComponent(appId)}&ticket=${ticket}`);
+      }
+    },
+  });
   fixer.on('change', broadcast);
+  fixer.on('change', () => {
+    if (!fixer.choosing && !ctx.isQuitting()) alerts.poll(getConfig().apps, fixer.memory);
+  });
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));
-  const notify = (title, body) => Notification.isSupported() && new Notification({ title, body, silent: true }).show();
-  fixer.on('pr', ({ issue, pr }) => notify(`PR #${pr.number} ready`, `Fix for #${issue.number}: ${issue.title}`));
-  fixer.on('merged', ({ app, issue }) => {
-    if (product.isSelfRepo(app.repo)) {
-      notify(`Merged fix for #${issue.number}`, product.supportsSelfUpdate
-        ? 'Installed Factory updates are managed in Settings.'
-        : 'Rebuild and install this Factory fork to update it.');
-    } else {
-      notify(`Merged fix for #${issue.number}`, `${app.name} will restart on the new code`);
-    }
+  fixer.on('merged', ({ app }) => {
     setTimeout(() => ctx.manager.check(app.id), 5000);
   });
 
@@ -60,7 +63,8 @@ function setup(ctx) {
     finally { manual--; }
   });
   // Ticket buttons. Expected refusals come back as { error } for the window to show.
-  const onTicket = (channel, action) => ipcMain.handle(channel, async (_e, appId, number, arg) => {
+  const onTicket = (channel, action, allowed = () => true) => ipcMain.handle(channel, async (event, appId, number, arg) => {
+    if (!allowed(event)) return { error: 'Open this action in the Factory window.' };
     const app = getConfig().apps.find((a) => a.id === appId);
     if (!app?.repo) return { error: 'This app has no GitHub repo set.' };
     if (ctx.updateHeld()) return { error: 'Factory is preparing to update.' };
@@ -71,7 +75,7 @@ function setup(ctx) {
   });
   onTicket('fixer:run-again', (app, n) => fixer.runAgain(app, n));
   onTicket('fixer:fix-again', (app, n, note) => fixer.fixAgain(app, n, note));
-  onTicket('fixer:merge-anyway', (app, n, sha) => fixer.mergeAnyway(app, n, sha));
+  onTicket('fixer:acknowledge-impact', (app, n, id) => fixer.acknowledgeImpact(app, n, id), ctx.isMainWindowSender);
 
   const toggle = (key) => () => {
     getConfig().settings[key] = !getConfig().settings[key];

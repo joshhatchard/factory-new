@@ -36,6 +36,8 @@ function collect(child, { input, timeoutMs, signal } = {}, processGroup = false)
     let stdout = '';
     let stderr = '';
     let timer;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
     child.on('error', (err) => {

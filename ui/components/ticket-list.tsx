@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import type { Group, TicketGroup, TicketView } from '@/lib/ticket-view';
 
-export function TicketList({ groups, collapsed, selected, onToggle, onOpen, engineName, hintFor, appId, checkpointFor, onOpenSettings }: {
+export function TicketList({ groups, collapsed, selected, onToggle, onOpen, engineName, hintFor, appId, onOpenSettings }: {
   groups: TicketGroup[];
   collapsed: ReadonlySet<Group>;
   selected: number | null;
@@ -13,7 +13,6 @@ export function TicketList({ groups, collapsed, selected, onToggle, onOpen, engi
   engineName: (view: TicketView) => string;
   hintFor: (view: TicketView) => string;
   appId: string;
-  checkpointFor: (view: TicketView) => string | undefined;
   onOpenSettings: () => void;
 }) {
   return groups.map((group) => (
@@ -32,7 +31,6 @@ export function TicketList({ groups, collapsed, selected, onToggle, onOpen, engi
             key={view.number}
             view={view}
             appId={appId}
-            checkpointHead={checkpointFor(view)}
             onOpenSettings={onOpenSettings}
             engine={engineName(view)}
             hint={hintFor(view)}

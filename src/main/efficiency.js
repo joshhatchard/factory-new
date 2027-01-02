@@ -271,14 +271,14 @@ function validatePlan(value) {
   return { ok: true, plan: { tasks } };
 }
 
-function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved = false, incomplete = false, highRisk = false }) {
+function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved = false, incomplete = false, highRisk = false, impactClassified = false }) {
   // Unknown and documentation-only changes can still contain executable or
   // sensitive additions. Every PR therefore needs an exact clean verdict.
   if (!Array.isArray(changedFiles) || !changedFiles.length || changedFiles.some((f) => !f || f === 'unknown')) return { required: true, ok: false, reason: 'changed paths are unknown; review is required' };
   if (incomplete) return { required: true, ok: false, reason: 'review diff was truncated or binary; manual review required' };
   if (reviewedHead !== head) return { required: true, ok: false, reason: 'diff has not been reviewed at this head' };
   if (verdict !== 'clean') return { required: true, ok: false, reason: 'review did not explicitly report a clean verdict' };
-  if ((highRisk || changedFiles.some((f) => /auth|security|payment|billing|permission|\.github\/workflows|(^|\/)(?:bin\/)?[^/]*\.(?:sh|bash|zsh|ps1|exe|bat|cmd)$/i.test(f))) && !approved) return { required: true, ok: false, reason: 'human approval required' };
+  if (!impactClassified && (highRisk || changedFiles.some((f) => /auth|security|payment|billing|permission|\.github\/workflows|(^|\/)(?:bin\/)?[^/]*\.(?:sh|bash|zsh|ps1|exe|bat|cmd)$/i.test(f))) && !approved) return { required: true, ok: false, reason: 'human approval required' };
   return { required: true, ok: true };
 }
 

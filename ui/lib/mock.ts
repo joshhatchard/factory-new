@@ -50,7 +50,16 @@ const memory: Record<number, Memory> = {
   11: { ...held, pr: 31, reviewRepairStatus: 'running' },
   12: { ...held, pr: 32, reviewRepairStatus: 'manual', blockedReason: 'A reviewer found a real bug the repair did not fix. Fix again recommended.' },
   13: { pr: 33, checkpointHead: 'def456', reviewRepairStatus: 'review-pending', extraReviewHeads: ['def456'], blockedReason: 'Configured output budget (20000 tokens) has been reached' },
-  14: { pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111' },
+  14: {
+    pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111',
+    actionRequired: {
+      id: 'fixture-approval', kind: 'approve-impact', pr: 34, head: 'aaa111',
+      reason: 'This change affects deployment controls.',
+      tried: 'Factory completed the review and GitHub checks.',
+      next: 'Factory checks this head again before merging.',
+      request: 'Review and acknowledge the impact in Factory.',
+    },
+  },
   15: { ...held, pr: 35 },
   16: { pr: 36, checkpointHead: 'bbb222', reviewVerdict: 'clean', reviewedSha: 'bbb222', ciWait: { head: 'bbb222', since: now - 14 * 60_000 } },
   19: { pr: 30, outcome: 'merged', outcomeRecorded: true, mergedAt: now - 3_600_000 },
@@ -174,7 +183,7 @@ export function install() {
       return { ok: true };
     },
     // Always refuses, so the inline error can be reviewed.
-    'fixer:merge-anyway': () => ({ error: 'GitHub checks are still running.' }),
+    'fixer:acknowledge-impact': () => ({ error: 'GitHub checks are still running.' }),
   };
 
   const api: FactoryApi = {

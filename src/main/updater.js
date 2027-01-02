@@ -15,6 +15,7 @@ const { mode, UPDATE_DISTRIBUTION, VERSION, releaseTag, releaseAsset, newerVersi
 const { repo: REPO, channel: CHANNEL, arch: ARCH } = UPDATE_DISTRIBUTION;
 const API = `repos/${REPO}`;
 const POLL_MS = 5 * 60 * 1000;
+const MAX_STAGING_FAILURES = 3;
 const MAX_DOWNLOAD = 512 * 1024 * 1024;
 
 function github(args, options) {
@@ -113,15 +114,35 @@ async function build(revision, root) {
   return path.join(dist, outputs[0], 'Factory.app');
 }
 
+class UpdateStepError extends Error {}
+
+async function updateStep(label, action) {
+  try {
+    return await action();
+  } catch (err) {
+    if (err instanceof UpdateStepError) throw err;
+    const { code, signal } = err.cause ?? err;
+    const reason = Number.isInteger(code) ? `exit ${code}`
+      : /^[A-Z][A-Z0-9_]{1,24}$/.test(code ?? '') ? code
+      : /^SIG[A-Z0-9]+$/.test(signal ?? '') ? signal : null;
+    throw new UpdateStepError(`${label} failed${reason ? ` (${reason})` : ''}.`);
+  }
+}
+
+async function cleanup(label, action, failures) {
+  try { await updateStep(label, action); }
+  catch (err) { failures.push(err.message); }
+}
+
 async function stage({ revision, root, workspace, destination, buildBundle = build, copy, readCertificate, signBundle, verify }) {
   if (!SHA.test(revision)) throw new Error('Invalid update revision.');
-  const cert = await readCertificate(destination, root);
+  const cert = await updateStep('Read and verify installed signing certificate', () => readCertificate(destination, root));
   const bundle = await buildBundle(revision, root);
   const candidate = path.join(workspace, 'Candidate.app');
-  await copy(bundle, candidate);
-  await fs.writeFile(path.join(candidate, STAMP), revision + '\n');
-  await signBundle(candidate, signingIdentity(cert));
-  await verify(destination, candidate, revision, root, cert);
+  await updateStep('Copy candidate bundle', () => copy(bundle, candidate));
+  await updateStep('Write candidate build stamp', () => fs.writeFile(path.join(candidate, STAMP), revision + '\n'));
+  await updateStep('Sign candidate bundle', () => signBundle(candidate, signingIdentity(cert)));
+  await updateStep('Verify candidate bundle and provenance', () => verify(destination, candidate, revision, root, cert));
   return cert;
 }
 
@@ -213,17 +234,23 @@ function updateSource(route, {
       return revision && { revision };
     },
     async stage({ update, workspace, destination }) {
-      const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-'));
+      const root = await updateStep('Create local build workspace', async () =>
+        fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-')));
+      const failures = [];
+      let cert;
       try {
-        const cert = await stageLocal({
+        cert = await stageLocal({
           revision: update.revision, root, workspace, destination,
           copy: (from, to) => command('/usr/bin/ditto', [from, to], { timeout: 120000, message: 'Could not stage the Factory bundle.' }),
           readCertificate: certificate, signBundle: sign, verify: verifyPair,
         });
-        return { certificate: cert.toString('base64') };
+      } catch (err) {
+        failures.push(err.message);
       } finally {
-        await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+        await cleanup('Remove local build workspace', () => fs.rm(root, { recursive: true, force: true }), failures);
       }
+      if (failures.length) throw new UpdateStepError(failures.join(' '));
+      return { certificate: cert.toString('base64') };
     },
   };
   return null;
@@ -280,6 +307,7 @@ function setup(ctx, {
   let checkedAt = null;
   let phase = 'unchecked';
   let failure = null;
+  let stagingFailure = null;
   const status = (text, failed = false, nextPhase = 'unchecked', evidence = null) => {
     phase = nextPhase;
     waitPhase = ['available', 'staged'].includes(phase) ? phase : null;
@@ -300,6 +328,9 @@ function setup(ctx, {
     let helper;
     let step = 'handoff';
     let code = 'handoff-pending';
+    let previous;
+    let staging = false;
+    const failures = [];
     try {
       if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
       step = 'installed-build';
@@ -311,13 +342,13 @@ function setup(ctx, {
       const update = await source.find(installed);
       checkedAt = Date.now();
       revision = update?.revision ?? null;
-      const previous = await readReceipt(receipt);
+      previous = stagingFailure ?? await readReceipt(receipt);
       if (!revision) {
         status(previous?.revision === installed && !previous.blocked ? previous.message : 'Factory is up to date.', false, 'current');
         return;
       }
       if (previous?.blocked && previous.revision === revision) {
-        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: 'install', code: 'install-blocked' });
+        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: previous.stagingFailures ? 'stage' : 'install', code: 'install-blocked' });
         return;
       }
       if (!permitted()) return;
@@ -327,11 +358,11 @@ function setup(ctx, {
       }
       step = 'stage';
       status(source.preparing, false, 'preparing');
-      workspace = await fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')).catch(() => {
-        throw new Error('Cannot stage in /Applications. Check directory write access and App Management permission.');
-      });
-      await fs.chmod(workspace, 0o700);
+      staging = true;
+      workspace = await updateStep('Create update workspace', () => fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')));
+      await updateStep('Restrict update workspace access', () => fs.chmod(workspace, 0o700));
       const proof = await source.stage({ installed, update, workspace, destination });
+      staging = false;
       if (!permitted()) return;
       sealed = true;
       ctx.setUpdateHold(true);
@@ -373,15 +404,28 @@ function setup(ctx, {
         checkedAt = Date.now();
         status(`${err.message} Factory checks again automatically.`, false, 'ci');
       } else {
-        status(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message,
-          true, 'failed', { step, code, at: Date.now() });
+        failures.push(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message);
       }
     } finally {
       if (!handedOff) {
-        helper?.kill();
-        if (ownsMarker) await fs.unlink(marker).catch(() => {});
+        if (helper) await cleanup('Stop update helper', () => helper.kill(), failures);
+        if (ownsMarker) await cleanup('Remove update handoff marker', () => fs.unlink(marker), failures);
         if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
-        if (workspace) await fs.rm(workspace, { recursive: true, force: true }).catch(() => {});
+        const beforeCleanup = failures.length;
+        if (workspace) await cleanup('Remove update workspace', () => fs.rm(workspace, { recursive: true, force: true }), failures);
+        if (failures.length) {
+          const detail = failures.join(' ');
+          if (staging || failures.length > beforeCleanup) {
+            const count = previous?.revision === revision && Number.isInteger(previous.stagingFailures)
+              ? previous.stagingFailures + 1 : 1;
+            const blocked = count >= MAX_STAGING_FAILURES || failures.length > beforeCleanup;
+            const summary = blocked ? 'Staging stopped for this update. See the self-update guide.'
+              : `Staging attempt ${count} of ${MAX_STAGING_FAILURES} failed. Factory checks again automatically.`;
+            stagingFailure = { revision, blocked, stagingFailures: count, message: summary, detail };
+            await cleanup('Save update result', () => writeJson(receipt, stagingFailure), failures);
+            status(`${summary} ${failures.join(' ')}`, true, 'failed', { step: 'stage', code: 'step-failed', at: Date.now() });
+          } else status(detail, true, 'failed', { step, code, at: Date.now() });
+        }
       }
       running = false;
     }

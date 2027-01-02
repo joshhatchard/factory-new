@@ -349,3 +349,64 @@ test('updater records bounded failure evidence from the failed operation', async
   assert.ok(Number.isSafeInteger(health.failure.at));
   assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
 });
+
+test('local staging distinguishes a partial copy, a missing stamp directory and signing failure', async (t) => {
+  const { root } = await releaseFixture(t);
+  const workspace = path.join(root, 'stage');
+  const candidate = path.join(workspace, 'Candidate.app');
+  await fs.mkdir(workspace);
+  const options = {
+    revision, root, workspace, destination: path.join(root, 'Factory.app'),
+    buildBundle: async () => path.join(root, 'Built.app'),
+    readCertificate: async () => Buffer.from('fixture certificate'),
+    verify: async () => assert.fail('invalid candidate must never be verified or handed off'),
+  };
+  await assert.rejects(stage({
+    ...options,
+    copy: async () => {
+      await fs.mkdir(candidate);
+      throw Object.assign(new Error('/private/sensitive/path'), { code: 'ENOSPC' });
+    },
+  }), { message: 'Copy candidate bundle failed (ENOSPC).' });
+  await assert.rejects(stage({
+    ...options, copy: async () => {},
+  }), { message: 'Write candidate build stamp failed (ENOENT).' });
+  await assert.rejects(stage({
+    ...options,
+    copy: () => fs.mkdir(path.dirname(path.join(candidate, STAMP)), { recursive: true }),
+    signBundle: async () => { throw Object.assign(new Error('private signing output'), { code: 1 }); },
+  }), { message: 'Sign candidate bundle failed (exit 1).' });
+});
+
+test('staging failures are bounded per revision across updater restarts', async (t) => {
+  const { root } = await releaseFixture(t);
+  const destination = path.join(root, 'Factory.app');
+  let attempts = 0;
+  let next = revision;
+  const ctx = {
+    app: { isPackaged: true, quit: () => assert.fail('must not quit') },
+    dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, updateRunnersActive: () => false, broadcast: () => {},
+  };
+  const options = {
+    route: 'local', destination, platform: 'darwin', execPath: path.join(destination, EXECUTABLE),
+    source: {
+      installed: async () => installed, find: async () => ({ revision: next }),
+      async stage({ workspace }) {
+        attempts++;
+        await fs.mkdir(path.join(workspace, 'Candidate.app'));
+        throw new Error('Copy candidate bundle failed (ENOSPC).');
+      },
+    },
+  };
+  for (let poll = 0; poll < 5; poll++) {
+    const updater = setup(ctx, options);
+    await updater.onSettings('selfUpdate');
+    assert.match(updater.state().updater.message, /Copy candidate bundle failed \(ENOSPC\)/);
+  }
+  assert.equal(attempts, 3);
+  assert.equal((await fs.readdir(root)).some((name) => name.startsWith('.factory-update-')), false);
+  next = 'c'.repeat(40);
+  await setup(ctx, options).onSettings('selfUpdate');
+  assert.equal(attempts, 4);
+});

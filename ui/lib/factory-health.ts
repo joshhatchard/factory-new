@@ -165,6 +165,8 @@ function ticketDiagnosis(state: FactoryState, appId: string, repo: string, ticke
       }
       return waiting(job.phase === 'local-checks' ? 'Factory is running local checks.' : 'A Factory worker is running.');
     }
+    const action = mem.actionRequired;
+    if (action) return need(action.reason, action.pr ? review : open, action.tried);
     if (ticket.state === 'drafting') return waiting('Factory is drafting this ticket.');
     if (ticket.state === 'new' || ticket.state === 'draft') {
       if (state.settings.autoApprove) return verify('Automatic approval is on. The reason this ticket is still unapproved is unknown.');
