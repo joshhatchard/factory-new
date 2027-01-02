@@ -1,3 +1,4 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useCallback, useEffect, useState } from 'react';
 import { CallButton } from '@/components/call-button';
 import { Button } from '@/components/ui/button';
@@ -91,7 +92,7 @@ export function SetupView({ onAddApp }: { onAddApp: (engine?: SetupEngine) => Pr
           </div>
         )}
         <p className="sr-only" role="status">{checking ? 'Checking setup…' : result ? 'Setup check complete.' : ''}</p>
-        {failed && <p className="text-sm text-failed" role="alert">Could not check setup. Try again.</p>}
+        {failed && <p className="text-sm text-failed" role="alert">Could not check setup. Try again.<CopyDetails message="Could not check setup" /></p>}
         <div className="flex flex-wrap gap-2">
           <CallButton callKey="add-app" call={() => onAddApp(result?.engine || undefined)} disabled={checking || !result?.engine}>Add project</CallButton>
           <Button size="sm" variant="outline" onClick={check} disabled={checking}>{checking ? 'Checking…' : 'Check again'}</Button>

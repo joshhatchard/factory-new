@@ -2,6 +2,7 @@
 const { homedir } = require('node:os');
 const { runFile } = require('./shell');
 const { BUILT_IN } = require('./engines');
+const { report } = require('./errors');
 
 const HELP = new Map([
   ['gh', 'https://cli.github.com/'],
@@ -37,7 +38,9 @@ async function engineStatus(exec, id, args, loggedOut) {
   if (installed !== 'ready') return installed;
   const r = await exec(bin, args, options);
   if (r.code === 0) return 'ready';
-  return r.code === 1 && loggedOut.test(output(r)) ? 'login' : 'error';
+  if (r.code === 1 && loggedOut.test(output(r))) return 'login';
+  report(Object.assign(new Error(output(r).trim()), { code: r.code }), { what: `Checking ${bin} sign-in` });
+  return 'error';
 }
 
 function githubApi(exec, endpoint, ...args) {
@@ -55,7 +58,10 @@ async function githubStatus(exec) {
   const installed = await toolStatus(exec, 'gh');
   if (installed !== 'ready') return { status: installed };
   const r = await githubApi(exec, 'user', '--jq', '.login');
-  if (r.code !== 0) return { status: githubFailure(r) };
+  if (r.code !== 0) {
+    report(Object.assign(new Error(output(r).trim()), { code: r.code }), { what: 'Checking GitHub sign-in' });
+    return { status: githubFailure(r) };
+  }
   const login = r.stdout.trim();
   return /^[a-z\d][a-z\d-]*$/i.test(login) && login !== 'null' ? { status: 'ready', login } : { status: 'error' };
 }
@@ -82,11 +88,13 @@ async function projectBranch(repo, exec = runFile) {
     const status = githubFailure(r);
     if (status === 'login') throw new Error('Sign in to GitHub in Terminal, then check setup again.');
     if (status === 'access') throw new Error(`GitHub CLI cannot access ${repo}. Check the active account, repository access, and any organization SSO requirements.`);
-    throw new Error(`Could not check ${repo} on GitHub. Check your connection and try again.`);
+    throw new Error(report(Object.assign(new Error(output(r).trim()), { code: r.code }), { what: `Checking ${repo} on GitHub` }).message);
   }
   let info;
   try { info = JSON.parse(r.stdout); } catch {}
-  if (typeof info?.default_branch !== 'string' || !info.default_branch) throw new Error(`Could not verify ${repo} on GitHub. Try again.`);
+  if (typeof info?.default_branch !== 'string' || !info.default_branch) {
+    throw new Error(`Checking ${repo} on GitHub failed: the reply named no default branch. Check \`gh api repos/${repo}\` in Terminal.`);
+  }
   if (info.archived) throw new Error(`${repo} is archived. Choose a repository that accepts changes.`);
   if (info.permissions?.push !== true) throw new Error(`The connected GitHub account needs write access to ${repo}.`);
   if (info.has_issues === false) throw new Error(`Enable Issues on ${repo} or choose a repository with Issues enabled.`);

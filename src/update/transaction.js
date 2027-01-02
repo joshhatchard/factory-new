@@ -53,7 +53,7 @@ async function swap({ destination, workspace, launch, verify, revision, commit =
       if (installed) await fs.rename(destination, candidate);
       if (moved) await fs.rename(backup, destination);
     } catch {
-      return { revision, blocked: true, recovery: true, backup, message: 'Rollback needs manual recovery. See the bootstrap guide.' };
+      return { revision, blocked: true, recovery: true, backup, message: `Updating Factory failed and the previous app could not be put back automatically. Move ${backup} to ${destination} in Finder, then open it.` };
     }
     return {
       revision,

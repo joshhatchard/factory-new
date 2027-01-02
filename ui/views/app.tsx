@@ -1,3 +1,4 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useId } from 'react';
 import { AppLog } from '@/components/app-log';
 import { CallButton } from '@/components/call-button';
@@ -43,7 +44,7 @@ function FactoryWorkStatus({ state }: { state: FactoryState }) {
   return (
     <>
       <p>Ticket work · {ticketWorkStatus(state)}</p>
-      {updater && <p role="status" className={updater.error ? 'text-failed' : 'text-muted-foreground'}>{updateStatusText(updater)}</p>}
+      {updater && <p role="status" className={updater.error ? 'text-failed' : 'text-muted-foreground'}>{updateStatusText(updater)}{updater.error && <CopyDetails message={updater.message} />}</p>}
     </>
   );
 }
@@ -112,7 +113,7 @@ export function AppView({ app, engines, state }: { app: AppInfo; engines: Engine
       </header>
       <div className="flex flex-col gap-3 p-4">
         <div className="text-xs break-words select-text">
-          {app.isFactory ? <FactoryWorkStatus state={state} /> : <p className={check.tone}>{check.text}</p>}
+          {app.isFactory ? <FactoryWorkStatus state={state} /> : <p className={check.tone}>{check.text}{app.check?.status === 'error' && <CopyDetails message={check.text} />}</p>}
           <p className="font-mono break-all text-muted-foreground">{app.path}</p>
         </div>
         <div className="grid grid-cols-2 gap-3">

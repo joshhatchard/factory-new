@@ -17,6 +17,8 @@ const { partitionDiff, coversDiff, digest } = require('./reviewCoverage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
 const { ALERT_KINDS } = require('./actionNotifications');
 const { shared: sharedCodexModels, notice: modelNoticeText, ROLE_SETTINGS } = require('./codexModels');
+const { report, note: noteError } = require('./errors');
+const rawFs = require('../update/rawFs').promises;
 const { PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, scopesOverlap, validScopePath, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
@@ -602,9 +604,9 @@ class Fixer extends EventEmitter {
       const trash = `${dir}.pruning`;
       try {
         fs.renameSync(dir, trash);
-        await fs.promises.rm(trash, { recursive: true, force: true });
+        await rawFs.rm(trash, { recursive: true, force: true });
       } catch (err) {
-        this.note(`Could not prune workspace ${entry.name}: ${err.message}`);
+        this.note(report(err, { what: `Pruning workspace ${entry.name}`, retries: true }).message);
         continue;
       }
       pruned.push(entry.name);
@@ -1310,7 +1312,8 @@ class Fixer extends EventEmitter {
             else hold.scopeError = `PR #${mem.pr} changed while verifying its file scope`;
           }
         }
-      } catch {
+      } catch (err) {
+        report(err, { what: `Verifying the file scope of PR #${mem.pr}`, retries: true });
         // Keep the reservation if GitHub cannot confirm its state or scope.
       }
       reservations.push(hold);
@@ -1321,7 +1324,7 @@ class Fixer extends EventEmitter {
   async verifyParkedScopes(repo, parked) {
     for (const hold of parked) {
       let latest;
-      try { latest = await this.gh.getPull(repo, hold.pr.number); } catch {}
+      try { latest = await this.gh.getPull(repo, hold.pr.number); } catch (err) { report(err, { what: `Reading PR #${hold.pr.number}`, retries: true }); }
       if (!sameOpenPull(hold.pr, latest)) {
         throw new UserFacing(`Waiting for #${hold.number} because PR #${hold.pr.number} changed or its file scope could not be verified`);
       }
@@ -1341,8 +1344,8 @@ class Fixer extends EventEmitter {
         items = await this.gh.listIssues(app.repo, labels.STATES.approved);
         reached++;
       } catch (err) {
-        this.lastError = err.message;
-        failure = err.message;
+        failure = report(err, { what: `Reading approved tickets from ${app.repo}`, retries: true });
+        this.lastError = failure.message;
         continue;
       }
       for (const issue of items) {
@@ -1354,7 +1357,8 @@ class Fixer extends EventEmitter {
       }
     }
     if (reached) this.unblocked();
-    else if (failure) this.blocked(`GitHub is unreachable (${redact(failure).split('\n')[0].slice(0, 160)})`);
+    // A bad sign-in or lost access is named; anything else is GitHub being unreachable.
+    else if (failure) this.blocked(failure.severity === 'urgent' ? `GitHub cannot be read: ${failure.cause} ${failure.action}` : `GitHub is unreachable (${failure.cause})`);
     found.sort((a, b) => a.issue.number - b.issue.number);
     const repos = [...new Set(found.map(({ app }) => app.repo))];
     const knownPulls = new Map(Object.entries(this.memory).map(([key, mem]) => [key, mem.pr]));
@@ -1389,7 +1393,7 @@ class Fixer extends EventEmitter {
         let dependencyStatus = null;
         for (const dep of [...new Set(dependencySection)]) {
           let predecessor;
-          try { predecessor = await this.gh.getIssue(app.repo, Number(dep)); } catch {}
+          try { predecessor = await this.gh.getIssue(app.repo, Number(dep)); } catch (err) { report(err, { what: `Reading dependency #${dep}`, retries: true }); }
           const cancelled = predecessor?.state_reason === 'not_planned' || predecessor?.stateReason === 'not_planned';
           if (predecessor?.state !== 'closed' || cancelled) {
             unmet = dep;
@@ -1564,8 +1568,9 @@ class Fixer extends EventEmitter {
         this.git(['ls-files', '-z', '--others', '--exclude-standard'], dir),
       ]);
       changed = lists.flatMap((list) => list.split('\0').filter(Boolean));
-    } catch {
-      throw stop('its file scope could not be enforced');
+    } catch (err) {
+      const { message } = report(err, { what: 'Checking the ticket’s file scope', action: '' });
+      throw stop(`its file scope could not be enforced (${message})`);
     }
     const outside = changed.filter((file) => !scope.paths.includes(file));
     if (outside.length) {
@@ -1848,7 +1853,8 @@ class Fixer extends EventEmitter {
       })) return null;
       const msg = err instanceof UserFacing
         ? err.message
-        : `Factory hit an error: ${err.message}\n\nWhat you can do: click **Run again** in Factory. If it keeps happening, send this message to Claude.`;
+        : `Factory hit an error: ${report(err, { what: `Working on #${issue.number} (${job.step})`, tried: 'Factory stopped this run and kept any saved work', action: '' }).message}\n\nWhat you can do: click **Run again** in Factory. If it keeps happening, use **Copy details** and send it to Hermes.`;
+      noteError(msg, err, { what: `Working on #${issue.number}`, step: job.step });
       this.lastError = msg;
       this.note(msg);
       if (!(err instanceof NoProgress || err instanceof TicketChanged)) {
@@ -2542,7 +2548,10 @@ class Fixer extends EventEmitter {
       let items;
       // Include closed issues here: GitHub closes a Fixes-linked issue on a
       // manual merge, and that merge still has to be recorded locally.
-      try { items = await this.gh.listIssues(app.repo, labels.STATES.prOpen, 'all'); } catch { continue; }
+      try { items = await this.gh.listIssues(app.repo, labels.STATES.prOpen, 'all'); } catch (err) {
+        this.lastError = report(err, { what: `Reading open pull request tickets from ${app.repo}`, retries: true }).message;
+        continue;
+      }
       for (const issue of items) {
         if (this.updateHeld()) return;
         const key = `${app.repo}#${issue.number}`;
@@ -2554,7 +2563,7 @@ class Fixer extends EventEmitter {
             this.remember(app.repo, issue.number, { reportFailure: null });
           }
         } catch (err) {
-          this.note(`Auto-merge check for #${issue.number} failed: ${err.message}`);
+          this.note(report(err, { what: `Auto-merge check for #${issue.number}`, retries: true }).message);
           if (issue.state !== 'closed' && !this.cancellationRequested(key) && !this.memory[key]?.outcomeRecorded
             && !(err instanceof UserFacing || err instanceof ProviderCooldown)) {
             const reportFailure = recordableFailure(null, err, { stage: 'review', operation: PR_POLL_OPERATION });
@@ -2575,7 +2584,7 @@ class Fixer extends EventEmitter {
       try {
         await this.processTicket(() => this.publishFollowUp(app, Number(key.slice(split + 1))));
       } catch (err) {
-        this.note(`Could not publish review follow-up for PR #${mem.followUp.pr}: ${err.message}`);
+        this.note(report(err, { what: `Publishing the review follow-up for PR #${mem.followUp.pr}`, retries: true }).message);
       }
     }
   }
@@ -2603,7 +2612,7 @@ class Fixer extends EventEmitter {
       } else if (pending.reservedAt || related) {
         // GitHub issue creation has no idempotency key. If the result was
         // lost, reconcile by marker and never repeat the uncertain POST.
-        update({ commentOnly: 'The follow-up issue could not be confirmed.' });
+        update({ commentOnly: 'GitHub did not confirm whether the follow-up issue was created, so Factory will not risk creating it twice. Check the repository’s issues.' });
       } else {
         const configured = this.getConfig().settings.followUpDailyLimit ?? 3;
         const limit = Number.isInteger(configured) && configured >= 0 ? configured : 3;
@@ -2749,7 +2758,7 @@ class Fixer extends EventEmitter {
         }
         this.note(`GitHub checks failed on PR #${prNumber}; asking the engine to fix them`);
         void this.launch(app, issue, { ciFailure: failure, ciRepairSha: sha, prNumber }).catch((err) => {
-          this.lastError = `Factory hit an error: ${err.message}`;
+          this.lastError = report(err, { what: `Repairing the failed checks for #${issue.number}` }).message;
           this.note(this.lastError);
         });
         return 'retrying';
@@ -3158,9 +3167,9 @@ class Fixer extends EventEmitter {
           });
         } catch (e) {
           update({ reportFailure: recordableFailure(this.memory[key], e) });
-          manual(`Factory could not set aside an interrupted review repair: ${e.message}`);
+          manual(report(e, { what: 'Setting aside the interrupted review repair', tried: 'Factory left the partial edits in its own copy', action: 'Check the PR and repair it by hand.' }).message);
         }
-      } else manual(`Repairing the review findings failed: ${err.message}`);
+      } else manual(report(err, { what: 'Repairing the review findings', tried: 'Factory left the PR open and unmerged', action: 'Check the PR findings.' }).message);
     }
   }
 
@@ -3285,7 +3294,8 @@ class Fixer extends EventEmitter {
         this.remember(app.repo, issue.number, { blockedReason: err.message });
         return 'waiting';
       }
-      const reason = `Factory stopped while reconciling PR #${prNumber}: ${err.message}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
+      const why = err instanceof UserFacing ? err.message : report(err, { what: 'Merging the latest base branch', action: '' }).message;
+      const reason = `Factory stopped while reconciling PR #${prNumber}: ${why}${dir ? ` The ticket work remains in Factory's owned clone at ${dir}; inspect it and push normally when repaired.` : ''}`;
       this.remember(app.repo, issue.number, {
         handledSha: sha, blockedReason: reason, conflictWorkspace: dir || null,
         ...(err instanceof UserFacing ? {} : { reportFailure: this.recordableWorkerFailure(key, err) }),
@@ -3328,7 +3338,9 @@ class Fixer extends EventEmitter {
         if (!this.cancellationRequested(key) && labels.stateOf(issue.labels) === 'working') {
           await this.gh.setIssueLabels(repo, Number(n), labels.withState(issue.labels, 'approved'));
         }
-      } catch {}
+      } catch (err) {
+        this.note(report(err, { what: `Releasing the earlier claim on #${n}`, tried: 'Factory released it on this Mac', action: 'Check the ticket’s label on GitHub.' }).message);
+      }
       this.remember(repo, n, { claimed: false });
     }
   }
@@ -3364,10 +3376,12 @@ class Fixer extends EventEmitter {
     const loop = () => {
       if (Date.now() - (this.prunedAt || 0) >= PRUNE_EVERY_MS && !this.releasingClaims && !this.updateHeld()) {
         this.prunedAt = Date.now();
-        this.pruneWorkspaces().catch((err) => this.note(`Workspace pruning failed: ${err.message}`));
+        this.pruneWorkspaces().catch((err) => this.note(report(err, { what: 'Workspace pruning', retries: true }).message));
       }
       this.tick().catch((err) => {
-        this.note(`Fix loop error: ${err.message}`);
+        const failure = report(err, { what: 'The fix loop', retries: true });
+        this.lastError = failure.message;
+        this.note(failure.message);
         this.blocked(`the fix loop failed (${redact(err.message).split('\n')[0].slice(0, 160)})`);
       });
       this.timer = setTimeout(loop, intervalMs);

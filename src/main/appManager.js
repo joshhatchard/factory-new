@@ -4,6 +4,7 @@ const { AppRunner } = require('./runner');
 const git = require('./git');
 const { run } = require('./shell');
 const { product } = require('../product');
+const { report } = require('./errors');
 
 class AppManager extends EventEmitter {
   constructor({
@@ -71,7 +72,10 @@ class AppManager extends EventEmitter {
     try {
       const prevLogged = this.checks[id]?.lastLogged;
       const result = await this.checkForUpdate(app.path, app.branch);
-      this.checks[id] = { at: Date.now(), status: result.status, reason: result.reason || null };
+      const reason = result.status === 'error'
+        ? report(Object.assign(new Error(result.reason), { cause: result.error }), { what: `Updating ${app.name} from ${app.branch}`, retries: true, tried: 'Factory left the folder as it was' }).message
+        : result.reason || null;
+      this.checks[id] = { at: Date.now(), status: result.status, reason };
       if (result.status === 'updated') {
         const n = result.changed?.length ?? 0;
         r.log(`Pulled new commits from ${app.branch} (${n} file${n === 1 ? '' : 's'} changed)`, 'factory');
@@ -79,8 +83,10 @@ class AppManager extends EventEmitter {
           r.log('Dependencies changed, running npm install', 'factory');
           const res = await this.runInstall(app, (l) => r.log(l, 'install'));
           if (res.code !== 0) {
-            r.log('npm install failed, app not restarted', 'factory');
-            this.checks[id] = { at: Date.now(), status: 'error', reason: 'npm install failed' };
+            const { message } = report(Object.assign(new Error('Dependencies changed, but npm could not install them'), { code: res.code, stderr: res.stderr || res.stdout }), {
+              what: `npm install for ${app.name}`, tried: 'Factory pulled the new commits and left the app on its old process', action: 'Open the app log for the npm output, fix it, then restart the app.' });
+            r.log(message, 'factory');
+            this.checks[id] = { at: Date.now(), status: 'error', reason: message };
             return result;
           }
         }
@@ -109,7 +115,7 @@ class AppManager extends EventEmitter {
   startWatching() {
     this.stopWatching();
     const loop = async () => {
-      await this.checkAll().catch(() => {});
+      await this.checkAll().catch((err) => report(err, { what: 'Checking apps for updates', retries: true }));
       const secs = this.getConfig().settings.pollSeconds;
       this.timer = setTimeout(loop, secs * 1000);
     };

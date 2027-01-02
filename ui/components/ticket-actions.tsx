@@ -1,4 +1,5 @@
 // Ticket actions display refusals returned by the main process.
+import { CopyDetails } from '@/components/copy-details';
 import { useState } from 'react';
 import { CallButton } from '@/components/call-button';
 import { Markdown } from '@/components/markdown';
@@ -99,7 +100,7 @@ export function TicketActions({ view, appId, onOpenSettings, primaryOnly = false
       <div className="flex flex-wrap gap-2">
         {actions.map((a) => button(a.id, a.label, a.primary))}
       </div>
-      {error && <p role="alert" className="text-xs text-failed">{error}</p>}
+      {error && <p role="alert" className="text-xs text-failed">{error}<CopyDetails message={error} /></p>}
       {/* A refusal can change the buttons; the note stays in view. */}
       {(canFix || error) && noteOpen && (
         <div className="flex flex-col gap-2">

@@ -1,7 +1,7 @@
 // Typed access to window.factory (see src/preload.js) and the live state.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { errorText } from './calls';
+import { errorText, toastError } from './calls';
 import type { AppInfo, Engine, FactoryState, LogEntry, Settings } from './types';
 
 export interface FactoryApi {
@@ -50,7 +50,7 @@ export function useFactoryState() {
       version.current++;
       setState(snapshot);
     });
-    void refresh().catch((err) => toast.error(errorText(err)));
+    void refresh().catch((err) => toastError(errorText(err)));
     return () => { version.current++; stop(); };
   }, [refresh]);
   return [state, refresh] as const;
@@ -62,7 +62,7 @@ export function useEngines(customEngines: Settings['customEngines'] | undefined)
   // Each call also looks for newly installed engines.
   const reload = useCallback(() => factory().invoke<Engine[]>('engines:list').then(setEngines), []);
   useEffect(() => {
-    reload().catch((err) => toast.error(`Could not list engines. ${errorText(err)}`));
+    reload().catch((err) => toastError(`Could not list engines. ${errorText(err)}`));
   }, [reload, custom]);
   return [engines, reload] as const;
 }

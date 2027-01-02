@@ -1,4 +1,5 @@
 // The feedback draft and its optional screenshot.
+import { CopyDetails } from '@/components/copy-details';
 import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { CallButton } from '@/components/call-button';
@@ -10,14 +11,14 @@ import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Toaster } from '@/components/ui/sonner';
-import { errorText } from '@/lib/calls';
+import { errorText, toastError } from '@/lib/calls';
 import { factory } from '@/lib/factory';
 import type { FeedbackInit } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 // encodeURI leaves # and ? alone, and both can appear in a folder name.
 const fileUrl = (path: string) => `file://${encodeURI(path).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
-const cancel = () => factory().invoke('feedback:cancel').catch((err) => toast.error(errorText(err)));
+const cancel = () => factory().invoke('feedback:cancel').catch((err) => toastError(errorText(err)));
 
 type Attachment = Pick<FeedbackInit, 'screenshot' | 'screenNotice'>;
 type CaptureChannel = 'feedback:attach' | 'feedback:request-screen' | 'feedback:try-anyway';
@@ -139,10 +140,10 @@ function FeedbackForm({ init }: { init: FeedbackInit }) {
             </div>
           </section>
         )}
-        {captureError && <p role="alert" className="text-sm text-failed">Could not attach screenshot. {captureError}</p>}
+        {captureError && <p role="alert" className="text-sm text-failed">Could not attach screenshot. {captureError}<CopyDetails message={captureError} /></p>}
         {screenshot && <img src={fileUrl(screenshot)} alt="Your screenshot" className={cn('max-h-40 w-full shrink-0 rounded-xl border bg-card object-contain', !include && 'opacity-40')} />}
       </div>
-      {submitError && <p role="alert" className="max-h-24 overflow-y-auto text-sm text-failed">Could not file ticket. {submitError}</p>}
+      {submitError && <p role="alert" className="max-h-24 overflow-y-auto text-sm text-failed">Could not file ticket. {submitError}<CopyDetails message={submitError} /></p>}
       <footer className="flex items-center gap-2">
         <p className="min-w-0 flex-1 text-xs text-muted-foreground">
           {noApps ? 'Add an app in the Factory window first.' : init.autoApprove ? 'Auto-approve is on. Work starts right away.' : 'The ticket waits for your approval.'}
@@ -166,7 +167,7 @@ export function FeedbackView() {
   return (
     <>
       {init && <FeedbackForm init={init} />}
-      {error && <p role="alert" className="p-4 text-failed">Feedback could not open. {error}</p>}
+      {error && <p role="alert" className="p-4 text-failed">Feedback could not open. {error}<CopyDetails message={error} /></p>}
       <Toaster theme="dark" />
     </>
   );

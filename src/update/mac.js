@@ -111,6 +111,26 @@ async function unpackRelease(archive, directory, run = command) {
   return path.join(directory, 'Factory.app');
 }
 
+// The stamp beside the app names its commit. A bundle copied in by hand can
+// lack it; the build also seals the commit inside the signed app, and `sealed`
+// is that value for the running app. Nothing is written into the signed bundle.
+async function installedRevision(bundle, sealed = require('../../package.json').factoryBuildCommit) {
+  const stamp = path.join(bundle, STAMP);
+  let revision;
+  try { revision = (await fs.readFile(stamp, 'utf8')).trim(); }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    if (SHA.test(sealed || '')) return sealed;
+    err.explain = {
+      cause: `the installed app has no build stamp (${stamp}), so Factory cannot tell which version it is. It was probably copied into Applications by hand.`,
+      action: 'Factory will not edit the signed app. Quit Factory, then run `npm run install-app -- --self-update-bootstrap` in a clean checkout of main.',
+    };
+    throw err;
+  }
+  if (!SHA.test(revision)) throw new Error('Installed revision is unknown. Run `npm run install-app -- --self-update-bootstrap` in a clean checkout of main.');
+  return revision;
+}
+
 async function verifyPair(installed, candidate, revision, scratch, expectedCertificate) {
   const current = await certificate(installed, scratch);
   const staged = await certificate(candidate, scratch);
@@ -135,5 +155,5 @@ function signingIdentity(cert) {
 
 module.exports = {
   DESTINATION, EXECUTABLE, STAMP, SHA, TOOL_PATH, SYSTEM_ENV, command, certificate, verifyPair, sign, signingIdentity,
-  bundleVersion, verifyReleaseMetadata, developerIdRequirement, verifyReleaseBundle, assessRelease, verifyReleasePair, unpackRelease,
+  installedRevision, bundleVersion, verifyReleaseMetadata, developerIdRequirement, verifyReleaseBundle, assessRelease, verifyReleasePair, unpackRelease,
 };

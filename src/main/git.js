@@ -58,7 +58,7 @@ async function checkForUpdate(dir, branch = 'main', exec = gitExec) {
     await out(exec, ['merge', '--ff-only', '--quiet', `origin/${branch}`], dir);
     return { status: 'updated', from, to, changed, needsInstall: needsInstall(changed) };
   } catch (err) {
-    return { status: 'error', reason: err.message };
+    return { status: 'error', reason: err.message, error: err };
   }
 }
 

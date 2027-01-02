@@ -1,3 +1,4 @@
+import { CopyDetails } from '@/components/copy-details';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
@@ -80,7 +81,7 @@ export function FactoryReportAction({ source, available }: { source: ReportSourc
             </label>
           </>
         )}
-        {error && <p role="alert" className="text-failed">{error}</p>}
+        {error && <p role="alert" className="text-failed">{error}<CopyDetails message={error} /></p>}
         <DialogFooter>
           <DialogClose asChild><Button variant="outline" disabled={submitting}>{filed ? 'Close' : 'Cancel'}</Button></DialogClose>
           {filed ? <Button onClick={() => factory().openUrl(filed.url)}>Open ticket #{filed.number}</Button>

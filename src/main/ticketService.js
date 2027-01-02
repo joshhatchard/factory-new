@@ -7,6 +7,7 @@ const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
 const { runEngine, installed } = require('./engineRunner');
+const { report, redact } = require('./errors');
 const { shared: sharedCodexModels, ROLE_SETTINGS } = require('./codexModels');
 const { UsageLedger, spendGate, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
@@ -25,6 +26,7 @@ class TicketService extends EventEmitter {
     this.providerUsage = new ProviderUsage({ dataDir, ledger: this.ledger, readCodex: runEngineFn === runEngine ? readCodexQuota : null, codexModels });
     this.issues = {}; // appId -> {items, error, at}
     this.writing = new Set();
+    this.writeFailures = new Map(); // repo#number -> why the last write-up failed
     this.pending = []; // tickets being filed: {id, appId, title, step}
     this.intakes = new Map(); // repo + normalized owner words -> one in-flight filing
     this.refreshes = new Map(); // serialize refreshes for each repo
@@ -124,7 +126,7 @@ class TicketService extends EventEmitter {
         try {
           screenshotUrl = await this.gh.uploadScreenshot(app.repo, localShot, screenshotName);
         } catch (err) {
-          this.emit('warn', `Screenshot upload failed: ${err.message}`);
+          this.emit('warn', report(err, { what: 'Uploading the screenshot', tried: 'Factory filed the ticket without it and kept the image on this Mac', action: '' }).message);
         }
       }
 
@@ -164,10 +166,10 @@ class TicketService extends EventEmitter {
           await this.gh.comment(app.repo, issue.number, `Factory split this into smaller tickets: ${children.map((child) => `#${child.number}`).join(', ')}.`);
           // Persist the intended labels before GitHub can mark the parent split.
           this.saveSplitChildren(this.splitChildrenFile(app.repo, issue.number), children);
-        } catch {
+        } catch (err) {
           split = false;
           await Promise.allSettled(children.map((child) => this.gh.updateIssue(app.repo, child.number, { state: 'closed', state_reason: 'not_planned' })));
-          this.emit('warn', `Could not split ticket #${issue.number}. The full request is on the original ticket.`);
+          this.emit('warn', report(err, { what: `Splitting ticket #${issue.number}`, tried: 'Factory kept the full request on the original ticket', action: '' }).message);
         }
       }
       const issueLabels = labels.withState(issue.labels, split ? 'split' : state);
@@ -200,16 +202,20 @@ class TicketService extends EventEmitter {
 
   // Has an engine turn the owner's words into a polished ticket. Tries twice.
   async writeUp(app, comment, localShot, issueNumber = 0, scoped = false, signal) {
+    const key = `${app.repo}#${issueNumber}`;
+    const failed = (why) => { this.writeFailures.set(key, why); return null; };
+    let why = 'No engine returned a usable write-up after two attempts.';
+    this.writeFailures.delete(key);
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.providerUsage.refresh(app.path);
       const engineId = await this.draftEngine(app);
       signal?.throwIfAborted();
-      if (!engineId) return null;
+      if (!engineId) return failed('no installed engine can write tickets right now. Check the engine is installed, signed in and within its usage limit in Settings.');
       const settings = this.getConfig().settings;
       const gate = spendGate(this.ledger.ticket(app.repo, issueNumber), settings);
-      if (!gate.ok) return null;
+      if (!gate.ok) return failed(`${gate.reason || 'This ticket has used its engine allowance'}. Raise the limit in Settings.`);
       const admission = this.providerUsage.admit(engineId, settings);
-      if (!admission.ok) return null;
+      if (!admission.ok) return failed(`${admission.reason || `${engineId} is at its usage limit`}. Try again after it resets.`);
       try {
         const simple = String(comment || '').trim().length < 500;
         const modelRole = simple ? 'small' : 'normal';
@@ -248,7 +254,8 @@ class TicketService extends EventEmitter {
         }
         this.ledger.record({ ...row, model: res.model || model, effort: effortOf(res), usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : res.modelUnavailable ? 'model-unavailable' : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
         // The gate now skips Codex, so the next pass can use another engine.
-        if (res.modelUnavailable) continue;
+        if (res.modelUnavailable) { why = `${engineId} refused the chosen model. Pick another in Settings.`; continue; }
+        if (!res.ok) why = `${engineId} stopped with: ${redact(error).split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('{')).pop()?.slice(0, 240) || `exit ${res.code}`}.`;
         if (limited) {
           setProviderCooldown(this.dataDir, engineId, quotaResetAt(error));
           continue;
@@ -259,7 +266,7 @@ class TicketService extends EventEmitter {
         admission.release();
       }
     }
-    return null;
+    return failed(why);
   }
 
   // Rewrites an existing ticket's title and body (and its open PR's title)
@@ -274,7 +281,10 @@ class TicketService extends EventEmitter {
     const parent = tickets.partParent(issue.body);
     const scope = parent ? `${issue.title}\n\n${tickets.partDetails(issue.body)}` : comment;
     const draft = await this.writeUp({ ...app, engine: labels.engineOf(issue.labels) || app.engine }, scope, localShot, number, !!parent);
-    if (!draft) throw new Error('The engine could not write this ticket up. Try again in a moment.');
+    if (!draft) {
+      const why = this.writeFailures.get(`${app.repo}#${number}`) || 'No engine returned a usable write-up.';
+      throw new Error(`Writing up ticket #${number} failed: ${why} The ticket is unchanged.`);
+    }
     await this.gh.updateIssue(app.repo, number, {
       title: draft.title,
       body: tickets.formatBody({ comment, draft, screenshotUrl, appName: meta.app || app.name, screenshotName: meta.screenshot || null, parent }),
@@ -407,7 +417,9 @@ class TicketService extends EventEmitter {
       this.issues[appId] = { items: [...listed.values()], error: null, at: Date.now() };
       this.emit('refreshed', repo, this.issues[appId].items);
     } catch (err) {
-      this.issues[appId] = { items: this.issues[appId]?.items || [], error: err.message, at: Date.now() };
+      const { message } = report(err, { what: `Loading tickets for ${repo}`, retries: true,
+        tried: 'Factory kept the last list it loaded' });
+      this.issues[appId] = { items: this.issues[appId]?.items || [], error: message, at: Date.now() };
     }
     this.emit('change');
   }
