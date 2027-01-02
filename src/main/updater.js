@@ -227,7 +227,11 @@ function updateSource(route, {
     checking: 'Checking canonical main and required CI.',
     preparing: 'Building and verifying the signed update.',
     async installed(destination) {
-      const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8')).trim();
+      // A build copied in by hand has no stamp: that is an unknown revision, not a file access problem.
+      const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8').catch((err) => {
+        if (err.code !== 'ENOENT') throw err;
+        return '';
+      })).trim();
       if (!SHA.test(installed)) throw new Error('Installed revision is unknown. Run the signed bootstrap.');
       return installed;
     },
