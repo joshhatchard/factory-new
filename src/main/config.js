@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   codexNormalModel: '',
   codexPlannerModel: '',
   codexEffort: 'medium',
+  codexPinSeen: {},
   ticketOutputBudget: 20000,
   ticketAttemptLimit: 5,
   usageReservePercent: 15,
@@ -52,8 +53,12 @@ function normalize(raw) {
   const poll = Number(cfg.settings.pollSeconds);
   cfg.settings.pollSeconds = Number.isFinite(poll) ? Math.max(15, poll) : DEFAULT_SETTINGS.pollSeconds;
   for (const key of ['codexFastModel', 'codexNormalModel', 'codexPlannerModel']) {
-    cfg.settings[key] = typeof cfg.settings[key] === 'string' ? cfg.settings[key].trim() : '';
+    // '' is "Auto (best available)".
+    const model = typeof cfg.settings[key] === 'string' ? cfg.settings[key].trim() : '';
+    cfg.settings[key] = model.toLowerCase() === 'auto' ? '' : model;
   }
+  const seen = cfg.settings.codexPinSeen;
+  cfg.settings.codexPinSeen = seen && typeof seen === 'object' && !Array.isArray(seen) ? seen : {};
   if (!['low', 'medium', 'high', 'xhigh'].includes(cfg.settings.codexEffort)) cfg.settings.codexEffort = DEFAULT_SETTINGS.codexEffort;
   if (!Number.isInteger(cfg.settings.followUpDailyLimit) || cfg.settings.followUpDailyLimit < 0) {
     cfg.settings.followUpDailyLimit = DEFAULT_SETTINGS.followUpDailyLimit;

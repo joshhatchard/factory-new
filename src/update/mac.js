@@ -17,8 +17,8 @@ const SYSTEM_ENV = { PATH: TOOL_PATH, HOME: os.homedir() };
 async function command(file, args, { message, ...options } = {}) {
   try {
     return (await exec(file, args, { env: SYSTEM_ENV, timeout: 30000, ...options })).stdout;
-  } catch {
-    throw new Error(message || 'A macOS update command failed.');
+  } catch (err) {
+    throw new Error(message || 'A macOS update command failed.', { cause: err });
   }
 }
 

@@ -11,6 +11,8 @@ const { Fixer } = require('../src/main/fixer');
 const { UsageLedger } = require('../src/main/efficiency');
 const { run, runFile } = require('../src/main/shell');
 const { runEngine } = require('../src/main/engineRunner');
+// Never read this Mac's real Codex model list.
+process.env.CODEX_HOME = require('node:path').join(__dirname, 'no-codex-home');
 
 function temp(prefix) { return fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), prefix)); }
 function git(cwd, ...args) {

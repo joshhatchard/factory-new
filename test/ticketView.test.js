@@ -116,11 +116,11 @@ test('paused fixing offers to resume', () => {
   assert.deepEqual(ids(v), ['resume']);
 });
 
-test('duplicates and the capacity reserve need the user', () => {
+test('duplicates need review while the capacity reserve waits quietly', () => {
   assert.equal(view({}, { memory: { blockedReason: 'Duplicate of #3; not scheduling a second implementation' } }).group, 'needs');
   const v = view({}, { memory: { blockedReason: "claude has 5% manual capacity remaining; Factory preserves the 15% reserve", blockedAt: Date.now() } });
-  assert.equal(v.group, 'needs');
-  assert.deepEqual(ids(v), ['open-settings']);
+  assert.equal(v.group, 'queued');
+  assert.deepEqual(ids(v), []);
 });
 
 test('a live job wins over every other state and shows its step', () => {
@@ -143,7 +143,7 @@ test('held PRs offer fix again, merge anyway and the PR', () => {
   const concerns = { reviewVerdict: 'concerns', reviewOutcome: '- bug', reviewRepairStatus: 'manual' };
   const v = view({ state: 'prOpen' }, { memory: open(concerns) });
   assert.equal(v.group, 'needs');
-  assert.deepEqual(ids(v), ['fix-again', 'merge-anyway', 'open-pr']);
+  assert.deepEqual(ids(v), ['fix-again', 'open-pr']);
   assert.equal(v.notes, '- bug');
   const noVerdict = view({ state: 'prOpen' }, { memory: open({ reviewRepairStatus: 'manual', blockedReason: 'The fresh review did not complete; review the PR manually' }) });
   assert.equal(noVerdict.group, 'needs');
@@ -291,7 +291,7 @@ test('a shortcut needs a real modifier unless it is a function key', () => {
 test('Run review is primary only after the extra review for this head has been spent', () => {
   const pending = { reviewRepairStatus: 'review-pending', blockedReason: 'Configured attempt limit (5) has been reached' };
   const v = view({ state: 'prOpen' }, { memory: open({ ...pending, extraReviewHeads: ['abc'] }) });
-  assert.deepEqual(ids(v), ['run-review', 'fix-again', 'merge-anyway', 'open-pr']);
+  assert.deepEqual(ids(v), ['run-review', 'fix-again', 'open-pr']);
   assert.match(v.headline, /fix is finished/i);
   assert.match(v.headline + v.detail, /only the review/i);
   for (const patch of [{ extraReviewHeads: ['old'] }, { extraReviewHeads: ['abc'], reviewRepairStatus: 'manual' }, { extraReviewHeads: ['abc'], blockedReason: 'Waiting for engine cooldown' }]) {
@@ -317,7 +317,7 @@ test('the ticket and PR numbers stay distinct and Fix again is the sole primary 
   assert.equal(v.prUrl, 'https://github.com/me/app/pull/109');
   assert.equal(v.summary, 'The automatic repair round limit was reached. The review still has findings.');
   assert.deepEqual(v.actions.filter((action) => action.primary).map((action) => action.id), ['fix-again']);
-  assert.ok(v.actions.some((action) => action.id === 'merge-anyway' && !action.primary));
+  assert.ok(!v.actions.some((action) => action.id === 'acknowledge-impact'));
 });
 
 test('GitHub CI moves from queued to running to passed and labels stale observations', () => {

@@ -14,6 +14,7 @@ const LABELS: Record<TimelineStage['stage'], string> = {
   ci: 'GitHub CI',
   review: 'Review',
   repair: 'Repair',
+  model: 'Model changed',
   completed: 'Completed',
   cancelled: 'Cancelled',
 };

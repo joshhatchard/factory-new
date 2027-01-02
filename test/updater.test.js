@@ -198,7 +198,11 @@ for (const route of ['local', 'release']) {
     };
     const source = updateSource(route, {
       findRevision: async (value) => { assert.equal(value, current); return next; },
-      stageLocal: async () => { staged = true; return Buffer.from('local cert'); },
+      stageLocal: async ({ workspace }) => {
+        staged = true;
+        await fs.mkdir(path.join(workspace, 'Candidate.app'));
+        return Buffer.from('local cert');
+      },
       readVersion: async () => current,
       verifyBundle: async (_destination, version) => { assert.equal(version, current); },
       findRelease: async (value) => { assert.equal(value, current); return { version: next, id: 55 }; },
@@ -223,9 +227,17 @@ for (const route of ['local', 'release']) {
         return Object.assign(new EventEmitter(), { unref() {} });
       },
     });
+    // Staging happens while the app runs; only the swap waits.
     await updater.onSettings('selfUpdate');
-    assert.equal(staged, false);
+    assert.equal(staged, true);
+    assert.equal(handoffs, 0);
+    assert.equal(held, false);
+    assert.equal(updater.state().updater.health.phase, 'staged');
+    assert.ok(updater.state().updater.health.stagedAt);
     assert.match(updater.state().updater.wait.headline, /Notes/);
+    assert.match(updater.state().updater.wait.detail, /stop, or the next time Factory relaunches/);
+    assert.equal(updater.whenIdle(), undefined);
+    staged = false;
     assert.deepEqual(updater.state().updater.health.managedAppIds, ['notes']);
     assert.equal(updater.state().updater.health.installed, current);
     runners = false;
@@ -234,7 +246,7 @@ for (const route of ['local', 'release']) {
     });
     const poll = updater.onSettings('selfUpdate');
     await heldReady;
-    assert.equal(staged, true);
+    assert.equal(staged, false, 'the staged candidate is reused');
     assert.equal(handoffs, 0);
     assert.match(updater.state().updater.wait.headline, /jobs to finish/);
     assert.equal(updater.state().updater.health.phase, 'staged');
@@ -348,4 +360,132 @@ test('updater records bounded failure evidence from the failed operation', async
   assert.deepEqual(health.failure, { step: 'check', code: 'step-failed', at: health.failure.at });
   assert.ok(Number.isSafeInteger(health.failure.at));
   assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
+});
+
+test('local staging distinguishes a partial copy, a missing stamp directory and signing failure', async (t) => {
+  const { root } = await releaseFixture(t);
+  const workspace = path.join(root, 'stage');
+  const candidate = path.join(workspace, 'Candidate.app');
+  await fs.mkdir(workspace);
+  const options = {
+    revision, root, workspace, destination: path.join(root, 'Factory.app'),
+    buildBundle: async () => path.join(root, 'Built.app'),
+    readCertificate: async () => Buffer.from('fixture certificate'),
+    verify: async () => assert.fail('invalid candidate must never be verified or handed off'),
+  };
+  await assert.rejects(stage({
+    ...options,
+    copy: async () => {
+      await fs.mkdir(candidate);
+      throw Object.assign(new Error('/private/sensitive/path'), { code: 'ENOSPC' });
+    },
+  }), { message: 'Copy candidate bundle failed (ENOSPC).' });
+  await assert.rejects(stage({
+    ...options, copy: async () => {},
+  }), { message: 'Write candidate build stamp failed (ENOENT).' });
+  await assert.rejects(stage({
+    ...options,
+    copy: () => fs.mkdir(path.dirname(path.join(candidate, STAMP)), { recursive: true }),
+    signBundle: async () => { throw Object.assign(new Error('private signing output'), { code: 1 }); },
+  }), { message: 'Sign candidate bundle failed (exit 1).' });
+});
+
+test('staging failures are bounded per revision across updater restarts', async (t) => {
+  const { root } = await releaseFixture(t);
+  const destination = path.join(root, 'Factory.app');
+  let attempts = 0;
+  let next = revision;
+  const ctx = {
+    app: { isPackaged: true, quit: () => assert.fail('must not quit') },
+    dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, updateRunnersActive: () => false, broadcast: () => {},
+  };
+  const options = {
+    route: 'local', destination, platform: 'darwin', execPath: path.join(destination, EXECUTABLE),
+    source: {
+      installed: async () => installed, find: async () => ({ revision: next }),
+      async stage({ workspace }) {
+        attempts++;
+        await fs.mkdir(path.join(workspace, 'Candidate.app'));
+        throw new Error('Copy candidate bundle failed (ENOSPC).');
+      },
+    },
+  };
+  for (let poll = 0; poll < 5; poll++) {
+    const updater = setup(ctx, options);
+    await updater.onSettings('selfUpdate');
+    assert.match(updater.state().updater.message, /Copy candidate bundle failed \(ENOSPC\)/);
+  }
+  assert.equal(attempts, 3);
+  assert.equal((await fs.readdir(root)).some((name) => name.startsWith('.factory-update-')), false);
+  next = 'c'.repeat(40);
+  await setup(ctx, options).onSettings('selfUpdate');
+  assert.equal(attempts, 4);
+});
+
+function stagingFixture(root, overrides = {}) {
+  const destination = path.join(root, 'Factory.app');
+  const state = { stages: 0, handoffs: 0, runners: true, idle: true, next: revision, quit: false, quitting: false };
+  const ctx = {
+    app: { isPackaged: true, quit: () => { state.quit = true; } }, dataDir: root,
+    getConfig: () => ({ settings: { selfUpdate: true } }), isQuitting: () => state.quitting,
+    updateRunnersActive: () => state.runners, updateRunningApps: () => (state.runners ? ['Notes'] : []),
+    updateIdle: () => state.idle, setUpdateHold: () => {}, broadcast: () => {},
+  };
+  const options = {
+    route: 'local', destination, platform: 'darwin', execPath: path.join(destination, EXECUTABLE),
+    source: {
+      installed: async () => installed, find: async () => (state.next ? { revision: state.next } : null),
+      async stage({ workspace }) { state.stages++; await fs.mkdir(path.join(workspace, 'Candidate.app')); return {}; },
+    },
+    spawnHelper: (_file, [, workspace]) => {
+      state.handoffs++;
+      void fs.writeFile(path.join(workspace, 'ready'), '');
+      return Object.assign(new EventEmitter(), { unref() {} });
+    },
+    ...overrides,
+  };
+  const workspaces = async () => (await fs.readdir(root)).filter((name) => name.startsWith('.factory-update-'));
+  return { state, ctx, options, workspaces };
+}
+
+test('a staged update survives a relaunch and is installed without staging again', async (t) => {
+  const { root } = await releaseFixture(t);
+  const f = stagingFixture(root);
+  await setup(f.ctx, f.options).onSettings('selfUpdate');
+  assert.deepEqual([f.state.stages, f.state.handoffs], [1, 0]);
+  // Factory relaunches with managed apps stopped.
+  f.state.runners = false;
+  await setup(f.ctx, f.options).onSettings('selfUpdate');
+  assert.deepEqual([f.state.stages, f.state.handoffs, f.state.quit], [1, 1, true]);
+  assert.equal((await fs.readdir(root)).includes('factory-update-staged.json'), false);
+});
+
+test('a staged update swaps at the next idle moment', async (t) => {
+  const { root } = await releaseFixture(t);
+  const f = stagingFixture(root);
+  const updater = setup(f.ctx, f.options);
+  await updater.onSettings('selfUpdate');
+  f.state.runners = false;
+  f.state.idle = false;
+  assert.equal(updater.whenIdle(), undefined);
+  f.state.idle = true;
+  await updater.whenIdle();
+  assert.deepEqual([f.state.stages, f.state.handoffs], [1, 1]);
+});
+
+test('a newer or withdrawn revision replaces the staged candidate', async (t) => {
+  const { root } = await releaseFixture(t);
+  const f = stagingFixture(root);
+  await setup(f.ctx, f.options).onSettings('selfUpdate');
+  const [first] = await f.workspaces();
+  f.state.next = 'c'.repeat(40);
+  await setup(f.ctx, f.options).onSettings('selfUpdate');
+  const second = await f.workspaces();
+  assert.equal(second.length, 1);
+  assert.notEqual(second[0], first);
+  assert.equal(f.state.stages, 2);
+  f.state.next = null;
+  await setup(f.ctx, f.options).onSettings('selfUpdate');
+  assert.deepEqual(await f.workspaces(), []);
 });

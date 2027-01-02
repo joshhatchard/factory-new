@@ -14,6 +14,7 @@
 //   FACTORY_OUTPUT_FILE  (draft) write the reply here, or print it to stdout
 //   FACTORY_ISSUE        issue number (fix), FACTORY_REPO owner/name
 const { shellQuote: q } = require('./shell');
+const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 const CLAUDE_FIX_TOOLS = [
   'Read', 'Edit', 'Write', 'Glob', 'Grep',
@@ -61,7 +62,7 @@ const BUILT_IN = {
 // Factory creates and owns only worker sessions. Never resume an intake or
 // reviewer conversation merely because its id happens to be in persisted data.
 function workerSession(id) { return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(id); }
-function codexEffort(effort) { return ['low', 'medium', 'high', 'xhigh'].includes(effort) ? ` -c ${q(`model_reasoning_effort=${effort}`)}` : ''; }
+function codexEffort(effort) { return EFFORTS.includes(effort) ? ` -c ${q(`model_reasoning_effort=${effort}`)}` : ''; }
 function codexModel(model) {
   const name = model?.trim();
   return name ? ` --model=${q(name)}` : '';

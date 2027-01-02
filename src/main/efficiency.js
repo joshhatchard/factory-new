@@ -31,7 +31,10 @@ class UsageLedger {
     const usage = entry.usage || {};
     const safe = {
       id: crypto.randomUUID(), at: Date.now(), repo: entry.repo, issue: Number(entry.issue), stage: entry.stage,
-      attempt: Number(entry.attempt || 1), engine: entry.engine, model: usage.model || entry.model || null,
+      attempt: Number(entry.attempt || 1), engine: entry.engine,
+      // Codex is always given --model, so what was passed is what ran.
+      model: (entry.engine === 'codex' ? entry.model || usage.model : usage.model || entry.model) || null,
+      effort: entry.effort || null, ...(entry.ciRepair && { ciRepair: true }),
       sessionId: usage.sessionId || entry.sessionId || null, outcome: entry.outcome || 'unknown', reason: entry.reason || null,
       workerId: entry.workerId || null, repairOf: entry.repairOf || null,
       durationMs: Number.isFinite(entry.durationMs) ? entry.durationMs : null,
@@ -59,8 +62,51 @@ class UsageLedger {
   recordOutcome({ repo, issue, taskClass, outcome, retries = 0, engine = null, changedFiles = [] }) {
     // Outcomes are free observations, not engine calls. Keep their retry
     // evidence separate so they can train routing without consuming budget.
-    const safe = { id: crypto.randomUUID(), at: Date.now(), repo, issue: Number(issue), stage: 'outcome', engine, model: null, sessionId: null, outcome: outcome || 'unknown', reason: taskClass || 'unknown', retries: Math.max(0, Number(retries) || 0), changedFiles: normalizePaths(changedFiles) };
+    const safe = { id: crypto.randomUUID(), at: Date.now(), repo, issue: Number(issue), stage: 'outcome', engine, model: null, effort: null, sessionId: null, outcome: outcome || 'unknown', reason: taskClass || 'unknown', retries: Math.max(0, Number(retries) || 0), changedFiles: normalizePaths(changedFiles) };
     this.data.runs.push(safe); writeJson(this.file, this.data); return safe;
+  }
+  // Quality per model. A ticket counts for the model that first implemented it,
+  // once it has merged or Factory gave up on it (`failed`: "repo#issue").
+  modelSummary({ failed = new Set() } = {}) {
+    const models = new Map();
+    const tickets = new Map();
+    const row = (run) => {
+      const id = `${run.engine}:${run.model}`;
+      if (!models.has(id)) models.set(id, { engine: run.engine, model: run.model, runs: 0, outputTokens: 0, tickets: 0, firstTry: 0, repairs: 0 });
+      return models.get(id);
+    };
+    for (const run of this.data.runs) {
+      const key = `${run.repo}#${run.issue}`;
+      const ticket = tickets.get(key) || { writer: null, merged: false, repairs: 0, workers: new Set() };
+      tickets.set(key, ticket);
+      if (run.stage === 'outcome') { ticket.merged ||= run.outcome === 'merged'; continue; }
+      if (unpaidFailure(run)) continue;
+      if (run.model) {
+        const model = row(run);
+        model.runs++;
+        model.outputTokens += Number.isFinite(run.outputTokens) ? run.outputTokens : 0;
+      }
+      const repair = run.stage === 'retry' || !!run.repairOf || !!run.ciRepair;
+      if (run.stage === 'fix' && !repair) {
+        ticket.writer ||= run.model ? run : null;
+        // The same worker implementing again is a repair round.
+        const worker = run.workerId || '';
+        if (ticket.workers.has(worker)) ticket.repairs++;
+        ticket.workers.add(worker);
+      } else if (repair) ticket.repairs++;
+    }
+    for (const [key, ticket] of tickets) {
+      if (!ticket.writer || !(ticket.merged || failed.has(key))) continue;
+      const model = row(ticket.writer);
+      model.tickets++;
+      model.repairs += ticket.repairs;
+      if (ticket.merged && !ticket.repairs) model.firstTry++;
+    }
+    return [...models.values()].map(({ firstTry, repairs, ...model }) => ({
+      ...model,
+      mergedFirstTry: model.tickets ? firstTry / model.tickets : null,
+      averageRepairs: model.tickets ? repairs / model.tickets : null,
+    })).sort((a, b) => b.runs - a.runs);
   }
   outcomes({ repo, engine, taskClass } = {}) {
     return this.data.runs.filter((r) => r.stage === 'outcome'
@@ -68,16 +114,19 @@ class UsageLedger {
   }
 }
 
+// A failed call is not an attempt when it demonstrably did no work: it ended
+// within seconds, reported zero tokens, or the provider refused it on a limit.
+const UNSTARTED_MS = 5000;
+
 function unpaidFailure(run) {
   if (run.outcome !== 'failed') return false;
-  const usage = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+  if (run.reason === 'model-unavailable') return true;
   const noPositiveCache = (!Number.isFinite(run.cacheReadTokens) || run.cacheReadTokens <= 0)
     && (!Number.isFinite(run.cacheWriteTokens) || run.cacheWriteTokens <= 0);
   const explicitZeroWork = Number.isFinite(run.inputTokens) && run.inputTokens === 0
     && Number.isFinite(run.outputTokens) && run.outputTokens === 0 && noPositiveCache;
-  const noUsage = usage.every((key) => !Number.isFinite(run[key]));
   const quotaDenied = /rate.limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(String(run.reason || ''));
-  return explicitZeroWork || (quotaDenied && noUsage);
+  return quotaDenied || explicitZeroWork || (Number.isFinite(run.durationMs) && run.durationMs < UNSTARTED_MS);
 }
 
 // This is deliberately based on persisted observations only. An absent usage
@@ -271,14 +320,14 @@ function validatePlan(value) {
   return { ok: true, plan: { tasks } };
 }
 
-function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved = false, incomplete = false, highRisk = false }) {
+function reviewGate({ changedFiles = [], head, reviewedHead, verdict, approved = false, incomplete = false, highRisk = false, impactClassified = false }) {
   // Unknown and documentation-only changes can still contain executable or
   // sensitive additions. Every PR therefore needs an exact clean verdict.
   if (!Array.isArray(changedFiles) || !changedFiles.length || changedFiles.some((f) => !f || f === 'unknown')) return { required: true, ok: false, reason: 'changed paths are unknown; review is required' };
   if (incomplete) return { required: true, ok: false, reason: 'review diff was truncated or binary; manual review required' };
   if (reviewedHead !== head) return { required: true, ok: false, reason: 'diff has not been reviewed at this head' };
   if (verdict !== 'clean') return { required: true, ok: false, reason: 'review did not explicitly report a clean verdict' };
-  if ((highRisk || changedFiles.some((f) => /auth|security|payment|billing|permission|\.github\/workflows|(^|\/)(?:bin\/)?[^/]*\.(?:sh|bash|zsh|ps1|exe|bat|cmd)$/i.test(f))) && !approved) return { required: true, ok: false, reason: 'human approval required' };
+  if (!impactClassified && (highRisk || changedFiles.some((f) => /auth|security|payment|billing|permission|\.github\/workflows|(^|\/)(?:bin\/)?[^/]*\.(?:sh|bash|zsh|ps1|exe|bat|cmd)$/i.test(f))) && !approved) return { required: true, ok: false, reason: 'human approval required' };
   return { required: true, ok: true };
 }
 

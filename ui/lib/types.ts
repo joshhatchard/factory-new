@@ -58,6 +58,7 @@ export interface Settings {
   codexNormalModel: string;
   codexPlannerModel: string;
   codexEffort: 'low' | 'medium' | 'high' | 'xhigh';
+  codexPinSeen: Record<string, string | null>;
   ticketOutputBudget: number;
   ticketAttemptLimit: number;
   usageReservePercent: number;
@@ -107,7 +108,7 @@ export interface CiStatus {
 }
 
 export interface TimelineStage {
-  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
+  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'model' | 'completed' | 'cancelled';
   local?: boolean;
   detail: string;
   startedAt: number;
@@ -139,6 +140,17 @@ export interface Memory {
   reviewRepairStatus?: 'running' | 'review-pending' | 'reviewed' | 'manual' | null;
   reviewIncomplete?: boolean;
   reviewHighRisk?: boolean;
+  actionRequired?: {
+    id: string;
+    kind: string;
+    head: string | null;
+    pr: number | null;
+    reason: string;
+    tried: string;
+    next: string;
+    request: string;
+  } | null;
+  stallAlert?: { reason: string } | null;
   outcomeRecorded?: boolean;
   outcome?: string;
   mergedAt?: number;
@@ -186,6 +198,7 @@ export interface UpdaterHealth {
     | 'ci' | 'drain-retry' | 'changed' | 'installing' | 'failed';
   installed?: string | null;
   checkedAt?: number | null;
+  stagedAt?: number | null;
   failure?: {
     step: 'installed-build' | 'check' | 'stage' | 'handoff' | 'install';
     code: 'step-failed' | 'handoff-pending' | 'install-blocked';
@@ -193,6 +206,25 @@ export interface UpdaterHealth {
   } | null;
   managedAppIds?: string[];
   jobsDraining?: boolean;
+}
+
+export interface CodexState {
+  known: boolean;
+  models: string[];
+  best: string | null;
+  notices: { from: string; to: string; message: string }[];
+  newer: { key: 'codexFastModel' | 'codexNormalModel' | 'codexPlannerModel'; from: string; to: string }[];
+  unavailable: boolean;
+}
+
+export interface ModelSummary {
+  engine: string;
+  model: string;
+  runs: number;
+  tickets: number;
+  mergedFirstTry: number | null;
+  averageRepairs: number | null;
+  outputTokens: number;
 }
 
 export interface FactoryState {
@@ -219,5 +251,8 @@ export interface FactoryState {
     usage: Record<string, Usage>;
     providers?: ProviderUsage;
     memory: Record<string, Memory>;
+    factoryAlert?: { request: string } | null;
+    codex?: CodexState;
+    modelSummary?: ModelSummary[];
   };
 }

@@ -5,6 +5,8 @@ const path = require('node:path');
 const { tmpdir } = require('./helpers');
 const { UsageLedger, parseUsage, scopesOverlap, pathsFromIssue, Scheduler, ProjectBrain, reviewGate, spendGate, routeTask, validatePlan, plannerPrompt } = require('../src/main/efficiency');
 const { runEngine } = require('../src/main/engineRunner');
+// Never read this Mac's real Codex model list.
+process.env.CODEX_HOME = require('node:path').join(__dirname, 'no-codex-home');
 
 test('stage 1: ledger records actual JSON usage and failures without prompt text', () => {
   const dir = tmpdir();

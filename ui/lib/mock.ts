@@ -50,7 +50,16 @@ const memory: Record<number, Memory> = {
   11: { ...held, pr: 31, reviewRepairStatus: 'running' },
   12: { ...held, pr: 32, reviewRepairStatus: 'manual', blockedReason: 'A reviewer found a real bug the repair did not fix. Fix again recommended.' },
   13: { pr: 33, checkpointHead: 'def456', reviewRepairStatus: 'review-pending', extraReviewHeads: ['def456'], blockedReason: 'Configured output budget (20000 tokens) has been reached' },
-  14: { pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111' },
+  14: {
+    pr: 34, checkpointHead: 'aaa111', reviewVerdict: 'clean', reviewedSha: 'aaa111',
+    actionRequired: {
+      id: 'fixture-approval', kind: 'approve-impact', pr: 34, head: 'aaa111',
+      reason: 'This change affects deployment controls.',
+      tried: 'Factory completed the review and GitHub checks.',
+      next: 'Factory checks this head again before merging.',
+      request: 'Review and acknowledge the impact in Factory.',
+    },
+  },
   15: { ...held, pr: 35 },
   16: { pr: 36, checkpointHead: 'bbb222', reviewVerdict: 'clean', reviewedSha: 'bbb222', ciWait: { head: 'bbb222', since: now - 14 * 60_000 } },
   19: { pr: 30, outcome: 'merged', outcomeRecorded: true, mergedAt: now - 3_600_000 },
@@ -65,8 +74,8 @@ const usage = (paidAttempts: number, output: number | null): Usage => ({
 const settings: Settings = {
   autoApprove: false, autoMerge: true, pollSeconds: 60, shortcut: 'Control+Alt+F', defaultEngine: 'claude', fixerPaused: false,
   openAtLogin: false, selfUpdate: false, showInDock: false, parallelTickets: 2, fullLocalChecks: false, fastModel: 'haiku', normalModel: 'sonnet',
-  complexModel: '', plannerModel: 'opus', codexFastModel: '', codexNormalModel: '', codexPlannerModel: '',
-  codexEffort: 'medium', ticketOutputBudget: 20000, ticketAttemptLimit: 5,
+  complexModel: '', plannerModel: 'opus', codexFastModel: '', codexNormalModel: 'gpt-6.2-sol', codexPlannerModel: '',
+  codexEffort: 'medium', codexPinSeen: {}, ticketOutputBudget: 20000, ticketAttemptLimit: 5,
   usageReservePercent: 15, providerReservePercent: {}, providerOutputBudget: { claude: 40000, codex: 40000 }, conserveUsage: false, conserveReservePercent: 30, engineRemainingPercent: {}, allowAlternateEngine: false, requireDiffReview: true, followUpDailyLimit: 3, customEngines: [],
 };
 
@@ -108,6 +117,10 @@ export function install() {
     pendingTickets: [{ id: 'p1', appId: 'notes', title: 'The header overlaps the search box', step: 'Writing up the ticket' }],
     fixer: {
       ciStatus: { [`${REPO}#16`]: { pr: 36, head: 'bbb222', at: now, state: 'pending', notStarted: true } },
+      codex: { known: true, models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-luna'], best: 'gpt-6.3-astra', unavailable: false,
+        notices: [{ from: 'gpt-5.6-terra', to: 'gpt-6.3-astra', message: 'Model gpt-5.6-terra is no longer available, using gpt-6.3-astra' }],
+        newer: [{ key: 'codexNormalModel', from: 'gpt-6.2-sol', to: 'gpt-6.3-astra' }] },
+      modelSummary: [{ engine: 'codex', model: 'gpt-6.3-astra', runs: 12, tickets: 5, mergedFirstTry: 0.6, averageRepairs: 0.8, outputTokens: 48200 }],
       cooldowns: { codex: new Date(now).setHours(24, 33, 0, 0) },
       providers: {
         claude: { output: 14200, windows: [
@@ -174,7 +187,7 @@ export function install() {
       return { ok: true };
     },
     // Always refuses, so the inline error can be reviewed.
-    'fixer:merge-anyway': () => ({ error: 'GitHub checks are still running.' }),
+    'fixer:acknowledge-impact': () => ({ error: 'GitHub checks are still running.' }),
   };
 
   const api: FactoryApi = {

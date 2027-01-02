@@ -15,6 +15,9 @@ const { mode, UPDATE_DISTRIBUTION, VERSION, releaseTag, releaseAsset, newerVersi
 const { repo: REPO, channel: CHANNEL, arch: ARCH } = UPDATE_DISTRIBUTION;
 const API = `repos/${REPO}`;
 const POLL_MS = 5 * 60 * 1000;
+const MAX_STAGING_FAILURES = 3;
+// How often a staged update looks for an idle moment to swap in.
+const IDLE_MS = 15 * 1000;
 const MAX_DOWNLOAD = 512 * 1024 * 1024;
 
 function github(args, options) {
@@ -113,15 +116,35 @@ async function build(revision, root) {
   return path.join(dist, outputs[0], 'Factory.app');
 }
 
+class UpdateStepError extends Error {}
+
+async function updateStep(label, action) {
+  try {
+    return await action();
+  } catch (err) {
+    if (err instanceof UpdateStepError) throw err;
+    const { code, signal } = err.cause ?? err;
+    const reason = Number.isInteger(code) ? `exit ${code}`
+      : /^[A-Z][A-Z0-9_]{1,24}$/.test(code ?? '') ? code
+      : /^SIG[A-Z0-9]+$/.test(signal ?? '') ? signal : null;
+    throw new UpdateStepError(`${label} failed${reason ? ` (${reason})` : ''}.`);
+  }
+}
+
+async function cleanup(label, action, failures) {
+  try { await updateStep(label, action); }
+  catch (err) { failures.push(err.message); }
+}
+
 async function stage({ revision, root, workspace, destination, buildBundle = build, copy, readCertificate, signBundle, verify }) {
   if (!SHA.test(revision)) throw new Error('Invalid update revision.');
-  const cert = await readCertificate(destination, root);
+  const cert = await updateStep('Read and verify installed signing certificate', () => readCertificate(destination, root));
   const bundle = await buildBundle(revision, root);
   const candidate = path.join(workspace, 'Candidate.app');
-  await copy(bundle, candidate);
-  await fs.writeFile(path.join(candidate, STAMP), revision + '\n');
-  await signBundle(candidate, signingIdentity(cert));
-  await verify(destination, candidate, revision, root, cert);
+  await updateStep('Copy candidate bundle', () => copy(bundle, candidate));
+  await updateStep('Write candidate build stamp', () => fs.writeFile(path.join(candidate, STAMP), revision + '\n'));
+  await updateStep('Sign candidate bundle', () => signBundle(candidate, signingIdentity(cert)));
+  await updateStep('Verify candidate bundle and provenance', () => verify(destination, candidate, revision, root, cert));
   return cert;
 }
 
@@ -213,17 +236,23 @@ function updateSource(route, {
       return revision && { revision };
     },
     async stage({ update, workspace, destination }) {
-      const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-'));
+      const root = await updateStep('Create local build workspace', async () =>
+        fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'factory-build-')));
+      const failures = [];
+      let cert;
       try {
-        const cert = await stageLocal({
+        cert = await stageLocal({
           revision: update.revision, root, workspace, destination,
           copy: (from, to) => command('/usr/bin/ditto', [from, to], { timeout: 120000, message: 'Could not stage the Factory bundle.' }),
           readCertificate: certificate, signBundle: sign, verify: verifyPair,
         });
-        return { certificate: cert.toString('base64') };
+      } catch (err) {
+        failures.push(err.message);
       } finally {
-        await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+        await cleanup('Remove local build workspace', () => fs.rm(root, { recursive: true, force: true }), failures);
       }
+      if (failures.length) throw new UpdateStepError(failures.join(' '));
+      return { certificate: cert.toString('base64') };
     },
   };
   return null;
@@ -233,6 +262,7 @@ function updateFiles(dataDir) {
   return {
     marker: path.join(dataDir, 'factory-update-pending.json'),
     receipt: path.join(dataDir, 'factory-update-result.json'),
+    staged: path.join(dataDir, 'factory-update-staged.json'),
   };
 }
 
@@ -244,7 +274,9 @@ function updateWait(phase, apps, idle) {
   if (!phase) return null;
   if (apps.length) return {
     headline: `Factory update is waiting for ${apps.join(', ')} to stop.`,
-    detail: 'Stop the running managed apps in Factory. The update continues automatically once they stop.',
+    detail: phase === 'staged'
+      ? 'The update is ready. It installs when the running managed apps stop, or the next time Factory relaunches.'
+      : 'Stop the running managed apps in Factory. The update continues automatically once they stop.',
   };
   if (phase === 'available') return {
     headline: 'Factory update is waiting for its next check.',
@@ -266,7 +298,11 @@ function setup(ctx, {
 } = {}) {
   const available = !!source && ctx.app.isPackaged && platform === 'darwin'
     && (route !== 'release' || arch === ARCH) && execPath === path.join(destination, EXECUTABLE);
-  const { marker, receipt } = updateFiles(ctx.dataDir);
+  const { marker, receipt, staged: stagedFile } = updateFiles(ctx.dataDir);
+  // Only a directory this updater made, beside the installed bundle.
+  const stagingDir = (dir) => typeof dir === 'string' && path.dirname(dir) === path.dirname(destination)
+    && path.basename(dir).startsWith('.factory-update-');
+  let stagedAt = null;
   const enabled = () => available && ctx.getConfig().settings.selfUpdate === true;
   let message = available ? 'Waiting to check for Factory updates.' : 'Requires Factory installed in /Applications.';
   if (!source) message = 'This build uses manual Factory updates.';
@@ -280,6 +316,7 @@ function setup(ctx, {
   let checkedAt = null;
   let phase = 'unchecked';
   let failure = null;
+  let stagingFailure = null;
   const status = (text, failed = false, nextPhase = 'unchecked', evidence = null) => {
     phase = nextPhase;
     waitPhase = ['available', 'staged'].includes(phase) ? phase : null;
@@ -288,6 +325,24 @@ function setup(ctx, {
     error = failed;
     ctx.broadcast();
   };
+
+  async function discardStaged() {
+    const saved = await readReceipt(stagedFile);
+    stagedAt = null;
+    if (!saved) return;
+    if (stagingDir(saved.workspace)) await fs.rm(saved.workspace, { recursive: true, force: true }).catch(() => {});
+    await fs.unlink(stagedFile).catch(() => {});
+  }
+
+  // A candidate staged earlier, even before a relaunch, if it is still the
+  // update to install. The helper verifies it again before the swap.
+  async function reusableStaged(update) {
+    const saved = await readReceipt(stagedFile);
+    if (saved && saved.route === route && saved.installed === installed && saved.revision === update.revision
+        && saved.id === update.id && stagingDir(saved.workspace) && await exists(path.join(saved.workspace, 'Candidate.app'))) return saved;
+    await discardStaged();
+    return null;
+  }
 
   async function poll() {
     if (!enabled() || running || handedOff || ctx.isQuitting()) return;
@@ -298,8 +353,12 @@ function setup(ctx, {
     let sealed = false;
     let ownsMarker = false;
     let helper;
+    let keep = false; // a verified candidate that waits for an idle moment
     let step = 'handoff';
     let code = 'handoff-pending';
+    let previous;
+    let staging = false;
+    const failures = [];
     try {
       if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
       step = 'installed-build';
@@ -311,38 +370,44 @@ function setup(ctx, {
       const update = await source.find(installed);
       checkedAt = Date.now();
       revision = update?.revision ?? null;
-      const previous = await readReceipt(receipt);
+      previous = stagingFailure ?? await readReceipt(receipt);
       if (!revision) {
+        await discardStaged();
         status(previous?.revision === installed && !previous.blocked ? previous.message : 'Factory is up to date.', false, 'current');
         return;
       }
       if (previous?.blocked && previous.revision === revision) {
-        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: 'install', code: 'install-blocked' });
+        await discardStaged();
+        status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: previous.stagingFailures ? 'stage' : 'install', code: 'install-blocked' });
         return;
       }
       if (!permitted()) return;
-      if (ctx.updateRunnersActive()) {
-        status('Update available.', false, 'available');
-        return;
+      let ready = await reusableStaged(update);
+      if (!ready) {
+        step = 'stage';
+        status(source.preparing, false, 'preparing');
+        staging = true;
+        workspace = await updateStep('Create update workspace', () => fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')));
+        await updateStep('Restrict update workspace access', () => fs.chmod(workspace, 0o700));
+        const proof = await source.stage({ installed, update, workspace, destination });
+        staging = false;
+        ready = { route, installed, revision, id: update.id, workspace, proof, stagedAt: Date.now() };
+        await updateStep('Save the staged update', () => writeJson(stagedFile, ready));
       }
-      step = 'stage';
-      status(source.preparing, false, 'preparing');
-      workspace = await fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')).catch(() => {
-        throw new Error('Cannot stage in /Applications. Check directory write access and App Management permission.');
-      });
-      await fs.chmod(workspace, 0o700);
-      const proof = await source.stage({ installed, update, workspace, destination });
+      workspace = ready.workspace;
+      stagedAt = ready.stagedAt;
+      const { proof } = ready;
+      keep = true;
+      const waitForApps = () => status('Update staged. It installs when managed apps stop or Factory relaunches.', false, 'staged');
       if (!permitted()) return;
+      if (ctx.updateRunnersActive()) return waitForApps();
       sealed = true;
       ctx.setUpdateHold(true);
       status('Update staged.', false, 'staged');
       const drained = await waitFor(() => !permitted() || (ctx.updateIdle() && !ctx.updateRunnersActive()), 120000);
       if (!permitted()) return;
       if (!drained) {
-        if (ctx.updateRunnersActive()) {
-          status('Update available.', false, 'available');
-          return;
-        }
+        if (ctx.updateRunnersActive()) return waitForApps();
         status('Factory jobs did not finish in time. The update will retry later.', true, 'drain-retry');
         return;
       }
@@ -350,11 +415,15 @@ function setup(ctx, {
       const latest = await source.find(installed);
       checkedAt = Date.now();
       if (!latest || latest.revision !== revision || latest.id !== update.id) {
+        keep = false;
         status('The available update changed while staging. Factory will retry.', true, 'changed');
         return;
       }
       if (!permitted()) return;
       step = 'handoff';
+      // From here the handoff owns the workspace.
+      keep = false;
+      await fs.unlink(stagedFile).catch(() => {});
       await writeJson(marker, { workspace, revision, installed, pid: process.pid, mode: route, ...proof }, { flag: 'wx' });
       ownsMarker = true;
       helper = spawnHelper(execPath, ['--factory-update-helper', workspace, String(process.pid), revision], {
@@ -373,15 +442,31 @@ function setup(ctx, {
         checkedAt = Date.now();
         status(`${err.message} Factory checks again automatically.`, false, 'ci');
       } else {
-        status(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message,
-          true, 'failed', { step, code, at: Date.now() });
+        failures.push(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message);
       }
     } finally {
       if (!handedOff) {
-        helper?.kill();
-        if (ownsMarker) await fs.unlink(marker).catch(() => {});
+        if (helper) await cleanup('Stop update helper', () => helper.kill(), failures);
+        if (ownsMarker) await cleanup('Remove update handoff marker', () => fs.unlink(marker), failures);
         if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
-        if (workspace) await fs.rm(workspace, { recursive: true, force: true }).catch(() => {});
+        const beforeCleanup = failures.length;
+        if (workspace && !keep) {
+          await cleanup('Remove update workspace', () => fs.rm(workspace, { recursive: true, force: true }), failures);
+          await fs.unlink(stagedFile).catch(() => {});
+        }
+        if (failures.length) {
+          const detail = failures.join(' ');
+          if (staging || failures.length > beforeCleanup) {
+            const count = previous?.revision === revision && Number.isInteger(previous.stagingFailures)
+              ? previous.stagingFailures + 1 : 1;
+            const blocked = count >= MAX_STAGING_FAILURES || failures.length > beforeCleanup;
+            const summary = blocked ? 'Staging stopped for this update. See the self-update guide.'
+              : `Staging attempt ${count} of ${MAX_STAGING_FAILURES} failed. Factory checks again automatically.`;
+            stagingFailure = { revision, blocked, stagingFailures: count, message: summary, detail };
+            await cleanup('Save update result', () => writeJson(receipt, stagingFailure), failures);
+            status(`${summary} ${failures.join(' ')}`, true, 'failed', { step: 'stage', code: 'step-failed', at: Date.now() });
+          } else status(detail, true, 'failed', { step, code, at: Date.now() });
+        }
       }
       running = false;
     }
@@ -397,6 +482,7 @@ function setup(ctx, {
         checkedAt,
         failure: active && phase === 'failed' ? failure : null,
         managedAppIds: active && waitPhase ? ctx.updateRunningAppIds?.() ?? [] : [],
+        stagedAt: active && phase === 'staged' ? stagedAt : null,
         jobsDraining: active && phase === 'staged' && !ctx.updateIdle(),
       };
       return { updater: { health, available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
@@ -415,7 +501,12 @@ function setup(ctx, {
       }
       const timer = setInterval(poll, POLL_MS);
       const first = setTimeout(poll, 10000);
-      ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); });
+      const idle = setInterval(() => this.whenIdle(), IDLE_MS);
+      ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); clearInterval(idle); });
+    },
+    // Swap a staged update in as soon as nothing would be interrupted.
+    whenIdle() {
+      if (phase === 'staged' && !running && !ctx.updateRunnersActive() && ctx.updateIdle()) return poll();
     },
     onSettings(key) {
       if (key === 'selfUpdate') { generation++; return poll(); }

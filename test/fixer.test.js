@@ -9,6 +9,10 @@ const { FactoryReports } = require('../src/main/factoryReports');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
+const { CodexModels } = require('../src/main/codexModels');
+const { runEngine } = require('../src/main/engineRunner');
+// Never read this Mac's real Codex model list.
+process.env.CODEX_HOME = path.join(__dirname, 'no-codex-home');
 
 const queuedIssue = (number, body) => ({ number, title: `Ticket ${number}`, body, labels: [{ name: labels.STATES.approved }] });
 
@@ -42,6 +46,12 @@ function setup({ engine, checkCommand = '', autoMerge = false } = {}) {
   const dataDir = tmpdir();
   const issues = { 7: { number: 7, title: 'Make it blue', body: 'Change the colour', labels: [{ name: 'factory' }, { name: 'factory:approved' }] } };
   const gh = fakeGh(issues);
+  const getPull = gh.getPull;
+  gh.getPull = async (repo, number) => {
+    const pr = await getPull(repo, number);
+    if (typeof pr?.base !== 'string') return pr;
+    return { ...pr, base: { ref: pr.base, sha: sh(repos.root, '--git-dir', repos.remote, 'rev-parse', pr.base) } };
+  };
   const cfg = {
     apps: [{ id: 'a', name: 'App', path: repos.local, repo: 'josh/app', branch: 'main', engine: null, checkCommand }],
     settings: { defaultEngine: 'claude', customEngines: [], autoMerge, fixerPaused: false },
@@ -433,9 +443,13 @@ test('a ticket label picks the engine', async () => {
   assert.equal(engineRuns[0].engineId, 'codex');
 });
 
-test('no changes -> needs help, no PR', async () => {
-  const { fixer, gh, issues } = setup({ engine: () => ({ ok: true, text: 'Nothing to do' }) });
+test('no changes -> one different retry, then needs help, no PR', async () => {
+  const { fixer, gh, issues, engineRuns } = setup({ engine: () => ({ ok: true, text: 'Nothing to do' }) });
   await fixer.tick();
+  assert.equal(labels.stateOf(issues[7].labels), 'approved');
+  await fixer.tick();
+  assert.doesNotMatch(engineRuns[0].prompt, /previous attempt/);
+  assert.match(engineRuns[1].prompt, /previous attempt[\s\S]+changed no files[\s\S]+Nothing to do/);
   assert.equal(labels.stateOf(issues[7].labels), 'needsHelp');
   assert.ok(!gh.calls.some((c) => c[0] === 'pr'));
   assert.match(gh.calls.filter((c) => c[0] === 'comment').pop()[2], /without changing any files/);
@@ -545,7 +559,7 @@ test('the scheduler continues an initial failing checkpoint and reviews the repa
   assert.equal(s.mem().reviewedSha, repaired);
   assert.match(s.engineRuns.find((o) => o.mode === 'draft').prompt, /^\+fixed$/m);
   const pr = s.gh.pulls[s.mem().pr];
-  Object.assign(pr, { state: 'open', mergeable: true, head: { sha: repaired } });
+  Object.assign(pr, { state: 'open', mergeable: true, head: { ...pr.head, ref: 'factory/issue-7', sha: repaired }, base: { ref: 'main', sha: sh(s.repos.remote, 'rev-parse', 'main') } });
   let fresh = false;
   const checked = [];
   s.gh.checksState = async (_, sha) => {
@@ -573,7 +587,7 @@ async function runCheckpointAgain(s) {
 }
 
 for (const outcome of ['no progress', 'two improvements']) {
-  test(`a failing checkpoint with ${outcome} stops across Run again and restart`, async (t) => {
+  test(`a failing checkpoint with ${outcome} stops after two attempts, and Run again changes the prompt`, async (t) => {
     let attempts = 0;
     const s = localCheckFixture(t, (o) => {
       attempts++;
@@ -585,25 +599,23 @@ for (const outcome of ['no progress', 'two improvements']) {
     await s.fixer.tick();
     const first = s.remote();
     assert.equal(s.mem().localRepair.attempts, 1);
-    if (outcome === 'two improvements') {
-      assert.notEqual(first, original);
-      assert.equal(s.mem().checkpointHead, first);
-      assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
-    } else {
-      assert.equal(first, original);
-      assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
-    }
+    assert.equal(first === original, outcome === 'no progress');
+    assert.equal(s.mem().checkpointHead, first);
+    assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
     s.fixer = new Fixer({ ...s.fixer, ledger: null, providerUsage: null });
-    await runCheckpointAgain(s);
-    await runCheckpointAgain(s);
     await s.fixer.tick();
-    const expected = outcome === 'two improvements' ? 2 : 1;
-    assert.equal(attempts, expected);
-    assert.equal(s.mem().localRepair.attempts, expected);
-    assert.equal(s.mem().checkpointHead, s.remote());
-    assert.equal(sh(s.repos.remote, 'rev-list', '--count', `${original}..${s.remote()}`), String(expected === 2 ? 2 : 0));
+    assert.equal(attempts, 2);
+    assert.match(s.engineRuns.at(-1).prompt, /previous targeted repair did not fix/);
+    assert.equal(labels.stateOf(s.issues[7].labels), 'needsHelp');
+    assert.equal(s.mem().actionRequired.kind, 'repair-exhausted');
+    await s.fixer.tick();
+    assert.equal(attempts, 2, 'stopped until a person acts');
     assert.match(s.mem().blockedReason, outcome === 'no progress' ? /no tree changes/ : /two-attempt local repair limit/);
     assert.ok(s.mem().blockedReason.includes(s.command));
+    await runCheckpointAgain(s);
+    assert.equal(attempts, 3);
+    assert.match(s.engineRuns.at(-1).prompt, /previous targeted repair did not fix/);
+    assert.equal(s.mem().checkpointHead, s.remote());
     assert.ok(!s.gh.calls.some(([op]) => op === 'pr'));
   });
 }
@@ -1281,12 +1293,19 @@ test('a usage limit during the fresh review retries only the review', async () =
   assert.equal(s.mem().reviewVerdict, 'clean');
 });
 
-test('a review repair that fails local checks is not pushed', async () => {
-  const s = await prWithConcerns({ repair: repairFile, review: clean }, { checkCommand: 'test ! -f repair.txt' });
+test('a review repair that fails local checks is not pushed, and is retried once with the failure', async () => {
+  const s = await prWithConcerns({ repair: (o) => repairFile(o), review: clean }, { checkCommand: 'test ! -f repair.txt' });
   const before = s.head();
   await s.tick();
   assert.equal(s.head(), before);
+  assert.equal(s.mem().reviewRepairStatus, null);
+  await s.tick();
+  await s.tick();
+  assert.equal(s.calls.repair, 2);
+  assert.match(s.engineRuns.at(-1).prompt, /last repair attempt failed[\s\S]+test ! -f repair\.txt/);
+  assert.equal(s.head(), before);
   assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.equal(s.mem().actionRequired.kind, 'repair-exhausted');
   assert.equal(s.calls.review, 1);
 });
 
@@ -1307,20 +1326,10 @@ test('Fix again runs another round with the owner note after Factory gave up', a
   assert.match(s.mem().blockedReason, /made no changes/);
 });
 
-test('Merge anyway accepts concerns only for the commit shown and only with passing checks', async () => {
+test('a blocker cannot be acknowledged as an impact approval', async () => {
   const s = await prWithConcerns({ repair: repairFile, review: clean });
-  const app = s.cfg.apps[0];
-  await assert.rejects(s.fixer.mergeAnyway(app, 7, 'some-older-sha'), /changed since/);
-  s.gh.pulls.checks = 'failure';
-  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /checks have not passed/);
-  s.gh.pulls.checks = 'pending';
-  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /still running/);
+  await assert.rejects(s.fixer.acknowledgeImpact(s.cfg.apps[0], 7, s.head()), /approval request changed/);
   assert.equal(s.merges().length, 0);
-  s.gh.pulls.checks = 'success';
-  await s.fixer.mergeAnyway(app, 7, s.head());
-  assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
-  assert.equal(s.mem().outcome, 'merged');
-  await assert.rejects(s.fixer.mergeAnyway(app, 7, s.head()), /no open Factory PR/);
 });
 
 test('Run again gives a capped ticket a fresh allowance and starts it after the provider cooldown', async (t) => {
@@ -1761,7 +1770,7 @@ for (const limit of ['ticketAttemptLimit', 'ticketOutputBudget']) {
     await s.fixer.tick();
     const mem = s.fixer.memory['josh/app#7'];
     assert.equal(mem.reviewedSha, mem.checkpointHead);
-    Object.assign(s.gh.pulls[mem.pr], { state: 'open', mergeable: true, head: { sha: mem.checkpointHead } });
+    Object.assign(s.gh.pulls[mem.pr], { state: 'open', mergeable: true, head: { sha: mem.checkpointHead, ref: mem.branch } });
     await s.fixer.mergeTick();
     assert.deepEqual(s.gh.calls.find((call) => call[0] === 'merge'), ['merge', mem.pr, mem.checkpointHead]);
     assert.deepEqual(s.engineRuns.map((run) => run.mode), ['fix', 'draft']);
@@ -1788,7 +1797,7 @@ test('Fix again can overshoot a fresh output allowance and still review and merg
 test('an old capped review resumes on poll, and a quota refusal leaves the extra review available', async () => {
   const s = await prWithConcerns({ repair: repairFile, review: (o, calls) => calls.review === 2 ? limited : clean() });
   s.cfg.settings.ticketAttemptLimit = 2;
-  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending', reviewVerdict: null, blockedReason: 'Review findings repaired; fresh review is waiting: Configured attempt limit (2) has been reached' });
+  s.fixer.remember('josh/app', 7, { reviewSingle: null, reviewRepairStatus: 'review-pending', reviewVerdict: null, blockedReason: 'Review findings repaired; fresh review is waiting: Configured attempt limit (2) has been reached' });
   await s.tick();
   assert.equal(s.calls.review, 2);
   assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 2);
@@ -1838,7 +1847,7 @@ test('pause, reserve, provider cooldown and repeated failures still stop an over
 
 test('Fix again without a note on a pending review ignores findings from the previous commit', async () => {
   const s = await prWithConcerns({ repair: repairFile, review: clean });
-  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending' });
+  s.fixer.remember('josh/app', 7, { reviewSingle: null, reviewRepairStatus: 'review-pending' });
   await s.fixer.fixAgain(s.cfg.apps[0], 7);
   await s.fixer.drain();
   assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 2 });
@@ -1856,7 +1865,7 @@ test('a failed extra review stays held until the owner asks for only the review'
     review: (o, calls) => calls.review === 2 ? { ok: false, error: 'Review failed' } : clean(),
   }, { autoMerge: true });
   s.cfg.settings.ticketAttemptLimit = 2;
-  s.fixer.remember('josh/app', 7, { reviewRepairStatus: 'review-pending' });
+  s.fixer.remember('josh/app', 7, { reviewSingle: null, reviewRepairStatus: 'review-pending' });
   await s.tick();
   await s.tick();
   assert.equal(s.calls.review, 2);
@@ -1910,8 +1919,11 @@ test('a confidently new blocker gets a targeted repair and only the clean checke
   const review = s.engineRuns.at(-1);
   assert.equal(review.mode, 'draft');
   assert.ok(!review.sessionId);
-  assert.match(review.prompt, /diff --git a\/blue.txt/);
+  // The re-review sees the listed blocker and the repaired hunks only.
+  assert.match(review.prompt, /re-review of a targeted repair/);
+  assert.match(review.prompt, /loses the selection/);
   assert.match(review.prompt, /diff --git a\/second.txt/);
+  assert.doesNotMatch(review.prompt, /diff --git a\/blue.txt|diff --git a\/repair.txt/);
   s.gh.pulls.checks = 'pending';
   await s.tick();
   assert.equal(s.merges().length, 0);
@@ -1922,21 +1934,39 @@ test('a confidently new blocker gets a targeted repair and only the clean checke
 });
 
 for (const [name, next, reason] of [
-  ['unchanged A', [blockerA], /same blocker/],
-  ['reworded A', [{ ...blockerA, text: 'Saved data is lost on deletion.', identity: undefined }], /could not tell/],
-  ['mixed A and B', [blockerA, blockerB], /same blocker/],
-  ['new B at the paid call cap', [blockerB], /new blockers.*paid calls/i],
+  ['unchanged A', [blockerA], /round limit.*blocker remains unresolved/i],
+  ['reworded A', [{ ...blockerA, text: 'Saved data is lost on deletion.', identity: undefined }], /round limit.*blocker remains unresolved/i],
+  ['mixed A and B', [blockerA, blockerB], /round limit.*blocker remains unresolved/i],
 ]) {
-  test(`${name} holds without another repair call`, async () => {
-    const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: () => findings(...next) }, { autoMerge: true });
-    s.cfg.settings.ticketAttemptLimit = name.includes('cap') ? 5 : 6;
-    await s.tick(); await s.tick();
-    assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  test(`${name} gets a second, different repair and then holds at the cap`, async () => {
+    // One regression per listed blocker.
+    const repair = (o, calls) => {
+      const result = repairFile(o, calls);
+      fs.appendFileSync(path.join(o.cwd, `test/repair-${calls.repair}.test.js`), `require('node:test')('Factory regression 2: repair ${calls.repair}', () => {});\n`);
+      return result;
+    };
+    const s = await prWithConcerns({ initial: findings(blockerA), repair, review: () => findings(...next) }, { autoMerge: true });
+    s.cfg.settings.ticketAttemptLimit = 10;
+    await s.tick(); await s.tick(); await s.tick(); await s.tick();
+    const repairs = s.engineRuns.filter((o) => o.reviewRepair);
+    assert.equal(repairs.length, 2, s.mem().blockedReason);
+    assert.doesNotMatch(repairs[0].prompt, /previous repair did not resolve/);
+    assert.match(repairs[1].prompt, /previous repair did not resolve/);
     assert.equal(s.mem().reviewRepairStatus, 'manual');
     assert.match(s.mem().blockedReason, reason);
     assert.equal(s.merges().length, 0);
   });
 }
+
+test('new B at the paid call cap holds without another repair call', async () => {
+  const s = await prWithConcerns({ initial: findings(blockerA), repair: repairFile, review: () => findings(blockerB) }, { autoMerge: true });
+  s.cfg.settings.ticketAttemptLimit = 5;
+  await s.tick(); await s.tick();
+  assert.deepEqual(s.calls, { fix: 1, repair: 1, review: 2 });
+  assert.equal(s.mem().reviewRepairStatus, 'manual');
+  assert.match(s.mem().blockedReason, /new blockers.*paid calls/i);
+  assert.equal(s.merges().length, 0);
+});
 
 test('new blockers at the output budget hold after the existing fresh review allowance', async () => {
   const s = await prWithConcerns({
@@ -2049,7 +2079,7 @@ function mockFollowUpIssues(s) {
   return create;
 }
 
-test('minor-only review merges and files one issue for all concrete findings', async () => {
+test('minor-only review merges and files one issue for all minor findings', async () => {
   const s = await prWithConcerns({ initial: findings(...minorFindings) }, { autoMerge: true });
   const create = mockFollowUpIssues(s);
   await s.tick();
@@ -2057,10 +2087,9 @@ test('minor-only review merges and files one issue for all concrete findings', a
   assert.deepEqual(s.merges().map((c) => c[2]), [s.head()]);
   assert.deepEqual(s.calls, { fix: 1, repair: 0, review: 1 });
   assert.equal(create.length, 1);
-  assert.match(create[0].body, /Test deletion[\s\S]+empty canvas/);
-  assert.doesNotMatch(create[0].body, /padding/);
+  assert.match(create[0].body, /Test deletion[\s\S]+empty canvas[\s\S]+padding/);
   assert.ok(create[0].labels.includes(labels.FOLLOW_UP));
-  assert.ok(s.gh.calls.some(([op, n, body]) => op === 'comment' && n === s.mem().pr && /padding/.test(body)));
+  assert.ok(!s.gh.calls.some(([op, n]) => op === 'comment' && n === s.mem().pr), 'the one follow-up issue carries every minor');
   s.issues[200] = { number: 200, title: 'Normal ticket', labels: [{ name: labels.STATES.approved }] };
   assert.deepEqual((await s.fixer.nextTickets(2)).map(({ issue }) => issue.number), [200]);
   delete s.issues[200];
@@ -2370,4 +2399,555 @@ test('cancellation times out while a worker is still stopping and can be retried
   }
   await fixer.cancel(cfg.apps[0], 7);
   assert.equal(issues[7].state, 'closed');
+});
+
+test('large diff reviews resume after capacity without repeating paid ranges and check the whole PR', async (t) => {
+  const calls = [];
+  let s;
+  s = setup({ autoMerge: true, engine: (o) => {
+    if (o.mode === 'fix') {
+      fs.writeFileSync(path.join(o.cwd, 'first.txt'), 'a'.repeat(31000) + '\n');
+      fs.writeFileSync(path.join(o.cwd, 'second.txt'), 'b'.repeat(30000) + '\n');
+      return { ok: true, text: 'done', usage: { sessionId: 'worker-session' } };
+    }
+    calls.push(o.prompt);
+    if (calls.length === 1) {
+      s.cfg.settings.engineRemainingPercent = { claude: 0 };
+      return { ok: true, text: 'REVIEW: clean\nSUMMARY: first.txt describes the input format.', usage: {} };
+    }
+    if (calls.length === 2) {
+      return { ok: true, text: 'REVIEW: clean\nSUMMARY: second.txt describes the output format.', usage: {} };
+    }
+    return findings({ severity: 'blocker', text: 'The input and output formats disagree.' });
+  } });
+  const { fixer, repos, issues, cfg, gh } = s;
+  t.after(() => {
+    fs.rmSync(repos.root, { recursive: true, force: true });
+    fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+  });
+  cfg.settings.requireDiffReview = true;
+  await fixer.tick();
+  assert.equal(calls.length, 1);
+  assert.equal(labels.stateOf(issues[7].labels), 'approved');
+  cfg.settings.engineRemainingPercent = {};
+  fixer.memory = JSON.parse(fs.readFileSync(fixer.stateFile, 'utf8'));
+  await fixer.tick();
+  assert.equal(s.engineRuns.filter(({ mode }) => mode === 'fix').length, 1);
+  assert.equal(calls.length, 3);
+  assert.match(calls[0], /\+a{31000}/);
+  assert.match(calls[1], /\+b{30000}/);
+  assert.match(calls[2], /first\.txt describes the input format/);
+  assert.match(calls[2], /second\.txt describes the output format/);
+  assert.doesNotMatch(calls[2], /[ab]{200}/);
+  const mem = fixer.memory['josh/app#7'];
+  assert.equal(mem.reviewVerdict, 'concerns');
+  assert.equal(mem.reviewIncomplete, false);
+  assert.match(mem.reviewOutcome, /formats disagree/);
+  assert.equal(gh.calls.filter(([type]) => type === 'merge').length, 0);
+});
+
+for (const outcome of ['malformed section', 'section blocker', 'changed head', 'limited budget', 'lost coverage']) {
+  test(`large review fails closed for ${outcome}`, async (t) => {
+    let reviews = 0;
+    const s = setup({ autoMerge: true, engine: (o) => {
+      if (o.mode === 'fix') {
+        fs.writeFileSync(path.join(o.cwd, 'first.txt'), 'x'.repeat(32000) + '\n');
+        fs.writeFileSync(path.join(o.cwd, 'second.txt'), 'y'.repeat(31000) + '\n');
+        return { ok: true, text: 'done', usage: { sessionId: 'fixture' } };
+      }
+      reviews++;
+      if (reviews === 1 && outcome === 'changed head') sh(o.cwd, 'commit', '--allow-empty', '-qm', 'changed during review');
+      if (reviews === 2 && outcome === 'malformed section') return clean();
+      if (reviews === 1 && outcome === 'section blocker') {
+        return { ok: true, text: findings({ severity: 'blocker', text: 'The first file drops the existing format.' }).text + '\nSUMMARY: Changed the saved format.' };
+      }
+      return { ok: true, text: /integration pass/.test(o.prompt) ? 'REVIEW: clean' : 'REVIEW: clean\nSUMMARY: The data remains local.' };
+    } });
+    const { fixer, repos, cfg, gh, issues } = s;
+    t.after(() => {
+      fs.rmSync(repos.root, { recursive: true, force: true });
+      fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+    });
+    cfg.settings.requireDiffReview = true;
+    if (outcome === 'limited budget') cfg.settings.ticketAttemptLimit = 2;
+    await fixer.tick();
+    const mem = fixer.memory['josh/app#7'];
+    if (outcome === 'lost coverage') {
+      assert.equal(mem.reviewVerdict, 'clean');
+      assert.equal(reviews, 3);
+      const pr = gh.pulls[mem.pr];
+      Object.assign(pr, { state: 'open', mergeable: true, head: { sha: mem.checkpointHead, ref: mem.branch } });
+      mem.reviewCoverage.sections.pop();
+      assert.equal(await fixer.tryMerge(cfg.apps[0], issues[7], mem.pr), 'review');
+      assert.match(fixer.memory['josh/app#7'].blockedReason, /complete review evidence/);
+    } else {
+      assert.ok(!mem.reviewedSha);
+      // A section blocker still gets the whole-PR pass.
+      assert.equal(reviews, ['changed head', 'limited budget'].includes(outcome) ? 1 : outcome === 'section blocker' ? 3 : 2);
+      if (outcome === 'malformed section') assert.match(mem.blockedReason, /section 2 of 2/);
+      if (outcome === 'section blocker') assert.match(mem.reviewOutcome, /drops the existing format/);
+      if (outcome === 'changed head') assert.match(mem.blockedReason, /changed ticket, head, base or workspace/);
+      if (outcome === 'limited budget') assert.match(mem.blockedReason, /attempt limit/);
+    }
+    assert.equal(gh.calls.filter(([type]) => type === 'merge').length, 0);
+  });
+}
+
+test('a saved checkpoint waits for its original provider even when an alternate is enabled', async (t) => {
+  const s = setup({ engine: (o) => {
+    if (o.mode === 'draft') return clean();
+    s.cfg.settings.engineRemainingPercent = { claude: 0 };
+    fs.writeFileSync(path.join(o.cwd, 'checkpoint.txt'), 'ready');
+    return { ok: true, text: 'done', usage: { sessionId: 'worker-session' } };
+  } });
+  t.after(() => {
+    fs.rmSync(s.repos.root, { recursive: true, force: true });
+    fs.rmSync(s.fixer.dataDir, { recursive: true, force: true });
+  });
+  s.fixer.installed = async () => ({ claude: true, codex: true });
+  s.cfg.settings.allowAlternateEngine = true;
+  s.cfg.settings.requireDiffReview = true;
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map(({ engineId, mode }) => [engineId, mode]), [['claude', 'fix']]);
+  await s.fixer.tick();
+  assert.equal(s.engineRuns.length, 1);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'approved');
+  s.cfg.settings.engineRemainingPercent = {};
+  await s.fixer.tick();
+  assert.deepEqual(s.engineRuns.map(({ engineId, mode }) => [engineId, mode]), [['claude', 'fix'], ['claude', 'draft']]);
+  assert.equal(labels.stateOf(s.issues[7].labels), 'prOpen');
+});
+
+test('a deployment acknowledgement is authorized and bound to the clean checked PR head', async (t) => {
+  const s = setup({ autoMerge: true, engine: (o) => {
+    if (o.mode === 'draft') return clean();
+    fs.writeFileSync(path.join(o.cwd, 'release.sh'), 'npm publish\n');
+    return { ok: true, text: 'done' };
+  } });
+  const { cfg, fixer, gh, issues, repos } = s;
+  t.after(() => {
+    fs.rmSync(repos.root, { recursive: true, force: true });
+    fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+  });
+  cfg.settings.requireDiffReview = true;
+  await fixer.tick();
+  const [app] = cfg.apps;
+  const mem = () => fixer.memory['josh/app#7'];
+  const pr = gh.pulls[mem().pr];
+  const head = mem().checkpointHead;
+  Object.assign(pr, { state: 'open', mergeable: true, head: { sha: head, ref: mem().branch } });
+  gh.pulls.checks = 'pending';
+  assert.equal(await fixer.tryMerge(app, issues[7], pr.number), 'waiting');
+  assert.ok(!mem().actionRequired);
+  gh.pulls.checks = 'success';
+  assert.equal(await fixer.tryMerge(app, issues[7], pr.number), 'review');
+  const action = mem().actionRequired;
+  assert.equal(action.kind, 'approve-impact');
+  assert.equal(action.head, head);
+  await fixer.tryMerge(app, issues[7], pr.number);
+  assert.equal(mem().actionRequired.id, action.id);
+  gh.login = async () => 'josh';
+  gh.api = async () => ({ full_name: app.repo, permissions: { admin: false } });
+  await assert.rejects(fixer.acknowledgeImpact(app, 7, action.id), /repository administrator/);
+  gh.api = async () => ({ full_name: app.repo, permissions: { admin: true } });
+  pr.head = { ...pr.head, sha: 'changed' };
+  await assert.rejects(fixer.acknowledgeImpact(app, 7, action.id), /changed/);
+  pr.head = { ...pr.head, sha: head };
+  await fixer.acknowledgeImpact(app, 7, action.id);
+  assert.ok(!mem().actionRequired);
+  assert.equal(gh.calls.some(([call]) => call === 'merge'), false);
+  assert.equal(await fixer.tryMerge(app, issues[7], pr.number), 'merged');
+  assert.deepEqual(gh.calls.find(([call]) => call === 'merge'), ['merge', pr.number, head]);
+});
+
+test('unattended fixture resumes a large review, fixes a bug and CI, then parks for one acknowledgement', async (t) => {
+  const { ActionNotifications } = require('../src/main/actionNotifications');
+  const sections = new Map();
+  const notices = [];
+  const navigation = [];
+  const bounces = [];
+  const checks = new Map();
+  const checked = [];
+  const calls = { fix: 0, reviewRepair: 0, ciRepair: 0, independent: 0 };
+  let pause = true;
+  let s;
+  s = setup({ autoMerge: true, engine: (o) => {
+    const write = (file, content) => fs.writeFileSync(path.join(o.cwd, file), content);
+    if (o.issue === 8) {
+      if (o.mode === 'draft') return clean();
+      calls.independent++;
+      write('README.md', 'Independent work\n');
+      return { ok: true, text: 'done' };
+    }
+    if (o.mode === 'draft') {
+      const head = sh(o.cwd, 'rev-parse', 'HEAD');
+      const section = o.prompt.match(/Review patch section (\d+) of (\d+)/);
+      if (section) {
+        const [, number, count] = section;
+        assert.ok(Number(count) >= 2);
+        const key = `${head}:${number}`;
+        sections.set(key, (sections.get(key) || 0) + 1);
+        if (pause) {
+          pause = false;
+          s.cfg.settings.engineRemainingPercent = { claude: 0 };
+        }
+        return { ok: true, text: 'REVIEW: clean\nSUMMARY: Checked fixture format and release wiring.' };
+      }
+      if (/re-review of a targeted repair/.test(o.prompt)) return clean();
+      assert.match(o.prompt, /whole-PR integration pass/);
+      return fs.readFileSync(path.join(o.cwd, 'first.txt'), 'utf8').endsWith('valid\n')
+        ? clean()
+        : findings({ severity: 'blocker', text: 'The input misses its required valid marker.', identity: {
+          path: 'first.txt', anchor: 'marker', invariant: 'valid-input-marker',
+        } });
+    }
+    if (o.reviewRepair) {
+      calls.reviewRepair++;
+      assert.match(o.prompt, /required valid marker/);
+      write('first.txt', 'a'.repeat(31000) + '\nvalid\n');
+      write('test/marker.test.js', "require('node:test')('Factory regression 1: valid marker', () => require('node:assert/strict').ok(require('node:fs').readFileSync('first.txt', 'utf8').endsWith('valid\\n')));\n");
+      return { ok: true, text: 'marker repaired', usage: { sessionId: 'fixture-worker' } };
+    }
+    if (o.ciRepair) {
+      calls.ciRepair++;
+      assert.match(o.prompt, /fixture CI mismatch/);
+      write('ci.txt', 'checks repaired\n');
+      return { ok: true, text: 'CI repaired', usage: { sessionId: 'fixture-worker' } };
+    }
+    calls.fix++;
+    write('first.txt', 'a'.repeat(31000) + '\n');
+    write('second.txt', 'b'.repeat(31000) + '\n');
+    write('release.sh', 'npm publish\n');
+    return { ok: true, text: 'implemented', usage: { sessionId: 'fixture-worker' } };
+  } });
+  const { cfg, gh, issues, repos } = s;
+  let fixer = s.fixer;
+  t.after(() => {
+    fs.rmSync(repos.root, { recursive: true, force: true });
+    fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+  });
+  repos.commit('package.json', '{"scripts":{"test":"node --test test/*.test.js"}}');
+  fs.mkdirSync(path.join(repos.cloud, 'test'));
+  repos.commit('test/base.test.js', "require('node:test')('base', () => {});\n");
+  Object.assign(cfg.settings, {
+    requireDiffReview: true, parallelTickets: 1, ticketAttemptLimit: 20, ticketOutputBudget: 40000,
+    usageReservePercent: 15, allowAlternateEngine: true,
+  });
+  const [app] = cfg.apps;
+  const gitRemote = (...args) => sh(repos.root, '--git-dir', repos.remote, ...args);
+  gh.getPull = async (_repo, number) => {
+    const raw = gh.pulls[number];
+    if (!raw) return null;
+    const base = { ref: raw.base, sha: gitRemote('rev-parse', raw.base) };
+    const head = { ref: raw.head, sha: gitRemote('rev-parse', raw.head) };
+    const changes = gitRemote('diff', '--name-only', base.sha, head.sha).split('\n').filter(Boolean);
+    return { ...raw, base, head, state: raw.merged ? 'closed' : 'open', mergeable: true, changed_files: changes.length };
+  };
+  gh.pullPaths = async (_repo, pr) => gitRemote('diff', '--name-only', pr.base.sha, pr.head.sha).split('\n').filter(Boolean);
+  gh.checksState = async (_repo, head) => { checked.push(head); return checks.get(head) || 'pending'; };
+  gh.failedChecks = async () => [{ name: 'fixture CI', log: 'fixture CI mismatch' }];
+  gh.login = async () => 'fixture-admin';
+  gh.api = async (endpoint) => (endpoint.includes('/pulls?') ? [] : { full_name: app.repo, permissions: { admin: true } });
+  class Notification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(options) { super(); this.options = options; }
+    show() { notices.push(this); }
+  }
+  const makeAlerts = () => new ActionNotifications({
+    dataDir: fixer.dataDir, platform: 'darwin', Notification,
+    app: { dock: { bounce: (kind) => bounces.push(kind) } },
+    navigate: (target) => navigation.push(target),
+  });
+  let alerts = makeAlerts();
+  const tick = async () => { await fixer.tick(); alerts.poll(cfg.apps, fixer.memory); };
+  const restart = () => {
+    fixer = new Fixer({ ...fixer, ledger: null, providerUsage: null });
+    alerts = makeAlerts();
+  };
+  const mem = () => fixer.memory['josh/app#7'];
+  const merges = () => gh.calls.filter(([type]) => type === 'merge');
+  await tick();
+  assert.ok(mem().reviewCoverage.lineage.length > 55000);
+  assert.equal(mem().reviewCoverage.sections.length, 1);
+  assert.equal(mem().pr ?? null, null);
+  assert.equal(notices.length, 0);
+  await tick();
+  assert.equal(sections.size, 1);
+  cfg.settings.engineRemainingPercent = {};
+  restart();
+  await tick();
+  assert.equal(mem().reviewVerdict, 'concerns');
+  const pr = mem().pr;
+  const initial = mem().checkpointHead;
+  assert.ok(pr, mem().blockedReason);
+  assert.equal(notices.length, 0);
+  await tick();
+  assert.equal(calls.reviewRepair, 1, mem().blockedReason);
+  assert.equal(mem().reviewVerdict, 'clean', mem().blockedReason);
+  const repaired = mem().checkpointHead;
+  assert.notEqual(repaired, initial);
+  checks.set(repaired, 'failure');
+  await tick();
+  assert.equal(calls.ciRepair, 1, mem().blockedReason);
+  const current = mem().checkpointHead;
+  assert.notEqual(current, repaired);
+  assert.equal(mem().reviewedSha, current, mem().blockedReason);
+  assert.equal(notices.length, 0);
+  assert.deepEqual(merges(), []);
+  checks.set(current, 'success');
+  issues[8] = queuedIssue(8, 'Update `README.md`');
+  issues[9] = queuedIssue(9, 'Update `first.txt`');
+  await tick();
+  assert.equal(calls.independent, 1);
+  assert.match(fixer.memory['josh/app#9'].blockedReason, /#7.*overlapping/);
+  delete issues[9]; // The overlapping fixture has served its scheduling assertion.
+  assert.equal(mem().actionRequired.kind, 'approve-impact');
+  assert.equal(mem().actionRequired.head, current);
+  assert.equal(notices.length, 1);
+  notices[0].emit('click');
+  assert.deepEqual(navigation, [{ appId: app.id, ticket: 7, pr, repo: app.repo }]);
+  assert.deepEqual(merges(), []);
+  restart();
+  await tick();
+  assert.deepEqual(bounces, ['informational']);
+  assert.equal(notices.length, 1);
+  const liveChecks = gh.checksState;
+  const ticketBody = issues[7].body;
+  gh.checksState = async (...args) => {
+    issues[7] = { ...issues[7], body: 'Requirements changed during acknowledgement.' };
+    return liveChecks(...args);
+  };
+  await assert.rejects(fixer.acknowledgeImpact(app, 7, mem().actionRequired.id), /changed/);
+  issues[7] = { ...issues[7], body: ticketBody };
+  gh.checksState = liveChecks;
+  await fixer.acknowledgeImpact(app, 7, mem().actionRequired.id);
+  checks.set(current, 'pending');
+  await tick();
+  assert.deepEqual(merges(), []);
+  checks.set(current, 'success');
+  await tick();
+  assert.deepEqual(merges(), [['merge', pr, current]]);
+  assert.ok(checked.includes(repaired) && checked.includes(current));
+  assert.deepEqual(calls, { fix: 1, reviewRepair: 1, ciRepair: 1, independent: 1 });
+  assert.ok([...sections.values()].every((count) => count === 1));
+  assert.equal(cfg.settings.ticketAttemptLimit, 20);
+});
+
+for (const large of [false, true]) {
+  test(`uncertain sensitive impact parks a ${large ? 'sectioned' : 'small'} PR even with a clean bug verdict`, async (t) => {
+    const s = setup({ autoMerge: true, engine: (o) => {
+      if (o.mode === 'draft') {
+        if (large && !o.prompt.includes('Review patch section')) {
+          assert.match(o.prompt, /Deployment determines whether the write route is public/);
+          return clean();
+        }
+        const reportsImpact = !large || o.prompt.includes('+register(policy.current())');
+        const impact = reportsImpact ? '\nIMPACT: [{"category":"uncertain","path":"router.js","evidence":"Deployment determines whether the write route is public."}]' : '';
+        return { ok: true, text: `REVIEW: clean${impact}${large ? '\nSUMMARY: Reviewed the changed paths in this section.' : ''}` };
+      }
+      fs.writeFileSync(path.join(o.cwd, 'router.js'), 'register(policy.current())\n');
+      if (large) {
+        fs.writeFileSync(path.join(o.cwd, 'first.txt'), 'a'.repeat(32000) + '\n');
+        fs.writeFileSync(path.join(o.cwd, 'second.txt'), 'b'.repeat(31000) + '\n');
+      }
+      return { ok: true, text: 'done' };
+    } });
+    const { cfg, fixer, gh, issues, repos } = s;
+    t.after(() => {
+      fs.rmSync(repos.root, { recursive: true, force: true });
+      fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+    });
+    cfg.settings.requireDiffReview = true;
+    await fixer.tick();
+    const mem = () => fixer.memory['josh/app#7'];
+    const pr = gh.pulls[mem().pr];
+    Object.assign(pr, { state: 'open', mergeable: true, head: { sha: mem().checkpointHead, ref: mem().branch } });
+    assert.equal(mem().reviewVerdict, 'clean');
+    assert.equal(await fixer.tryMerge(cfg.apps[0], issues[7], pr.number), 'review');
+    assert.equal(mem().actionRequired.kind, 'inspect-impact');
+    assert.match(mem().actionRequired.reason, /router\.js/);
+    assert.ok(!gh.calls.some(([call]) => call === 'merge'));
+  });
+}
+
+for (const interrupted of ['before PR creation', 'during the reviewer call']) {
+  test(`small review checkpoint does not repeat a paid call interrupted ${interrupted}`, async (t) => {
+    let draftCalls = 0;
+    const s = setup({ engine: (o) => {
+      if (o.mode === 'draft') {
+        draftCalls++;
+        if (draftCalls === 1 && interrupted === 'during the reviewer call') throw new Error('Fixture reviewer interrupted');
+        return clean();
+      }
+      fs.writeFileSync(path.join(o.cwd, 'change.txt'), 'fixture\n');
+      return { ok: true, text: 'done' };
+    } });
+    const { cfg, fixer, issues, repos } = s;
+    t.after(() => {
+      fs.rmSync(repos.root, { recursive: true, force: true });
+      fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+    });
+    cfg.settings.requireDiffReview = true;
+    if (interrupted === 'before PR creation') fixer.openPull = async () => { throw new Error('Fixture PR creation interrupted'); };
+    await fixer.tick();
+    assert.equal(draftCalls, 1);
+    const restarted = new Fixer({ ...fixer, ledger: null, providerUsage: null });
+    issues[7].labels = [{ name: labels.STATES.approved }];
+    await restarted.tick();
+    assert.equal(draftCalls, 1);
+    const mem = restarted.memory['josh/app#7'];
+    if (interrupted === 'before PR creation') {
+      assert.equal(mem.reviewVerdict, 'clean');
+      assert.ok(mem.pr > 0);
+    } else {
+      assert.ok(mem.reviewIncomplete);
+      assert.match(mem.blockedReason, /interrupted/i);
+    }
+  });
+}
+
+test('an unresolved merge conflict produces one action for the exact PR head', async (t) => {
+  const s = setup({ autoMerge: true, engine: (o) => {
+    if (o.mode === 'draft') return clean();
+    fs.writeFileSync(path.join(o.cwd, 'app.js'), 'console.log("fixture branch");\n');
+    return { ok: true, text: 'done' };
+  } });
+  const { cfg, fixer, gh, issues, repos } = s;
+  t.after(() => {
+    fs.rmSync(repos.root, { recursive: true, force: true });
+    fs.rmSync(fixer.dataDir, { recursive: true, force: true });
+  });
+  cfg.settings.requireDiffReview = true;
+  await fixer.tick();
+  const mem = () => fixer.memory['josh/app#7'];
+  const head = mem().checkpointHead;
+  const pr = gh.pulls[mem().pr];
+  Object.assign(pr, { state: 'open', mergeable: false, head: { sha: head, ref: mem().branch } });
+  repos.commit('app.js', 'console.log("fixture main");\n');
+  gh.pulls.checks = 'pending';
+  assert.equal(await fixer.tryMerge(cfg.apps[0], issues[7], pr.number), 'waiting');
+  assert.ok(!mem().actionRequired);
+  gh.pulls.checks = 'success';
+  assert.equal(await fixer.tryMerge(cfg.apps[0], issues[7], pr.number), 'conflict');
+  const action = mem().actionRequired;
+  assert.equal(action.kind, 'resolve-conflict');
+  assert.equal(action.pr, pr.number);
+  assert.equal(action.head, head);
+  assert.match(action.reason, /app\.js/);
+  assert.equal(await fixer.tryMerge(cfg.apps[0], issues[7], pr.number), 'conflict');
+  assert.equal(mem().actionRequired.id, action.id);
+  assert.equal(s.engineRuns.filter((o) => o.mode === 'draft').length, 1);
+  assert.ok(!gh.calls.some(([call]) => call === 'merge'));
+});
+
+test('blockers plus minors: the repair gets only the blockers and the minors reach one follow-up after merge', async () => {
+  const s = await prWithConcerns({ initial: findings(blockerA, ...minorFindings), repair: repairFile, review: clean }, { autoMerge: true });
+  const create = mockFollowUpIssues(s);
+  await s.tick();
+  const [repair] = s.engineRuns.filter((o) => o.reviewRepair);
+  assert.equal(repair.sessionId, 'worker-session');
+  assert.match(repair.prompt, /removes saved data/);
+  assert.doesNotMatch(repair.prompt, /padding|empty canvas|open dialog/);
+  await s.tick();
+  assert.deepEqual(s.merges().map((call) => call[2]), [s.head()]);
+  assert.equal(create.length, 1);
+  assert.match(create[0].body, /open dialog[\s\S]+empty canvas[\s\S]+padding/);
+});
+
+test('a repair review keeps the sensitive impact established by the full review', async () => {
+  const impact = `\nIMPACT: ${JSON.stringify([{ category: 'data loss', path: 'blue.txt', evidence: 'Deletes saved rows.' }])}`;
+  const s = await prWithConcerns({
+    initial: { ok: true, text: findings(blockerA).text + impact }, repair: repairFile, review: clean,
+  }, { autoMerge: true });
+  await s.tick(); await s.tick();
+  assert.deepEqual(s.mem().reviewImpact.categories, ['data loss']);
+  assert.equal(s.merges().length, 0);
+  assert.equal(s.mem().actionRequired.kind, 'approve-impact');
+});
+
+test('section blockers still get the whole-PR pass, so the repair review builds on complete coverage', async () => {
+  const s = await prWithConcerns({
+    initial: { ok: true, text: 'unused' }, repair: repairFile, review: clean,
+  });
+  const review = { head: 'h', base: 'main', baseHead: 'b', mergeBase: 'm', changedFiles: ['a.txt'], impact: { categories: [], ambiguous: false }, reason: null };
+  review.diff = ['a', 'b'].map((name) => `diff --git a/${name}.txt b/${name}.txt\n--- a/${name}.txt\n+++ b/${name}.txt\n@@ -0,0 +1 @@\n+${'x'.repeat(30000)}\n`).join('');
+  Object.assign(review, require('../src/main/reviewCoverage').partitionDiff(review.diff));
+  const prompts = [];
+  s.fixer.verifyReviewLineage = async () => {};
+  s.fixer.runTrackedEngine = async (_app, _issue, _opts, prompt) => {
+    prompts.push(prompt);
+    return /whole-PR integration/.test(prompt) ? findings(blockerB)
+      : { ok: true, text: `${findings(blockerA, minorFindings[0]).text}\nSUMMARY: section` };
+  };
+  const result = await s.fixer.reviewPatch(s.cfg.apps[0], s.issues[7], { branch: 'factory/issue-7', review, engineOpts: { engineId: 'claude' } });
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[2], /Recorded blockers/);
+  assert.match(result.reviewOutcome, /removes saved data[\s\S]+loses the selection/);
+  assert.equal(result.reviewMinors.length, 1);
+});
+
+// Runs the real engine runner against a fake Codex CLI and model list.
+function codexSetup(refuse) {
+  const dir = tmpdir('factory-codex-home-');
+  fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify({ models: ['gpt-6.3-astra', 'gpt-6.2-sol'].map((slug, priority) => (
+    { slug, priority, visibility: 'list', supported_in_api: true, supported_reasoning_levels: [{ effort: 'medium' }] })) }));
+  const s = setup();
+  const commands = [];
+  s.cfg.settings.defaultEngine = 'codex';
+  s.fixer.installed = async () => ({ codex: true });
+  s.fixer.codexModels = s.fixer.providerUsage.codexModels = new CodexModels({ home: dir });
+  s.fixer.runEngineFn = (o) => runEngine({ ...o, runner: async (command, opts) => {
+    const model = command.match(/--model=(\S+)/)[1];
+    commands.push(model);
+    if (refuse.includes(model)) return { code: 1, stdout: '', stderr: `The '${model}' model is not supported when using Codex with a ChatGPT account.` };
+    if (o.mode === 'fix') fs.writeFileSync(path.join(opts.cwd, 'change.txt'), 'changed');
+    return { code: 0, stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }), stderr: '' };
+  } });
+  return { ...s, commands };
+}
+
+test('a refused Codex model is replaced without consuming an attempt or counting as no progress', async () => {
+  const s = codexSetup(['gpt-6.3-astra']);
+  await s.fixer.tick();
+  const history = s.fixer.ledger.ticket('josh/app', 7);
+  assert.deepEqual(s.commands, ['gpt-6.3-astra', 'gpt-6.2-sol']);
+  assert.equal(history.paidAttempts, 1);
+  assert.deepEqual(history.runs.map((r) => [r.stage, r.engine, r.model, r.effort, r.outcome]), [
+    ['fix', 'codex', 'gpt-6.3-astra', 'medium', 'failed'], ['fix', 'codex', 'gpt-6.2-sol', 'medium', 'success'],
+  ]);
+  const mem = s.fixer.memory['josh/app#7'];
+  assert.ok(mem.pr);
+  assert.ok(!mem.noProgress);
+  assert.deepEqual(mem.timeline.filter((row) => row.stage === 'model').map((row) => row.detail),
+    ['Model gpt-6.3-astra is no longer available, using gpt-6.2-sol']);
+  assert.equal(s.fixer.state().fixer.codex.notices.length, 1);
+});
+
+test('when no Codex model works there is one Factory alert and no retry loop', async () => {
+  const s = codexSetup(['gpt-6.3-astra', 'gpt-6.2-sol']);
+  await s.fixer.tick();
+  const alert = s.fixer.state().fixer.factoryAlert;
+  assert.match(alert.request, /^Factory cannot run: no listed Codex model works/);
+  s.fixer.unblocked(); // GitHub being reachable must not clear it
+  s.fixer.memory['josh/app#7'].cooldownUntil = 0;
+  await s.fixer.tick();
+  s.fixer.checkStalls(Date.now() + 60 * 60 * 1000);
+  assert.equal(s.fixer.alert.id, alert.id);
+  assert.equal(s.commands.length, 2);
+  const mem = s.fixer.memory['josh/app#7'];
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  assert.ok(!mem.noProgress && !mem.failureFingerprints && !mem.actionRequired && !mem.stallAlert);
+  const outage = s.fixer.modelOutageFile;
+  assert.ok(fs.existsSync(outage));
+  s.fixer.codexModels.succeeded();
+  s.fixer.checkStalls();
+  assert.equal(s.fixer.alert, null);
+  assert.ok(!fs.existsSync(outage));
+});
+
+test('Claude ledger rows carry the reported model and effort', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'm.txt'), '1'); return { ok: true, text: '', model: 'claude-actual', effort: 'default' }; } });
+  await s.fixer.tick();
+  const [row] = s.fixer.ledger.ticket('josh/app', 7).runs;
+  assert.deepEqual([row.stage, row.engine, row.model, row.effort], ['fix', 'claude', 'claude-actual', 'default']);
 });

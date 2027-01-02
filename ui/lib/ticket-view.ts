@@ -6,13 +6,15 @@ import type { CiStatus, FactoryState, Job, Memory, PendingTicket, Settings, Tick
 export type Group = 'needs' | 'working' | 'queued' | 'review' | 'done';
 export type Tone = 'attention' | 'working' | 'done' | 'failed' | 'neutral';
 export type IconName = 'draft' | 'needs' | 'failed' | 'working' | 'queued' | 'waiting' | 'review' | 'merged' | 'closed' | 'split';
-export type ActionId = 'approve' | 'run-again' | 'run-review' | 'fix-again' | 'merge-anyway' | 'open-pr' | 'resume' | 'open-settings' | 'retry-cancellation';
+export type ActionId = 'approve' | 'run-again' | 'run-review' | 'fix-again' | 'acknowledge-impact' | 'open-pr' | 'resume' | 'open-settings' | 'retry-cancellation';
 
 export function runReview(api: Pick<FactoryApi, 'invoke'>, appId: string, number: number) {
   return api.invoke<TicketActionResult>('fixer:fix-again', appId, number);
 }
 
 export interface TicketView {
+  actionId?: string;
+  actionHead?: string | null;
   number: number;
   title: string;
   group: Group;
@@ -55,7 +57,7 @@ const LABELS: Record<ActionId, string> = {
   'run-again': 'Run again',
   'fix-again': 'Fix again',
   'run-review': 'Run review',
-  'merge-anyway': 'Merge anyway',
+  'acknowledge-impact': 'Acknowledge impact',
   'open-pr': 'Open PR',
   resume: 'Resume fixing',
   'open-settings': 'Open settings',
@@ -63,7 +65,6 @@ const LABELS: Record<ActionId, string> = {
 };
 
 const LIMIT = /attempt limit|output budget|over the limit of/i;
-const CAPACITY = /capacity remaining/i;
 const COOLDOWN = /cooldown|rate limit|usage limit/i;
 // Gates in tryMerge that never clear without a person.
 const NEVER_MERGES = /manual merge required|manual review required|human approval required|not been reviewed|did not complete|changed paths are unknown/i;
@@ -118,9 +119,6 @@ function providerWait(mem: Memory, ctx: TicketContext): Outcome | null {
   const until = mem.blockedEngine ? ctx.cooldowns?.[mem.blockedEngine] : undefined;
   const future = (at?: number | null): at is number => typeof at === 'number' && at > Date.now();
   const time = (at: number) => new Date(at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
-  if (CAPACITY.test(blocked)) {
-    return needs('Held back', plain(blocked) + '.', 'Update the manual capacity reading in Settings.', ['open-settings'], { waiting: true });
-  }
   if (COOLDOWN.test(blocked)) {
     const retryAt = future(until) ? until : undefined;
     return queued('Waiting for the provider cooldown.', retryAt ? `Factory retries automatically after ${time(retryAt)}.` : `${RETRY} Reset time is unknown.`, { waiting: true });
@@ -190,7 +188,7 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
   const concerns = mem.reviewVerdict === 'concerns';
   const notes = concerns ? mem.reviewOutcome || null : null;
   const found = { notes, notesTitle: 'What the reviewer found' };
-  const heldActions: ActionId[] = mem.checkpointHead ? ['fix-again', 'merge-anyway', 'open-pr'] : ['fix-again', 'open-pr'];
+  const heldActions: ActionId[] = ['fix-again', 'open-pr'];
   const held = (headline: string, detail: string, reason: string) => needs('Held', headline, detail, heldActions, { ...found, reason });
 
   if (ctx.updateHeld) return review(ctx.updateWait?.headline || 'Waiting for the Factory update.', ctx.updateWait?.detail || RETRY, { waiting: true, actions: [] });
@@ -232,7 +230,7 @@ function pullRequest(mem: Memory, ctx: TicketContext): Outcome {
   }
   const ready = mem.reviewVerdict === 'clean' && mem.reviewedSha === mem.checkpointHead;
   if (NEVER_MERGES.test(blocked) && !(settings.autoMerge === false && ready)) {
-    return needs('Held', 'Factory will not merge this one by itself.', `${plain(blocked).replace(/^./, (c) => c.toUpperCase())}. Check the PR, then merge it.`, heldActions, { ...found, reason: 'Needs you to merge' });
+    return needs('Held', 'Factory will not merge this one by itself.', `${plain(blocked).replace(/^./, (c) => c.toUpperCase())}. Inspect the PR.`, heldActions, { ...found, reason: 'Needs you to merge' });
   }
   if (ctx.ci && ['none', 'pending'].includes(ctx.ci.state)) return ciWait(mem, ctx);
   if (settings.autoMerge === false) {
@@ -254,8 +252,16 @@ function outcome(ticket: Ticket, mem: Memory, job: Job | undefined, ctx: TicketC
   if (mem.cancelError) return needs('Cancellation unconfirmed', 'Factory could not confirm cancellation.', mem.cancelError, ['retry-cancellation'], { waiting: true });
   if (mem.cancelRequested) return { ...working('Factory is cancelling this ticket.', 'Factory is waiting for the worker to stop, then it will confirm closure with GitHub.', 'Cancelling'), status: 'Cancelling', waiting: true };
   if (ticket.closed) return done('Closed', 'closed', 'This ticket is closed.', 'Nothing to do.');
+  if (mem.stallAlert) return needs('Stalled', mem.stallAlert.reason, 'Factory has not seen any progress.', mem.pr ? ['open-pr'] : []);
   if (job?.phase === 'local-checks') return { ...working('Waiting for local checks.', `${job.step}. Factory continues automatically when this step finishes.`, job.step), waiting: true };
   if (job) return working('An engine is working on this ticket.', job.step, job.step);
+  if (mem.actionRequired) {
+    const action = mem.actionRequired;
+    const actions: ActionId[] = action.kind === 'approve-impact' ? ['acknowledge-impact', 'open-pr']
+      : action.pr ? ['open-pr'] : [];
+    return needs('Held', action.reason, [action.request, action.tried, action.next].join(' '), actions,
+      { notes: mem.reviewOutcome, notesTitle: 'Review findings' });
+  }
   switch (ticket.state) {
     case 'split': return done('Split up', 'split', 'This ticket was split into smaller ones.', 'Work happens on those. You can close this one.');
     case 'drafting': return working('Factory is writing up this ticket.', 'It will be ready in a moment.', 'Writing up');
@@ -277,6 +283,8 @@ export function ticketView(ticket: Ticket, ctx: TicketContext): TicketView {
   const busy = !!job || ticket.state === 'drafting' || ticket.state === 'working';
   return {
     number: ticket.number,
+    actionId: mem.actionRequired?.id,
+    actionHead: mem.actionRequired?.head,
     title: ticket.title,
     group: result.group,
     status: result.status,

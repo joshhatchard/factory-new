@@ -7,20 +7,22 @@ const labels = require('./labels');
 const tickets = require('./tickets');
 const engines = require('./engines');
 const { runEngine, installed } = require('./engineRunner');
+const { shared: sharedCodexModels, ROLE_SETTINGS } = require('./codexModels');
 const { UsageLedger, spendGate, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
 const { ProviderUsage, readCodexQuota, PROVIDERS } = require('./providerUsage');
 
 class TicketService extends EventEmitter {
-  constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed }) {
+  constructor({ getConfig, gh, dataDir, runEngineFn = runEngine, installedFn = installed, codexModels = sharedCodexModels }) {
     super();
+    this.codexModels = codexModels;
     this.getConfig = getConfig;
     this.gh = gh;
     this.dataDir = dataDir;
     this.runEngine = runEngineFn;
     this.installedFn = installedFn;
     this.ledger = new UsageLedger(dataDir);
-    this.providerUsage = new ProviderUsage({ dataDir, ledger: this.ledger, readCodex: runEngineFn === runEngine ? readCodexQuota : null });
+    this.providerUsage = new ProviderUsage({ dataDir, ledger: this.ledger, readCodex: runEngineFn === runEngine ? readCodexQuota : null, codexModels });
     this.issues = {}; // appId -> {items, error, at}
     this.writing = new Set();
     this.pending = []; // tickets being filed: {id, appId, title, step}
@@ -210,6 +212,9 @@ class TicketService extends EventEmitter {
       if (!admission.ok) return null;
       try {
         const simple = String(comment || '').trim().length < 500;
+        const modelRole = simple ? 'small' : 'normal';
+        const model = engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null))
+          : engineId === 'codex' ? (settings[ROLE_SETTINGS[modelRole]] || null) : null;
         const res = await this.runEngine({
           engineId,
           signal,
@@ -227,13 +232,23 @@ class TicketService extends EventEmitter {
           customEngines: settings.customEngines,
           workDir: path.join(this.dataDir, 'runs'),
           timeoutMs: 5 * 60 * 1000,
-          model: engineId === 'claude' ? (simple ? (settings.fastModel || null) : (settings.normalModel || null)) : null,
+          model,
+          modelRole,
+          effort: engineId === 'codex' ? settings.codexEffort : null,
+          codexModels: this.codexModels,
         });
         this.providerUsage.observe(engineId, res.quotaWindows);
         const prior = this.ledger.ticket(app.repo, issueNumber);
         const error = res.stderr || res.error || res.text || '';
         const limited = !res.ok && /rate limit|too many requests|quota|five[ -]?hour|usage limit|limit.*reset|reset.*limit/i.test(error);
-        this.ledger.record({ repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId, model: engineId === 'claude' ? (simple ? settings.fastModel : settings.normalModel) : null, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
+        const row = { repo: app.repo, issue: issueNumber, stage: 'intake', attempt: (prior.stageAttempts.intake || 0) + 1, engine: engineId };
+        const effortOf = (reply) => reply.effort || (engineId === 'claude' ? 'default' : engineId === 'codex' ? settings.codexEffort : null);
+        for (const failed of res.rejected || []) {
+          this.ledger.record({ ...row, model: failed.model, effort: failed.effort, usage: failed.usage, outcome: 'failed', reason: 'model-unavailable', durationMs: failed.durationMs });
+        }
+        this.ledger.record({ ...row, model: res.model || model, effort: effortOf(res), usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : res.modelUnavailable ? 'model-unavailable' : limited ? 'rate-limited' : 'intake-failed', durationMs: res.durationMs });
+        // The gate now skips Codex, so the next pass can use another engine.
+        if (res.modelUnavailable) continue;
         if (limited) {
           setProviderCooldown(this.dataDir, engineId, quotaResetAt(error));
           continue;

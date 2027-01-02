@@ -5,6 +5,8 @@ const path = require('node:path');
 const engines = require('../src/main/engines');
 const { runEngine } = require('../src/main/engineRunner');
 const { tmpdir } = require('./helpers');
+// Never read this Mac's real Codex model list.
+process.env.CODEX_HOME = require('node:path').join(__dirname, 'no-codex-home');
 
 const opts = { promptFile: '/tmp/p.md', outputFile: '/tmp/o.txt', screenshot: '/s/shot.png', addDirs: ['/s'] };
 

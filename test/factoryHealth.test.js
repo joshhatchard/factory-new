@@ -108,3 +108,19 @@ test('a malformed ticket parameter drops the entire ticket target', async () => 
   assert.deepEqual(parseFactoryRoute('#tickets?ticket=7'), { tab: 'tickets' });
   assert.deepEqual(parseFactoryRoute('#view=tickets?app=notes&ticket=7'), { tab: 'tickets', appId: 'notes', number: 7 });
 });
+
+test('a recorded action hold is the diagnosis, with its reason and PR link', async () => {
+  const held = await item(snapshot({ pr: 3, actionRequired: { id: 'a', kind: 'approve-impact', pr: 3, head: 'current',
+    reason: 'This change affects deployment controls.', tried: 'Factory completed the review.', next: '', request: '' } }, pr));
+  assert.equal(held.group, 'needs');
+  assert.equal(held.reason, 'This change affects deployment controls.');
+  assert.equal(held.action.kind, 'pull');
+});
+
+test('a replaced Codex model is shown with a way to Settings', async () => {
+  const message = 'Model gpt-5.6-terra is no longer available, using gpt-6.3-astra';
+  const result = await read({ ...base, updater: { health: healthy },
+    fixer: { ...base.fixer, codex: { notices: [{ from: 'gpt-5.6-terra', to: 'gpt-6.3-astra', message }] } } });
+  assert.equal(result.items[0].reason, message);
+  assert.deepEqual(result.items[0].action.target, { tab: 'settings' });
+});

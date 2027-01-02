@@ -9,14 +9,13 @@ import { cn } from '@/lib/utils';
 
 const ROW = 'flex h-9 w-full min-w-0 items-center gap-2 rounded-none px-4 text-left';
 
-export function TicketRow({ view, engine, hint, selected, onOpen, appId, checkpointHead, onOpenSettings }: {
+export function TicketRow({ view, engine, hint, selected, onOpen, appId, onOpenSettings }: {
   view: TicketView;
   engine: string;
   hint: string;
   selected: boolean;
   onOpen: () => void;
   appId: string;
-  checkpointHead?: string;
   onOpenSettings: () => void;
 }) {
   return (
@@ -42,7 +41,7 @@ export function TicketRow({ view, engine, hint, selected, onOpen, appId, checkpo
         {(view.actions.length > 0 || !view.waiting) && (
           <div className="mt-2">
             {view.actions.length
-              ? <TicketActions view={view} appId={appId} checkpointHead={checkpointHead} onOpenSettings={onOpenSettings} primaryOnly />
+              ? <TicketActions view={view} appId={appId} onOpenSettings={onOpenSettings} primaryOnly />
               : <Button size="sm" onClick={onOpen}>View ticket</Button>}
           </div>
         )}

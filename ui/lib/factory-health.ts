@@ -71,9 +71,11 @@ function updaterDiagnosis(state: FactoryState): Diagnosis | null {
   const phase = health?.phase;
   const managed = state.apps.filter((app) => health?.managedAppIds?.includes(app.id));
   if ((phase === 'available' || phase === 'staged') && managed.length) {
+    const since = checked(health?.stagedAt);
     return {
       group: 'needs', reason: `The update is waiting for ${managed.map((app) => app.name).join(', ')} to stop.`,
-      tried: phase === 'staged' ? 'Factory staged the candidate. It is still pending installation.' : 'Factory found an eligible update.',
+      tried: phase === 'staged' ? `Factory staged the candidate${since ? ` on ${new Date(since).toLocaleString()}` : ''}. It installs when they stop or Factory relaunches.`
+        : 'Factory found an eligible update.',
       action: navigate({ tab: 'app', appId: managed[0].id }, `Open ${managed[0].name} to stop it`),
       evidence: ['Managed runners. Factory checks again automatically.'],
     };
@@ -98,7 +100,7 @@ function updaterDiagnosis(state: FactoryState): Diagnosis | null {
     case 'preparing': return waiting('Factory is preparing and verifying an update.');
     case 'installing': return waiting('Factory handed off the update for installation.');
     case 'staged': return waiting(health?.jobsDraining ? 'The update is staged. Waiting for Factory work to finish.'
-      : 'The update is staged. Factory is preparing to install it.');
+      : 'The update is staged. Factory installs it at the next idle moment.');
     case 'drain-retry': return waiting('Factory work did not finish before the update wait expired. Factory checks again automatically.');
     case 'changed': return waiting('The candidate changed during staging. Factory checks again automatically.');
     case 'unchecked': return unknown('Factory has yet to check for updates.', ['Updater snapshot']);
@@ -158,6 +160,7 @@ function ticketDiagnosis(state: FactoryState, appId: string, repo: string, ticke
   function diagnose(): Diagnosis {
     if (mem.cancelError) return need('Factory could not confirm cancellation.');
     if (mem.cancelRequested) return waiting('Factory is confirming cancellation.');
+    if (mem.stallAlert) return need(mem.stallAlert.reason, mem.pr ? review : open);
     if (job) {
       const stage = mem.timeline?.slice().reverse().find((row) => row.local && row.endedAt == null);
       if (stage?.progressAt != null && now - stage.progressAt >= 300_000) {
@@ -165,6 +168,8 @@ function ticketDiagnosis(state: FactoryState, appId: string, repo: string, ticke
       }
       return waiting(job.phase === 'local-checks' ? 'Factory is running local checks.' : 'A Factory worker is running.');
     }
+    const action = mem.actionRequired;
+    if (action) return need(action.reason, action.pr ? review : open, action.tried);
     if (ticket.state === 'drafting') return waiting('Factory is drafting this ticket.');
     if (ticket.state === 'new' || ticket.state === 'draft') {
       if (state.settings.autoApprove) return verify('Automatic approval is on. The reason this ticket is still unapproved is unknown.');
@@ -244,6 +249,12 @@ export function diagnoseFactory(state: FactoryState, now: number) {
   const items: HealthItem[] = [];
   const updater = updaterDiagnosis(state);
   if (updater) items.push({ id: 'updater', subject: 'Factory updater', ...updater });
+  const blocked = state.fixer?.factoryAlert;
+  if (blocked) items.push({ id: 'factory', subject: 'Factory', group: 'needs', reason: blocked.request });
+  for (const { from, to, message } of state.fixer?.codex?.notices || []) {
+    items.push({ id: `codex:${from}>${to}`, subject: 'Codex model', group: 'healthy', reason: message,
+      action: navigate({ tab: 'settings' }, 'Open settings') });
+  }
   for (const app of state.apps) {
     if (!app.repo) continue;
     const source = state.tickets?.[app.id];

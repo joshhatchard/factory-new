@@ -386,3 +386,13 @@ test('cancelling during write-up stops intake before it can approve the ticket',
   assert.equal(svc.issues.a.items[0].closed, true);
   assert.equal(gh.calls.some(([call, fields]) => call === 'update' && fields.labels), false);
 });
+
+test('Codex intake names the size model and records model and effort', async () => {
+  const { svc, runs, cfg } = setup();
+  Object.assign(cfg.settings, { defaultEngine: 'codex', codexFastModel: 'gpt-6-luna', codexEffort: 'medium' });
+  svc.installedFn = async () => ({ codex: true });
+  await svc.file({ appId: 'a', comment: 'make it blue' });
+  assert.deepEqual([runs[0].model, runs[0].modelRole, runs[0].effort], ['gpt-6-luna', 'small', 'medium']);
+  const [row] = svc.ledger.data.runs;
+  assert.deepEqual([row.stage, row.engine, row.model, row.effort], ['intake', 'codex', 'gpt-6-luna', 'medium']);
+});
