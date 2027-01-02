@@ -16,6 +16,8 @@ const { repo: REPO, channel: CHANNEL, arch: ARCH } = UPDATE_DISTRIBUTION;
 const API = `repos/${REPO}`;
 const POLL_MS = 5 * 60 * 1000;
 const MAX_STAGING_FAILURES = 3;
+// How often a staged update looks for an idle moment to swap in.
+const IDLE_MS = 15 * 1000;
 const MAX_DOWNLOAD = 512 * 1024 * 1024;
 
 function github(args, options) {
@@ -260,6 +262,7 @@ function updateFiles(dataDir) {
   return {
     marker: path.join(dataDir, 'factory-update-pending.json'),
     receipt: path.join(dataDir, 'factory-update-result.json'),
+    staged: path.join(dataDir, 'factory-update-staged.json'),
   };
 }
 
@@ -271,7 +274,9 @@ function updateWait(phase, apps, idle) {
   if (!phase) return null;
   if (apps.length) return {
     headline: `Factory update is waiting for ${apps.join(', ')} to stop.`,
-    detail: 'Stop the running managed apps in Factory. The update continues automatically once they stop.',
+    detail: phase === 'staged'
+      ? 'The update is ready. It installs when the running managed apps stop, or the next time Factory relaunches.'
+      : 'Stop the running managed apps in Factory. The update continues automatically once they stop.',
   };
   if (phase === 'available') return {
     headline: 'Factory update is waiting for its next check.',
@@ -293,7 +298,11 @@ function setup(ctx, {
 } = {}) {
   const available = !!source && ctx.app.isPackaged && platform === 'darwin'
     && (route !== 'release' || arch === ARCH) && execPath === path.join(destination, EXECUTABLE);
-  const { marker, receipt } = updateFiles(ctx.dataDir);
+  const { marker, receipt, staged: stagedFile } = updateFiles(ctx.dataDir);
+  // Only a directory this updater made, beside the installed bundle.
+  const stagingDir = (dir) => typeof dir === 'string' && path.dirname(dir) === path.dirname(destination)
+    && path.basename(dir).startsWith('.factory-update-');
+  let stagedAt = null;
   const enabled = () => available && ctx.getConfig().settings.selfUpdate === true;
   let message = available ? 'Waiting to check for Factory updates.' : 'Requires Factory installed in /Applications.';
   if (!source) message = 'This build uses manual Factory updates.';
@@ -317,6 +326,24 @@ function setup(ctx, {
     ctx.broadcast();
   };
 
+  async function discardStaged() {
+    const saved = await readReceipt(stagedFile);
+    stagedAt = null;
+    if (!saved) return;
+    if (stagingDir(saved.workspace)) await fs.rm(saved.workspace, { recursive: true, force: true }).catch(() => {});
+    await fs.unlink(stagedFile).catch(() => {});
+  }
+
+  // A candidate staged earlier, even before a relaunch, if it is still the
+  // update to install. The helper verifies it again before the swap.
+  async function reusableStaged(update) {
+    const saved = await readReceipt(stagedFile);
+    if (saved && saved.route === route && saved.installed === installed && saved.revision === update.revision
+        && saved.id === update.id && stagingDir(saved.workspace) && await exists(path.join(saved.workspace, 'Candidate.app'))) return saved;
+    await discardStaged();
+    return null;
+  }
+
   async function poll() {
     if (!enabled() || running || handedOff || ctx.isQuitting()) return;
     running = true;
@@ -326,6 +353,7 @@ function setup(ctx, {
     let sealed = false;
     let ownsMarker = false;
     let helper;
+    let keep = false; // a verified candidate that waits for an idle moment
     let step = 'handoff';
     let code = 'handoff-pending';
     let previous;
@@ -344,36 +372,42 @@ function setup(ctx, {
       revision = update?.revision ?? null;
       previous = stagingFailure ?? await readReceipt(receipt);
       if (!revision) {
+        await discardStaged();
         status(previous?.revision === installed && !previous.blocked ? previous.message : 'Factory is up to date.', false, 'current');
         return;
       }
       if (previous?.blocked && previous.revision === revision) {
+        await discardStaged();
         status(previous.detail ? `${previous.message} ${previous.detail}` : previous.message, true, 'failed', { step: previous.stagingFailures ? 'stage' : 'install', code: 'install-blocked' });
         return;
       }
       if (!permitted()) return;
-      if (ctx.updateRunnersActive()) {
-        status('Update available.', false, 'available');
-        return;
+      let ready = await reusableStaged(update);
+      if (!ready) {
+        step = 'stage';
+        status(source.preparing, false, 'preparing');
+        staging = true;
+        workspace = await updateStep('Create update workspace', () => fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')));
+        await updateStep('Restrict update workspace access', () => fs.chmod(workspace, 0o700));
+        const proof = await source.stage({ installed, update, workspace, destination });
+        staging = false;
+        ready = { route, installed, revision, id: update.id, workspace, proof, stagedAt: Date.now() };
+        await updateStep('Save the staged update', () => writeJson(stagedFile, ready));
       }
-      step = 'stage';
-      status(source.preparing, false, 'preparing');
-      staging = true;
-      workspace = await updateStep('Create update workspace', () => fs.mkdtemp(path.join(path.dirname(destination), '.factory-update-')));
-      await updateStep('Restrict update workspace access', () => fs.chmod(workspace, 0o700));
-      const proof = await source.stage({ installed, update, workspace, destination });
-      staging = false;
+      workspace = ready.workspace;
+      stagedAt = ready.stagedAt;
+      const { proof } = ready;
+      keep = true;
+      const waitForApps = () => status('Update staged. It installs when managed apps stop or Factory relaunches.', false, 'staged');
       if (!permitted()) return;
+      if (ctx.updateRunnersActive()) return waitForApps();
       sealed = true;
       ctx.setUpdateHold(true);
       status('Update staged.', false, 'staged');
       const drained = await waitFor(() => !permitted() || (ctx.updateIdle() && !ctx.updateRunnersActive()), 120000);
       if (!permitted()) return;
       if (!drained) {
-        if (ctx.updateRunnersActive()) {
-          status('Update available.', false, 'available');
-          return;
-        }
+        if (ctx.updateRunnersActive()) return waitForApps();
         status('Factory jobs did not finish in time. The update will retry later.', true, 'drain-retry');
         return;
       }
@@ -381,11 +415,15 @@ function setup(ctx, {
       const latest = await source.find(installed);
       checkedAt = Date.now();
       if (!latest || latest.revision !== revision || latest.id !== update.id) {
+        keep = false;
         status('The available update changed while staging. Factory will retry.', true, 'changed');
         return;
       }
       if (!permitted()) return;
       step = 'handoff';
+      // From here the handoff owns the workspace.
+      keep = false;
+      await fs.unlink(stagedFile).catch(() => {});
       await writeJson(marker, { workspace, revision, installed, pid: process.pid, mode: route, ...proof }, { flag: 'wx' });
       ownsMarker = true;
       helper = spawnHelper(execPath, ['--factory-update-helper', workspace, String(process.pid), revision], {
@@ -412,7 +450,10 @@ function setup(ctx, {
         if (ownsMarker) await cleanup('Remove update handoff marker', () => fs.unlink(marker), failures);
         if (sealed) { ctx.setUpdateHold(false); ctx.broadcast(); }
         const beforeCleanup = failures.length;
-        if (workspace) await cleanup('Remove update workspace', () => fs.rm(workspace, { recursive: true, force: true }), failures);
+        if (workspace && !keep) {
+          await cleanup('Remove update workspace', () => fs.rm(workspace, { recursive: true, force: true }), failures);
+          await fs.unlink(stagedFile).catch(() => {});
+        }
         if (failures.length) {
           const detail = failures.join(' ');
           if (staging || failures.length > beforeCleanup) {
@@ -441,6 +482,7 @@ function setup(ctx, {
         checkedAt,
         failure: active && phase === 'failed' ? failure : null,
         managedAppIds: active && waitPhase ? ctx.updateRunningAppIds?.() ?? [] : [],
+        stagedAt: active && phase === 'staged' ? stagedAt : null,
         jobsDraining: active && phase === 'staged' && !ctx.updateIdle(),
       };
       return { updater: { health, available, revision, mode: route, error: active && error, wait, message: available && !active ? 'Automatic Factory updates are off.' : message } };
@@ -459,7 +501,12 @@ function setup(ctx, {
       }
       const timer = setInterval(poll, POLL_MS);
       const first = setTimeout(poll, 10000);
-      ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); });
+      const idle = setInterval(() => this.whenIdle(), IDLE_MS);
+      ctx.app.once('will-quit', () => { clearTimeout(first); clearInterval(timer); clearInterval(idle); });
+    },
+    // Swap a staged update in as soon as nothing would be interrupted.
+    whenIdle() {
+      if (phase === 'staged' && !running && !ctx.updateRunnersActive() && ctx.updateIdle()) return poll();
     },
     onSettings(key) {
       if (key === 'selfUpdate') { generation++; return poll(); }

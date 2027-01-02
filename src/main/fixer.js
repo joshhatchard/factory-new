@@ -24,6 +24,8 @@ const MAX_REVIEW_REPAIRS = 2;
 const MAX_LOCAL_REPAIRS = 2;
 const REVIEW_ROUND_LIMIT = 'The automatic repair round limit was reached.';
 const STALL_MS = 30 * 60 * 1000;
+const PRUNE_AFTER_MS = 24 * 60 * 60 * 1000;
+const PRUNE_EVERY_MS = 60 * 60 * 1000;
 const OTHER_ENGINE = { claude: 'codex', codex: 'claude' };
 // Waits that resolve by themselves: capacity, or another ticket's turn.
 const SILENT_WAIT = /capacity|cooldown|usage limit|rate limit|quota|rolling 24-hour allowance|already handling a Factory call|%? reserve|^Waiting for a Factory worker|^Waiting for normal tickets|^Depends on #\d+ to be completed$|^Waiting for #\d+ because/i;
@@ -378,6 +380,12 @@ class Fixer extends EventEmitter {
       } else {
         this.finishStage(key, 'queued');
       }
+      const mem = this.memory[key];
+      if (mem && !!mem.closedAt !== !!ticket.closed) {
+        if (ticket.closed) mem.closedAt = Date.now();
+        else delete mem.closedAt;
+        this.saveMemory();
+      }
       if (ticket.closed) {
         this.finishStage(key, 'ci');
         if (ticket.stateReason === 'not_planned' && !this.cancellationRequested(key) && !this.jobs.has(key)) {
@@ -528,6 +536,80 @@ class Fixer extends EventEmitter {
     let slot = 0;
     while (used.has(slot)) slot++;
     return slot;
+  }
+
+  // Why a workspace may go, or null while anything still claims it.
+  prunable(dirName, now) {
+    const named = (repo, branch) => path.basename(this.workspace({ repo }, 0, branch));
+    for (const job of this.jobs.values()) {
+      if (named(job.repo, branchFor(job.number)) === dirName || `${job.repo.replace('/', '__')}__${job.slot}` === dirName) return null;
+    }
+    for (const [key, mem] of Object.entries(this.memory)) {
+      const split = key.lastIndexOf('#');
+      const number = Number(key.slice(split + 1));
+      if (named(key.slice(0, split), mem.branch || branchFor(number)) !== dirName) continue;
+      if (this.jobs.has(key) || mem.claimed || mem.cancelRequested) return null;
+      const finished = mem.outcomeRecorded ? mem.mergedAt : mem.closedAt;
+      return Number.isFinite(finished) && now - finished >= PRUNE_AFTER_MS
+        ? `ticket ${key} was ${mem.outcomeRecorded ? 'merged' : 'closed'} over 24 hours ago` : null;
+    }
+    return 'no ticket claims it';
+  }
+
+  // Work that exists only in this clone: edits, or commits no remote has.
+  async unsavedWork(dir) {
+    if (!fs.existsSync(path.join(dir, '.git'))) return false;
+    try {
+      const inside = (args) => this.exec(args, { cwd: dir, timeoutMs: 60_000 });
+      const status = await inside(['status', '--porcelain']);
+      const local = await inside(['log', '--oneline', '-n', '1', 'HEAD', '--branches', '--not', '--remotes']);
+      return status.code !== 0 || local.code !== 0 || !!status.stdout.trim() || !!local.stdout.trim();
+    } catch { return true; }
+  }
+
+  // Tickets closed before Factory started tracking closure have no time yet.
+  async datedClosures() {
+    for (const [key, mem] of Object.entries(this.memory)) {
+      if (mem.outcomeRecorded || mem.closedAt || mem.claimed || this.openTickets.has(key)) continue;
+      const split = key.lastIndexOf('#');
+      const repo = key.slice(0, split);
+      const number = Number(key.slice(split + 1));
+      if (!fs.existsSync(this.workspace({ repo }, 0, mem.branch || branchFor(number)))) continue;
+      try {
+        const issue = await this.gh.getIssue(repo, number);
+        if (issue?.state === 'closed') this.remember(repo, number, { closedAt: Date.parse(issue.closed_at) || Date.now() });
+      } catch {} // Unknown stays claimed.
+    }
+  }
+
+  async pruneWorkspaces(now = Date.now()) {
+    const root = path.join(this.dataDir, 'workspaces');
+    let entries;
+    try { entries = await fs.promises.readdir(root, { withFileTypes: true }); } catch { return []; }
+    await this.datedClosures();
+    const pruned = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !this.prunable(entry.name, now)) continue;
+      const dir = path.join(root, entry.name);
+      if (await this.unsavedWork(dir)) continue;
+      // Check again after the awaits, then move it away in one step so a new
+      // job can never find a half-deleted clone.
+      const reason = this.prunable(entry.name, now);
+      if (!reason) continue;
+      const trash = `${dir}.pruning`;
+      try {
+        fs.renameSync(dir, trash);
+        await fs.promises.rm(trash, { recursive: true, force: true });
+      } catch (err) {
+        this.note(`Could not prune workspace ${entry.name}: ${err.message}`);
+        continue;
+      }
+      pruned.push(entry.name);
+      const line = `Pruned workspace ${entry.name}: ${reason}`;
+      console.log(line); // Kept in main.log.
+      this.note(line);
+    }
+    return pruned;
   }
 
   // Start a job without waiting for it; drain() waits for all of them.
@@ -2290,7 +2372,7 @@ class Fixer extends EventEmitter {
       const name = engines.find(engineOpts.engineId, this.getConfig().settings.customEngines)?.name || engineOpts.engineId;
       const resetsAt = Date.now() + 5 * 60 * 1000;
       const reason = `${name} stopped before doing any work. Factory retries after a short wait.`;
-      // Not a capacity wait, so a repeat still reaches the stall check.
+      // The short cooldown keeps this quiet; three in a row alert below.
       this.remember(app.repo, issue.number, { unstarted: count, cooldownUntil: resetsAt, blockedReason: reason, blockedEngine: engineOpts.engineId });
       if (count >= 3) {
         this.holdForAction(app, issue, { kind: 'factory-blocked', reason: `${name} failed to start ${count} times.`,
@@ -3217,6 +3299,10 @@ class Fixer extends EventEmitter {
     this.stallTimer = setInterval(() => this.checkStalls(), 60_000);
     this.stallTimer.unref?.();
     const loop = () => {
+      if (Date.now() - (this.prunedAt || 0) >= PRUNE_EVERY_MS && !this.releasingClaims && !this.updateHeld()) {
+        this.prunedAt = Date.now();
+        this.pruneWorkspaces().catch((err) => this.note(`Workspace pruning failed: ${err.message}`));
+      }
       this.tick().catch((err) => {
         this.note(`Fix loop error: ${err.message}`);
         this.blocked(`the fix loop failed (${redact(err.message).split('\n')[0].slice(0, 160)})`);

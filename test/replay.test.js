@@ -376,3 +376,44 @@ test('a stalled ticket explains itself in the ticket and Health views', async ()
   assert.equal(item.group, 'needs');
   assert.match(item.reason, /No progress in ci/);
 });
+
+test('workspaces of tickets finished over a day ago and unclaimed orphans are pruned, claimed or unsaved work is kept', async (t) => {
+  const s = replay(t);
+  const now = Date.now();
+  const old = now - 25 * 60 * MINUTE;
+  const root = path.join(s.dataDir, 'workspaces');
+  const clone = (name) => {
+    const dir = path.join(root, name);
+    sh(s.repos.root, 'clone', '-q', s.repos.remote, dir);
+    return dir;
+  };
+  const ticket = (number, patch) => {
+    s.fixer.remember('josh/app', number, patch);
+    return clone(`josh__app__factory_issue-${number}`);
+  };
+  const merged = ticket(1, { outcomeRecorded: true, mergedAt: old });
+  const recent = ticket(2, { outcomeRecorded: true, mergedAt: now - MINUTE });
+  const closed = ticket(3, { closedAt: old });
+  const claimed = ticket(4, { closedAt: old, claimed: true });
+  const dirty = ticket(5, { closedAt: old });
+  fs.writeFileSync(path.join(dirty, 'app.js'), 'uncommitted');
+  const unpublished = ticket(6, { closedAt: old, checkpointHead: 'x' });
+  fs.writeFileSync(path.join(unpublished, 'saved.txt'), 'x');
+  sh(unpublished, 'add', '-A');
+  sh(unpublished, 'commit', '-qm', 'saved checkpoint');
+  const open = ticket(8, { pr: 4 });
+  // A ticket closed before closure times were recorded.
+  const legacy = ticket(9, { pr: 5 });
+  s.issues[9] = { number: 9, state: 'closed', closed_at: new Date(old).toISOString(), labels: [] };
+  s.issues[8] = { number: 8, state: 'open', labels: [] };
+  const orphan = clone('josh__app__0');
+  fs.mkdirSync(path.join(root, 'half-cloned'));
+  const dirtyOrphan = clone('josh__gone__factory_issue-1');
+  fs.writeFileSync(path.join(dirtyOrphan, 'notes.txt'), 'x');
+
+  const pruned = await s.fixer.pruneWorkspaces(now);
+  assert.deepEqual(pruned.sort(), ['half-cloned', 'josh__app__0', 'josh__app__factory_issue-1', 'josh__app__factory_issue-3', 'josh__app__factory_issue-9']);
+  for (const dir of [merged, closed, legacy, orphan]) assert.ok(!fs.existsSync(dir), dir);
+  for (const dir of [recent, claimed, dirty, unpublished, open, dirtyOrphan]) assert.ok(fs.existsSync(dir), dir);
+  assert.ok(s.fixer.log.some(({ line }) => /Pruned workspace josh__app__factory_issue-1: ticket josh\/app#1 was merged/.test(line)));
+});

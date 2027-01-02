@@ -197,6 +197,7 @@ export interface UpdaterHealth {
     | 'ci' | 'drain-retry' | 'changed' | 'installing' | 'failed';
   installed?: string | null;
   checkedAt?: number | null;
+  stagedAt?: number | null;
   failure?: {
     step: 'installed-build' | 'check' | 'stage' | 'handoff' | 'install';
     code: 'step-failed' | 'handoff-pending' | 'install-blocked';

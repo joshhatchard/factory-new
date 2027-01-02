@@ -71,9 +71,11 @@ function updaterDiagnosis(state: FactoryState): Diagnosis | null {
   const phase = health?.phase;
   const managed = state.apps.filter((app) => health?.managedAppIds?.includes(app.id));
   if ((phase === 'available' || phase === 'staged') && managed.length) {
+    const since = checked(health?.stagedAt);
     return {
       group: 'needs', reason: `The update is waiting for ${managed.map((app) => app.name).join(', ')} to stop.`,
-      tried: phase === 'staged' ? 'Factory staged the candidate. It is still pending installation.' : 'Factory found an eligible update.',
+      tried: phase === 'staged' ? `Factory staged the candidate${since ? ` on ${new Date(since).toLocaleString()}` : ''}. It installs when they stop or Factory relaunches.`
+        : 'Factory found an eligible update.',
       action: navigate({ tab: 'app', appId: managed[0].id }, `Open ${managed[0].name} to stop it`),
       evidence: ['Managed runners. Factory checks again automatically.'],
     };
@@ -98,7 +100,7 @@ function updaterDiagnosis(state: FactoryState): Diagnosis | null {
     case 'preparing': return waiting('Factory is preparing and verifying an update.');
     case 'installing': return waiting('Factory handed off the update for installation.');
     case 'staged': return waiting(health?.jobsDraining ? 'The update is staged. Waiting for Factory work to finish.'
-      : 'The update is staged. Factory is preparing to install it.');
+      : 'The update is staged. Factory installs it at the next idle moment.');
     case 'drain-retry': return waiting('Factory work did not finish before the update wait expired. Factory checks again automatically.');
     case 'changed': return waiting('The candidate changed during staging. Factory checks again automatically.');
     case 'unchecked': return unknown('Factory has yet to check for updates.', ['Updater snapshot']);

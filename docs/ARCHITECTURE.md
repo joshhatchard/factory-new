@@ -14,7 +14,13 @@ Issues carry labels such as `factory:draft`, `factory:approved`, `factory:workin
 
 `engines.js` provides adapters for Claude Code, Codex, Gemini CLI, Aider, and custom commands. Aider handles fixes only. A custom command gets the prompt on standard input and the variables `FACTORY_MODE`, `FACTORY_PROMPT_FILE`, `FACTORY_SCREENSHOT`, `FACTORY_OUTPUT_FILE`, `FACTORY_ISSUE`, and `FACTORY_REPO`. Engines run under their own CLI logins.
 
-`fixer.js` works in an isolated ticket workspace on a `factory/issue-<number>` branch. It runs the project's checks and opens a PR that links the issue. Auto-merge is gated by checks and review for the exact PR commit. High-risk changes require human approval. Tickets that need help stay visible in the **Tickets** tab, where you can retry or review them.
+`fixer.js` works in an isolated ticket workspace on a `factory/issue-<number>` branch. It runs the project's checks and opens a PR that links the issue. Auto-merge is gated by checks and review for the exact PR commit. Changes that could expose secrets, lose data, change access, move money or alter deploy controls require human approval.
+
+Only review blockers hold a merge. Minor findings become one follow-up issue. A repair resumes the ticket's worker session and is re-reviewed against the listed blockers and the repaired hunks. A failed or no-op attempt is retried with the failure attached, then once on the other engine, unless the ticket names an engine. Calls that end within five seconds, report zero tokens or hit a provider limit are not counted as attempts.
+
+Factory interrupts with a Dock bounce only for those approvals, a ticket out of repair attempts, Factory itself being unable to run, and a ticket with no progress for 30 minutes. Capacity waits are statuses. Other holds stay visible in the **Tickets** tab, where you can retry or review them.
+
+Workspaces of tickets merged or closed over 24 hours ago, and clones no ticket claims, are removed. A clone with uncommitted edits, unpushed commits or a live claim is kept. Removals are written to the main log.
 
 `brief.js` maintains a bounded structural map and verified lessons from merged changes. Large tickets can get a read-only planning pass before implementation. Factory tracks usage and outcomes per ticket, and the ticket view shows progress against the configured limits.
 
