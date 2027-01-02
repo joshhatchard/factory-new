@@ -53,8 +53,8 @@ function readCodexQuota(cwd) {
 }
 
 class ProviderUsage {
-  constructor({ dataDir, ledger, readCodex = null, now = Date.now }) {
-    Object.assign(this, { dataDir, ledger, readCodex, now });
+  constructor({ dataDir, ledger, readCodex = null, now = Date.now, codexModels = null }) {
+    Object.assign(this, { dataDir, ledger, readCodex, now, codexModels });
     this.windows = new Map();
     this.active = new Set();
     this.checkedCodex = -Infinity;
@@ -98,6 +98,9 @@ class ProviderUsage {
   }
 
   gate(engine, settings) {
+    if (engine === 'codex' && this.codexModels?.halted()) {
+      return { ok: false, reason: 'No listed Codex model works. Factory resumes when the model list or setting changes.' };
+    }
     const reserve = settings.providerReservePercent?.[engine] ?? settings.usageReservePercent ?? 15;
     const manual = { ...settings, usageReservePercent: reserve };
     if (!PROVIDERS.includes(engine)) {

@@ -16,6 +16,7 @@ const { reviewImpact, IMPACT_CATEGORIES } = require('./reviewImpact');
 const { partitionDiff, coversDiff, digest } = require('./reviewCoverage');
 const { ProviderUsage, PROVIDERS } = require('./providerUsage');
 const { ALERT_KINDS } = require('./actionNotifications');
+const { shared: sharedCodexModels, notice: modelNoticeText, ROLE_SETTINGS } = require('./codexModels');
 const { PR_POLL_OPERATION, RESOLVE_ENGINE_OPERATION, CHECK_TICKET_OPERATION, recordableFailure } = require('./factoryReports');
 const { UsageLedger, Scheduler, ProjectBrain, pathsFromIssue, scopesOverlap, validScopePath, routeTask, taskClass, plannerPrompt, validatePlan, reviewGate, spendGate, providerCooldown, setProviderCooldown, quotaResetAt } = require('./efficiency');
 
@@ -28,7 +29,7 @@ const PRUNE_AFTER_MS = 24 * 60 * 60 * 1000;
 const PRUNE_EVERY_MS = 60 * 60 * 1000;
 const OTHER_ENGINE = { claude: 'codex', codex: 'claude' };
 // Waits that resolve by themselves: capacity, or another ticket's turn.
-const SILENT_WAIT = /capacity|cooldown|usage limit|rate limit|quota|rolling 24-hour allowance|already handling a Factory call|%? reserve|^Waiting for a Factory worker|^Waiting for normal tickets|^Depends on #\d+ to be completed$|^Waiting for #\d+ because/i;
+const SILENT_WAIT = /capacity|cooldown|usage limit|rate limit|quota|rolling 24-hour allowance|already handling a Factory call|%? reserve|^Waiting for a Factory worker|^Waiting for normal tickets|^Depends on #\d+ to be completed$|^Waiting for #\d+ because|^No listed Codex model works/i;
 const NODE_TEST_SCRIPT = 'node --test test/*.test.js';
 const REGRESSION_PASS = /^\s*ok \d+ - (Factory regression ([1-9]|1[0-2]): [^#\r\n]{1,100})$/gm;
 const JOB_WAIT_STAGES = new Set(['pr-opening', 'pushing']);
@@ -340,10 +341,10 @@ class Fixer extends EventEmitter {
     ghCli = (args, opts) => runFile('gh', args, opts),
     runEngineFn = runEngine,
     installed = null,
-    briefs = null, ledger = null, providerUsage = null,
+    briefs = null, ledger = null, providerUsage = null, codexModels = sharedCodexModels,
   }) {
     super();
-    Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs });
+    Object.assign(this, { getConfig, gh, dataDir, tickets, exec, shell, ghCli, runEngineFn, briefs, codexModels });
     this.installed = installed; // async () => {engineId: bool}
     this.jobs = new Map(); // `${repo}#${n}` -> {appId, number, title, engine, step, slot}
     this.processingTicket = false;
@@ -358,12 +359,14 @@ class Fixer extends EventEmitter {
     this.stateFile = path.join(dataDir, 'fixer.json');
     this.memory = this.loadMemory(); // `${repo}#${n}` -> {branch, pr, claimed}
     this.ledger = ledger || new UsageLedger(dataDir);
-    this.providerUsage = providerUsage || new ProviderUsage({ dataDir, ledger: this.ledger });
+    this.providerUsage = providerUsage || new ProviderUsage({ dataDir, ledger: this.ledger, codexModels });
     this.scheduler = new Scheduler();
     this.ciStatus = {};
     this.openTickets = new Map(); // `${repo}#${n}` -> open ticket from the last refresh
     this.factoryAlert = null;
+    this.modelAlert = null;
     this.blockedFile = path.join(dataDir, 'factory-blocked.json');
+    this.modelOutageFile = path.join(dataDir, 'codex-model-outage.json');
     this.updateHeld = () => false;
     this.brain = new ProjectBrain(dataDir);
     tickets?.on?.('refreshed', (repo, items) => this.observeTickets(repo, items));
@@ -936,6 +939,41 @@ class Fixer extends EventEmitter {
     fs.rmSync(this.blockedFile, { force: true });
   }
 
+  // One "Factory cannot run" alert per model outage, across restarts.
+  syncModelAlert(now = Date.now()) {
+    if (this.codexModels.recovered) {
+      fs.rmSync(this.modelOutageFile, { force: true });
+      this.codexModels.recovered = false;
+    }
+    if (!this.codexModels.halted()) {
+      const cleared = !!this.modelAlert;
+      this.modelAlert = null;
+      return cleared;
+    }
+    if (this.modelAlert) return false;
+    let since;
+    try { since = JSON.parse(fs.readFileSync(this.modelOutageFile, 'utf8')).since; } catch {}
+    if (!Number.isFinite(since)) {
+      since = now;
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.writeFileSync(this.modelOutageFile, JSON.stringify({ since }));
+    }
+    this.modelAlert = { id: digest(`factory-blocked:codex-model:${since}`), kind: 'factory-blocked',
+      request: 'Factory cannot run: no listed Codex model works. Update Codex, sign in again or choose another model in Settings.' };
+    return true;
+  }
+
+  get alert() {
+    return this.factoryAlert || this.modelAlert;
+  }
+
+  modelNotice(key, { from, to }) {
+    const message = modelNoticeText(from, to);
+    if (this.memory[key]?.timeline?.some((row) => row.stage === 'model' && row.detail === message)) return;
+    this.recordStage(key, 'model', message, { ended: true });
+    this.note(message);
+  }
+
   silentWait(mem, now) {
     return (mem.cooldownUntil || 0) > now || (mem.blockedResetAt || 0) > now || SILENT_WAIT.test(mem.blockedReason || '');
   }
@@ -944,7 +982,7 @@ class Fixer extends EventEmitter {
   // that says where it stopped.
   checkStalls(now = Date.now()) {
     const { settings, apps } = this.getConfig();
-    let changed = false;
+    let changed = this.syncModelAlert(now);
     if (this.blockedReason && now - this.blockedSince >= STALL_MS && !this.factoryAlert) {
       this.factoryAlert = { id: digest(`factory-blocked:${this.blockedSince}`), kind: 'factory-blocked',
         request: `Factory cannot run: ${this.blockedReason}` };
@@ -959,7 +997,8 @@ class Fixer extends EventEmitter {
         if (mem.stall || mem.stallAlert) { delete mem.stall; delete mem.stallAlert; changed = true; }
         continue;
       }
-      const row = mem.timeline?.at(-1) || {};
+      // A model note is not a stage the ticket can be stuck in.
+      const row = mem.timeline?.findLast((entry) => entry.stage !== 'model') || {};
       const open = mem.timeline?.findLast((entry) => entry.endedAt == null);
       const signature = digest(JSON.stringify([ticket.state, row.stage, row.head, row.detail, row.startedAt,
         open?.progressAt, mem.pr, mem.checkpointHead, mem.reviewedSha, mem.reviewRepairStatus, mem.reviewRepairRounds,
@@ -1124,7 +1163,7 @@ class Fixer extends EventEmitter {
     const result = await this.runTrackedEngine(app, issue, {
       engineId, mode: 'draft', cwd: dir, customEngines: settings.customEngines,
       issue: issue.number, repo: app.repo, workDir: path.join(this.dataDir, 'runs'),
-      model: engineId === 'claude' ? (settings.plannerModel || 'opus') : (settings.codexPlannerModel || null),
+      model: engineId === 'claude' ? (settings.plannerModel || 'opus') : (settings.codexPlannerModel || null), modelRole: 'planner',
       effort: engineId === 'codex' ? 'high' : null,
     }, prompt, 'plan');
     if (!result.ok) return null;
@@ -2308,6 +2347,14 @@ class Fixer extends EventEmitter {
   }
 
   async invokeTrackedEngine(app, issue, engineOpts, prompt, stage, { head, spend, mem, history, key }) {
+    if (engineOpts.engineId === 'codex') {
+      // Covers reviews, reconciles and engine switches, which name no model.
+      const settings = this.getConfig().settings;
+      const modelRole = engineOpts.modelRole || (labels.sizeOf(issue.labels) === 'small' ? 'small' : 'normal');
+      engineOpts = { ...engineOpts, modelRole, codexModels: this.codexModels,
+        model: engineOpts.model || settings[ROLE_SETTINGS[modelRole]] || null,
+        effort: engineOpts.effort || settings.codexEffort || 'medium' };
+    }
     const context = { ticket: ticketFingerprint(issue), engine: engineOpts.engineId };
     // A changed ticket or engine is a meaningful new attempt. Do not make a
     // historical fingerprint (or session) poison it.
@@ -2352,7 +2399,14 @@ class Fixer extends EventEmitter {
     this.workerActivity(job);
     this.providerUsage.observe(engineOpts.engineId, res.quotaWindows);
     const error = res.stderr || res.error || res.text;
-    const recorded = this.ledger.record({ repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, engine: engineOpts.engineId, model: engineOpts.model, usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : failureKind(error), durationMs: res.durationMs });
+    const row = { repo: app.repo, issue: issue.number, stage, attempt: (history.stageAttempts[stage] || 0) + 1, workerId: engineOpts.workerId, repairOf: engineOpts.repairOf, ciRepair: engineOpts.ciRepair, engine: engineOpts.engineId };
+    for (const failed of res.rejected || []) {
+      this.ledger.record({ ...row, model: failed.model, effort: failed.effort, usage: failed.usage, outcome: 'failed', reason: 'model-unavailable', durationMs: failed.durationMs });
+    }
+    const recorded = this.ledger.record({ ...row, model: res.model || engineOpts.model,
+      effort: res.effort || (engineOpts.engineId === 'claude' ? 'default' : engineOpts.engineId === 'codex' ? engineOpts.effort : null),
+      usage: res.usage, outcome: res.ok ? 'success' : 'failed', reason: res.ok ? null : res.modelUnavailable ? 'model-unavailable' : failureKind(error), durationMs: res.durationMs });
+    if (res.fallback && !res.modelUnavailable) this.modelNotice(key, res.fallback);
     const unpaid = !this.ledger.ticket(app.repo, issue.number).paidRuns.includes(recorded);
     if (unpaid) {
       if (engineOpts.ciRepairSha && stage === 'fix') {
@@ -2360,6 +2414,15 @@ class Fixer extends EventEmitter {
       }
       if (spend.extra) this.remember(app.repo, issue.number, { extraReviewHeads: this.memory[key].extraReviewHeads.filter((sha) => sha !== head) });
       if (engineOpts.repairReview) this.remember(app.repo, issue.number, { repairReviewStartedHead: null });
+    }
+    if (res.modelUnavailable) {
+      // Not the ticket's fault: no attempt, no failure fingerprint, one alert.
+      if (this.syncModelAlert()) this.emit('change');
+      const reason = 'No listed Codex model works. Factory resumes when the model list or setting changes.';
+      this.remember(app.repo, issue.number, { cooldownUntil: Date.now() + 5 * 60 * 1000, blockedReason: reason, blockedEngine: engineOpts.engineId });
+      const deferred = new ProviderDeferred(reason);
+      deferred.engineId = engineOpts.engineId;
+      throw deferred;
     }
     if (recorded.reason === 'rate-limited') {
       setProviderCooldown(this.dataDir, engineOpts.engineId, quotaResetAt(error));
@@ -3322,6 +3385,13 @@ class Fixer extends EventEmitter {
     this.timer = null;
   }
 
+  // Tickets Factory gave up on, for the per-model figures.
+  failedTickets() {
+    return new Set(Object.entries(this.memory)
+      .filter(([, mem]) => !mem.outcomeRecorded && mem.actionRequired?.kind === 'repair-exhausted')
+      .map(([key]) => key));
+  }
+
   state() {
     const usage = {};
     for (const app of this.getConfig().apps) if (app.repo) {
@@ -3336,7 +3406,8 @@ class Fixer extends EventEmitter {
       const cooldown = providerCooldown(this.dataDir, engine.id);
       if (!cooldown.ok) cooldowns[engine.id] = cooldown.until;
     }
-    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, ciStatus: this.ciStatus, workerFull: this.jobs.size >= this.parallel(), updateHeld: this.updateHeld(), current: this.current, jobs: [...this.jobs.values()], processingTicket: this.processingTicket, lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory, factoryAlert: this.factoryAlert } };
+    return { fixer: { providers: Object.fromEntries(PROVIDERS.map((id) => [id, { windows: this.providerUsage.status(id), output: this.providerUsage.output(id) }])), cooldowns, ciStatus: this.ciStatus, workerFull: this.jobs.size >= this.parallel(), updateHeld: this.updateHeld(), current: this.current, jobs: [...this.jobs.values()], processingTicket: this.processingTicket, lastError: this.lastError, log: this.log.slice(-200), usage, memory: this.memory, factoryAlert: this.alert,
+      codex: this.codexModels.describe(this.getConfig().settings), modelSummary: this.ledger.modelSummary({ failed: this.failedTickets() }) } };
   }
 }
 

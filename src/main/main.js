@@ -19,6 +19,7 @@ const log = require('./log');
 log.setup(app);
 
 const { clearStaleLock } = require('./singleton');
+const { shared: codexModels } = require('./codexModels');
 console.log(`Single-instance check: ${clearStaleLock(app.getPath('userData'))}`);
 
 const signedUpdates = product.supportsSelfUpdate && app.isPackaged && process.platform === 'darwin';
@@ -248,6 +249,7 @@ function registerIpc() {
   ipcMain.handle('settings:set', (_e, key, value) => {
     if (!(key in config.DEFAULT_SETTINGS)) return;
     cfg.settings[key] = value;
+    codexModels.noteChoice(cfg.settings, key);
     cfg = config.normalize(cfg);
     saveConfig();
     if (key === 'openAtLogin') applyOpenAtLogin();

@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { factory } from '@/lib/factory';
 import { diagnoseFactory, type FactoryRoute, type HealthAction } from '@/lib/factory-health';
-import type { FactoryState } from '@/lib/types';
+import type { FactoryState, ModelSummary } from '@/lib/types';
 
 const GROUPS = [
   ['needs', 'Needs you'],
@@ -22,6 +22,37 @@ function NextAction({ action, navigate }: { action?: HealthAction; navigate: (ro
     return <CallButton variant="outline" callKey={action.url} call={() => factory().openUrl(action.url)}>{action.label}</CallButton>;
   }
   return <Button variant="outline" size="sm" onClick={() => navigate(action.target)}>{action.label}</Button>;
+}
+
+const percent = (value: number | null) => value == null ? '–' : `${Math.round(value * 100)}%`;
+
+function ModelSummaryTable({ rows }: { rows?: ModelSummary[] }) {
+  if (!rows?.length) return null;
+  return (
+    <section aria-labelledby="health-models" className="space-y-2">
+      <h2 id="health-models" className="text-sm font-semibold">Models</h2>
+      <div className="overflow-x-auto rounded-lg border bg-card">
+        <table className="w-full text-left text-xs">
+          <thead className="text-muted-foreground">
+            <tr>{['Model', 'Runs', 'Finished tickets', 'Merged first try', 'Repair rounds', 'Output tokens'].map((name) => <th key={name} className="px-3 py-2 font-medium">{name}</th>)}</tr>
+          </thead>
+          <tbody className="divide-y">
+            {rows.map((row) => (
+              <tr key={`${row.engine}:${row.model}`}>
+                <td className="px-3 py-2 font-mono">{row.model}</td>
+                <td className="px-3 py-2">{row.runs}</td>
+                <td className="px-3 py-2">{row.tickets}</td>
+                <td className="px-3 py-2">{percent(row.mergedFirstTry)}</td>
+                <td className="px-3 py-2">{row.averageRepairs == null ? '–' : row.averageRepairs.toFixed(1)}</td>
+                <td className="px-3 py-2">{row.outputTokens.toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-xs text-muted-foreground">A ticket counts for the model that first implemented it, once it merges or Factory stops repairing it.</p>
+    </section>
+  );
 }
 
 export function FactoryHealthView({ state, refresh, navigate }: {
@@ -61,6 +92,7 @@ export function FactoryHealthView({ state, refresh, navigate }: {
               </EmptyHeader>
             </Empty>
           ))}
+          <ModelSummaryTable rows={state.fixer?.modelSummary} />
           {GROUPS.map(([group, label]) => {
             const rows = items.filter((item) => item.group === group);
             if (!rows.length) return null;

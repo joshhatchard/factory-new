@@ -9,6 +9,10 @@ const { FactoryReports } = require('../src/main/factoryReports');
 const labels = require('../src/main/labels');
 const { tmpdir, makeRepos, sh } = require('./helpers');
 const { UsageLedger, setProviderCooldown } = require('../src/main/efficiency');
+const { CodexModels } = require('../src/main/codexModels');
+const { runEngine } = require('../src/main/engineRunner');
+// Never read this Mac's real Codex model list.
+process.env.CODEX_HOME = path.join(__dirname, 'no-codex-home');
 
 const queuedIssue = (number, body) => ({ number, title: `Ticket ${number}`, body, labels: [{ name: labels.STATES.approved }] });
 
@@ -2880,4 +2884,70 @@ test('section blockers still get the whole-PR pass, so the repair review builds 
   assert.match(prompts[2], /Recorded blockers/);
   assert.match(result.reviewOutcome, /removes saved data[\s\S]+loses the selection/);
   assert.equal(result.reviewMinors.length, 1);
+});
+
+// Runs the real engine runner against a fake Codex CLI and model list.
+function codexSetup(refuse) {
+  const dir = tmpdir('factory-codex-home-');
+  fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify({ models: ['gpt-6.3-astra', 'gpt-6.2-sol'].map((slug, priority) => (
+    { slug, priority, visibility: 'list', supported_in_api: true, supported_reasoning_levels: [{ effort: 'medium' }] })) }));
+  const s = setup();
+  const commands = [];
+  s.cfg.settings.defaultEngine = 'codex';
+  s.fixer.installed = async () => ({ codex: true });
+  s.fixer.codexModels = s.fixer.providerUsage.codexModels = new CodexModels({ home: dir });
+  s.fixer.runEngineFn = (o) => runEngine({ ...o, runner: async (command, opts) => {
+    const model = command.match(/--model=(\S+)/)[1];
+    commands.push(model);
+    if (refuse.includes(model)) return { code: 1, stdout: '', stderr: `The '${model}' model is not supported when using Codex with a ChatGPT account.` };
+    if (o.mode === 'fix') fs.writeFileSync(path.join(opts.cwd, 'change.txt'), 'changed');
+    return { code: 0, stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }), stderr: '' };
+  } });
+  return { ...s, commands };
+}
+
+test('a refused Codex model is replaced without consuming an attempt or counting as no progress', async () => {
+  const s = codexSetup(['gpt-6.3-astra']);
+  await s.fixer.tick();
+  const history = s.fixer.ledger.ticket('josh/app', 7);
+  assert.deepEqual(s.commands, ['gpt-6.3-astra', 'gpt-6.2-sol']);
+  assert.equal(history.paidAttempts, 1);
+  assert.deepEqual(history.runs.map((r) => [r.stage, r.engine, r.model, r.effort, r.outcome]), [
+    ['fix', 'codex', 'gpt-6.3-astra', 'medium', 'failed'], ['fix', 'codex', 'gpt-6.2-sol', 'medium', 'success'],
+  ]);
+  const mem = s.fixer.memory['josh/app#7'];
+  assert.ok(mem.pr);
+  assert.ok(!mem.noProgress);
+  assert.deepEqual(mem.timeline.filter((row) => row.stage === 'model').map((row) => row.detail),
+    ['Model gpt-6.3-astra is no longer available, using gpt-6.2-sol']);
+  assert.equal(s.fixer.state().fixer.codex.notices.length, 1);
+});
+
+test('when no Codex model works there is one Factory alert and no retry loop', async () => {
+  const s = codexSetup(['gpt-6.3-astra', 'gpt-6.2-sol']);
+  await s.fixer.tick();
+  const alert = s.fixer.state().fixer.factoryAlert;
+  assert.match(alert.request, /^Factory cannot run: no listed Codex model works/);
+  s.fixer.unblocked(); // GitHub being reachable must not clear it
+  s.fixer.memory['josh/app#7'].cooldownUntil = 0;
+  await s.fixer.tick();
+  s.fixer.checkStalls(Date.now() + 60 * 60 * 1000);
+  assert.equal(s.fixer.alert.id, alert.id);
+  assert.equal(s.commands.length, 2);
+  const mem = s.fixer.memory['josh/app#7'];
+  assert.equal(s.fixer.ledger.ticket('josh/app', 7).paidAttempts, 0);
+  assert.ok(!mem.noProgress && !mem.failureFingerprints && !mem.actionRequired && !mem.stallAlert);
+  const outage = s.fixer.modelOutageFile;
+  assert.ok(fs.existsSync(outage));
+  s.fixer.codexModels.succeeded();
+  s.fixer.checkStalls();
+  assert.equal(s.fixer.alert, null);
+  assert.ok(!fs.existsSync(outage));
+});
+
+test('Claude ledger rows carry the reported model and effort', async () => {
+  const s = setup({ engine: (o) => { fs.writeFileSync(path.join(o.cwd, 'm.txt'), '1'); return { ok: true, text: '', model: 'claude-actual', effort: 'default' }; } });
+  await s.fixer.tick();
+  const [row] = s.fixer.ledger.ticket('josh/app', 7).runs;
+  assert.deepEqual([row.stage, row.engine, row.model, row.effort], ['fix', 'claude', 'claude-actual', 'default']);
 });

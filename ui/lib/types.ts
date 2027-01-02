@@ -58,6 +58,7 @@ export interface Settings {
   codexNormalModel: string;
   codexPlannerModel: string;
   codexEffort: 'low' | 'medium' | 'high' | 'xhigh';
+  codexPinSeen: Record<string, string | null>;
   ticketOutputBudget: number;
   ticketAttemptLimit: number;
   usageReservePercent: number;
@@ -107,7 +108,7 @@ export interface CiStatus {
 }
 
 export interface TimelineStage {
-  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'completed' | 'cancelled';
+  stage: 'queued' | 'coding' | 'local-checks' | 'publishing' | 'pushing' | 'pr-opening' | 'pr' | 'ci' | 'review' | 'repair' | 'model' | 'completed' | 'cancelled';
   local?: boolean;
   detail: string;
   startedAt: number;
@@ -207,6 +208,25 @@ export interface UpdaterHealth {
   jobsDraining?: boolean;
 }
 
+export interface CodexState {
+  known: boolean;
+  models: string[];
+  best: string | null;
+  notices: { from: string; to: string; message: string }[];
+  newer: { key: 'codexFastModel' | 'codexNormalModel' | 'codexPlannerModel'; from: string; to: string }[];
+  unavailable: boolean;
+}
+
+export interface ModelSummary {
+  engine: string;
+  model: string;
+  runs: number;
+  tickets: number;
+  mergedFirstTry: number | null;
+  averageRepairs: number | null;
+  outputTokens: number;
+}
+
 export interface FactoryState {
   apps: AppInfo[];
   selectedAppId: string | null;
@@ -232,5 +252,7 @@ export interface FactoryState {
     providers?: ProviderUsage;
     memory: Record<string, Memory>;
     factoryAlert?: { request: string } | null;
+    codex?: CodexState;
+    modelSummary?: ModelSummary[];
   };
 }

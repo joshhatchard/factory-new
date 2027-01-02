@@ -39,7 +39,7 @@ function setup(ctx) {
   });
   fixer.on('change', broadcast);
   fixer.on('change', () => {
-    if (!fixer.choosing && !ctx.isQuitting()) alerts.poll(getConfig().apps, fixer.memory, fixer.factoryAlert);
+    if (!fixer.choosing && !ctx.isQuitting()) alerts.poll(getConfig().apps, fixer.memory, fixer.alert);
   });
   fixer.on('log', (entry) => ctx.send('fixer:log', entry));
   fixer.on('merged', ({ app }) => {
@@ -100,7 +100,7 @@ function setup(ctx) {
     },
     state: () => fixer.state(),
     onSettings: (key) => {
-      if (['autoMerge', 'fixerPaused'].includes(key)) fixer.tick().catch(() => {});
+      if (['autoMerge', 'fixerPaused'].includes(key) || /^codex\w+Model$/.test(key)) fixer.tick().catch(() => {});
     },
   };
 }

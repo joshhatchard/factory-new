@@ -251,6 +251,10 @@ export function diagnoseFactory(state: FactoryState, now: number) {
   if (updater) items.push({ id: 'updater', subject: 'Factory updater', ...updater });
   const blocked = state.fixer?.factoryAlert;
   if (blocked) items.push({ id: 'factory', subject: 'Factory', group: 'needs', reason: blocked.request });
+  for (const { from, to, message } of state.fixer?.codex?.notices || []) {
+    items.push({ id: `codex:${from}>${to}`, subject: 'Codex model', group: 'healthy', reason: message,
+      action: navigate({ tab: 'settings' }, 'Open settings') });
+  }
   for (const app of state.apps) {
     if (!app.repo) continue;
     const source = state.tickets?.[app.id];

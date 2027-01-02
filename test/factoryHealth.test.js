@@ -116,3 +116,11 @@ test('a recorded action hold is the diagnosis, with its reason and PR link', asy
   assert.equal(held.reason, 'This change affects deployment controls.');
   assert.equal(held.action.kind, 'pull');
 });
+
+test('a replaced Codex model is shown with a way to Settings', async () => {
+  const message = 'Model gpt-5.6-terra is no longer available, using gpt-6.3-astra';
+  const result = await read({ ...base, updater: { health: healthy },
+    fixer: { ...base.fixer, codex: { notices: [{ from: 'gpt-5.6-terra', to: 'gpt-6.3-astra', message }] } } });
+  assert.equal(result.items[0].reason, message);
+  assert.deepEqual(result.items[0].action.target, { tab: 'settings' });
+});

@@ -19,7 +19,7 @@ export function SettingsView({ state, engines, onCheckEngines, usageLimitsReques
   const sections: { id: string; title: string; body: ReactNode }[] = [
     { id: 'automation', title: 'Automation', body: <Automation settings={settings} /> },
     { id: 'engines', title: 'Engines', body: <EngineSettings settings={settings} apps={state.apps} engines={engines} onCheckAgain={onCheckEngines} /> },
-    { id: 'models', title: 'Models and speed', body: <Models settings={settings} /> },
+    { id: 'models', title: 'Models and speed', body: <Models settings={settings} codex={state.fixer?.codex} /> },
     { id: 'limits', title: 'Usage limits', body: <Limits settings={settings} engines={engines} providers={state.fixer?.providers} /> },
     { id: 'feedback', title: 'Feedback', body: <FeedbackSettings state={state} /> },
     { id: 'general', title: 'General', body: <General state={state} /> },

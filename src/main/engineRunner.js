@@ -6,6 +6,7 @@ const { run } = require('./shell');
 const engines = require('./engines');
 const { quotaWindow } = require('./providerUsage');
 const { parseUsage } = require('./efficiency');
+const codexModels = require('./codexModels');
 
 function tempFile(dir, name, content) {
   fs.mkdirSync(dir, { recursive: true });
@@ -15,8 +16,46 @@ function tempFile(dir, name, content) {
 }
 
 // opts: {engineId, mode, prompt, cwd, screenshot, addDirs, customEngines, issue, repo,
-//        onLine, onActivity, timeoutMs, workDir, runner}
+//        onLine, onActivity, timeoutMs, workDir, runner, model, effort, modelRole}
+// Replies carry the model and effort actually passed to the CLI.
 async function runEngine(opts) {
+  if (opts.engineId !== 'codex') {
+    const res = await runOnce(opts);
+    const claude = opts.engineId === 'claude';
+    return { ...res, model: claude ? res.usage?.model || opts.model || null : null, effort: claude ? 'default' : null };
+  }
+  const catalog = opts.codexModels || codexModels.shared;
+  const request = { model: opts.model, role: opts.modelRole, effort: opts.effort };
+  const attempt = async (pick) => ({
+    ...await runOnce({ ...opts, model: pick.model, effort: pick.effort }),
+    model: pick.model, effort: pick.effort, fallback: pick.fallback,
+  });
+  const noModel = { ok: false, code: -1, text: '', stderr: '', error: 'No listed Codex model is available', model: null, effort: null, durationMs: 0, modelUnavailable: true };
+  let pick = catalog.resolve(request);
+  if (pick.unavailable) return noModel;
+  let res = await attempt(pick);
+  if (res.ok) catalog.succeeded();
+  if (!res.modelError) return res;
+  // The list was out of date: drop this model and try the next best, once.
+  catalog.reject(pick.model);
+  catalog.refresh();
+  const next = catalog.resolve(request);
+  if (next.unavailable || !next.model || next.model === pick.model) {
+    catalog.stop();
+    return { ...res, modelUnavailable: true };
+  }
+  const rejected = [res];
+  res = await attempt(next);
+  if (res.modelError) {
+    catalog.reject(next.model);
+    catalog.stop();
+    return { ...res, rejected, modelUnavailable: true };
+  }
+  if (res.ok) catalog.succeeded();
+  return { ...res, rejected, fallback: { from: pick.model, to: next.model } };
+}
+
+async function runOnce(opts) {
   const startedAt = Date.now();
   const observed = [];
   const parent = opts.workDir || os.tmpdir();
@@ -58,7 +97,10 @@ async function runEngine(opts) {
     }
     // Include stdout/stderr because some CLI versions emit the final JSON there
     // rather than through the line callback. This is parsed, never persisted raw.
-    return { ok: res.code === 0 && !decoded.failed, code: res.code, text, stderr: res.stderr || '', command: inv.command, usage: decoded.usage, quotaWindows: decoded.quotaWindows, durationMs: Date.now() - startedAt };
+    const ok = res.code === 0 && !decoded.failed;
+    // Never the reply text: an agent may legitimately discuss model errors.
+    const modelError = !ok && codexModels.isModelError(`${decoded.errors.join('\n')}\n${res.stderr || ''}`);
+    return { ok, code: res.code, text, stderr: res.stderr || decoded.errors.join('\n'), command: inv.command, usage: decoded.usage, quotaWindows: decoded.quotaWindows, durationMs: Date.now() - startedAt, modelError };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
@@ -70,6 +112,9 @@ function parseEngineOutput(engineId, raw) {
   let text = '';
   let claudeResult = false;
   let failed = false;
+  const errors = [];
+  let model = null;
+  const modelOutput = new Map();
   for (const line of String(raw || '').split('\n')) {
     let event; try { event = JSON.parse(line); } catch { continue; }
     if (engineId === 'claude') {
@@ -87,8 +132,12 @@ function parseEngineOutput(engineId, raw) {
         text = event.result || event.errors?.join('\n') || text;
         usage = parseUsage(line);
       } else if (!claudeResult) text ||= contentText(event.message?.content);
+      // The main conversation's model, not a subagent's or a side call's.
+      const named = event.type === 'system' ? event.model : event.parent_tool_use_id ? null : event.message?.model;
+      if (named && named !== '<synthetic>') model = named;
       const models = event.modelUsage || {};
-      for (const value of Object.values(models)) {
+      for (const [name, value] of Object.entries(models)) {
+        modelOutput.set(name, value.outputTokens ?? value.output_tokens ?? 0);
         usage.inputTokens ??= value.inputTokens ?? value.input_tokens ?? null;
         usage.outputTokens ??= value.outputTokens ?? value.output_tokens ?? null;
         usage.cacheReadTokens ??= value.cacheReadInputTokens ?? value.cache_read_input_tokens ?? null;
@@ -96,6 +145,10 @@ function parseEngineOutput(engineId, raw) {
       }
     }
     if (engineId === 'codex') {
+      if (event.type === 'error' || event.type === 'turn.failed') {
+        const message = event.message || event.error?.message;
+        if (message) errors.push(String(message));
+      }
       if (event.type === 'thread.started') usage.sessionId ||= event.thread_id || null;
       if (event.type === 'item.completed' && event.item?.type === 'agent_message') text ||= event.item?.text || contentText(event.item?.content) || '';
       if (event.type === 'turn.completed') {
@@ -106,7 +159,8 @@ function parseEngineOutput(engineId, raw) {
       }
     }
   }
-  return { text, usage, failed, quotaWindows: [...quotaWindows.values()] };
+  if (engineId === 'claude') usage.model = model || [...modelOutput].sort((a, b) => b[1] - a[1])[0]?.[0] || usage.model;
+  return { text, usage, failed, errors, quotaWindows: [...quotaWindows.values()] };
 }
 
 function contentText(content) {
