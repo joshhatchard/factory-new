@@ -194,7 +194,7 @@ export type ProviderUsage = Record<string, {
 }>;
 
 export interface UpdaterHealth {
-  phase: 'unavailable' | 'off' | 'unchecked' | 'checking' | 'current' | 'available' | 'preparing' | 'staged'
+  phase: 'unavailable' | 'off' | 'unchecked' | 'bootstrap-required' | 'checking' | 'current' | 'available' | 'preparing' | 'staged'
     | 'ci' | 'drain-retry' | 'changed' | 'installing' | 'failed';
   installed?: string | null;
   checkedAt?: number | null;

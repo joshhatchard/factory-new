@@ -235,7 +235,7 @@ function updateSource(route, {
       // A build copied in by hand has no stamp: that is an unknown revision, not a file access problem.
       const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8').catch((err) => {
         if (err.code !== 'ENOENT') throw err;
-        return '';
+        throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'missing-stamp' });
       })).trim();
       if (!SHA.test(installed)) {
         throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'unknown-revision' });
@@ -450,7 +450,10 @@ function setup(ctx, {
       status('Restarting Factory to install the verified update.', false, 'installing');
       ctx.app.quit();
     } catch (err) {
-      if (err instanceof UpdateCiPending) {
+      if (step === 'installed-build' && route === 'local' && err.reason === 'missing-stamp') {
+        installed = null;
+        status('The local build stamp is missing. Run the signed bootstrap to enable updates.', true, 'bootstrap-required');
+      } else if (err instanceof UpdateCiPending) {
         checkedAt = Date.now();
         status(`${err.message} Factory checks again automatically.`, false, 'ci');
       } else {

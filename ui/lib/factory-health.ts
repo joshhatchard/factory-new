@@ -91,6 +91,9 @@ function updaterDiagnosis(state: FactoryState): Diagnosis | null {
     };
   }
   switch (phase) {
+    case 'bootstrap-required': return {
+      group: 'needs', reason: 'The local build stamp is missing. Run the signed bootstrap to enable updates.',
+    };
     case 'current': return null;
     case 'off': return { group: 'healthy', reason: 'Automatic updates are off.' };
     case 'unavailable': return { group: 'healthy', reason: 'Automatic updates are unavailable for this build.' };
