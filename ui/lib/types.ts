@@ -194,7 +194,7 @@ export type ProviderUsage = Record<string, {
 }>;
 
 export interface UpdaterHealth {
-  phase: 'unavailable' | 'off' | 'unchecked' | 'checking' | 'current' | 'available' | 'preparing' | 'staged'
+  phase: 'unavailable' | 'off' | 'unchecked' | 'bootstrap-required' | 'checking' | 'current' | 'available' | 'preparing' | 'staged'
     | 'ci' | 'drain-retry' | 'changed' | 'installing' | 'failed';
   installed?: string | null;
   checkedAt?: number | null;
@@ -202,6 +202,8 @@ export interface UpdaterHealth {
   failure?: {
     step: 'installed-build' | 'check' | 'stage' | 'handoff' | 'install';
     code: 'step-failed' | 'handoff-pending' | 'install-blocked';
+    route?: 'local' | 'release';
+    cause?: string;
     at?: number;
   } | null;
   managedAppIds?: string[];

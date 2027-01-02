@@ -118,15 +118,20 @@ async function build(revision, root) {
 
 class UpdateStepError extends Error {}
 
+// A fixed-shape error identifier, safe to show and to put in a report.
+function errorReason(err) {
+  const { code, signal } = err.cause ?? err;
+  return Number.isInteger(code) ? `exit ${code}`
+    : /^[A-Z][A-Z0-9_]{1,24}$/.test(code ?? '') ? code
+    : /^SIG[A-Z0-9]+$/.test(signal ?? '') ? signal : null;
+}
+
 async function updateStep(label, action) {
   try {
     return await action();
   } catch (err) {
     if (err instanceof UpdateStepError) throw err;
-    const { code, signal } = err.cause ?? err;
-    const reason = Number.isInteger(code) ? `exit ${code}`
-      : /^[A-Z][A-Z0-9_]{1,24}$/.test(code ?? '') ? code
-      : /^SIG[A-Z0-9]+$/.test(signal ?? '') ? signal : null;
+    const reason = errorReason(err);
     throw new UpdateStepError(`${label} failed${reason ? ` (${reason})` : ''}.`);
   }
 }
@@ -230,9 +235,11 @@ function updateSource(route, {
       // A build copied in by hand has no stamp: that is an unknown revision, not a file access problem.
       const installed = (await fs.readFile(path.join(destination, STAMP), 'utf8').catch((err) => {
         if (err.code !== 'ENOENT') throw err;
-        return '';
+        throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'missing-stamp' });
       })).trim();
-      if (!SHA.test(installed)) throw new Error('Installed revision is unknown. Run the signed bootstrap.');
+      if (!SHA.test(installed)) {
+        throw Object.assign(new Error('Installed revision is unknown. Run the signed bootstrap.'), { reason: 'unknown-revision' });
+      }
       return installed;
     },
     async find(installed) {
@@ -363,6 +370,7 @@ function setup(ctx, {
     let previous;
     let staging = false;
     const failures = [];
+    let evidence = {};
     try {
       if (await exists(marker)) throw new Error('An update handoff needs attention. See the self-update guide.');
       step = 'installed-build';
@@ -442,10 +450,18 @@ function setup(ctx, {
       status('Restarting Factory to install the verified update.', false, 'installing');
       ctx.app.quit();
     } catch (err) {
-      if (err instanceof UpdateCiPending) {
+      if (step === 'installed-build' && route === 'local' && err.reason === 'missing-stamp') {
+        installed = null;
+        status('The local build stamp is missing. Run the signed bootstrap to enable updates.', true, 'bootstrap-required');
+      } else if (err instanceof UpdateCiPending) {
         checkedAt = Date.now();
         status(`${err.message} Factory checks again automatically.`, false, 'ci');
       } else {
+        // The step alone does not say why the installed build could not be read.
+        if (step === 'installed-build') {
+          const cause = err.reason ?? errorReason(err);
+          evidence = { route, ...(cause ? { cause } : {}) };
+        }
         failures.push(err.code ? 'Update could not access its files. Check macOS permissions and the self-update guide.' : err.message);
       }
     } finally {
@@ -469,7 +485,7 @@ function setup(ctx, {
             stagingFailure = { revision, blocked, stagingFailures: count, message: summary, detail };
             await cleanup('Save update result', () => writeJson(receipt, stagingFailure), failures);
             status(`${summary} ${failures.join(' ')}`, true, 'failed', { step: 'stage', code: 'step-failed', at: Date.now() });
-          } else status(detail, true, 'failed', { step, code, at: Date.now() });
+          } else status(detail, true, 'failed', { step, code, ...evidence, at: Date.now() });
         }
       }
       running = false;

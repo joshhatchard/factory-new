@@ -163,4 +163,9 @@ test('updater reports require failed step evidence and match only the same app o
   issues.unshift({ number: -1, body: writes[0].body });
   assert.deepEqual((await reports.previewUpdater(owner, failure)).duplicate, first);
   assert.equal((await reports.previewUpdater(owner, { ...failure, failure: { ...failure.failure, step: 'check' } })).duplicate, null);
+  const caused = await reports.previewUpdater(owner, { ...failure, failure: { ...failure.failure, route: 'local', cause: 'EACCES' } });
+  assert.match(caused.body, /Update route: local\nCause: EACCES/);
+  assert.equal(caused.duplicate, null);
+  const unsafe = await reports.previewUpdater(owner, { ...failure, failure: { ...failure.failure, route: '/Users/alice', cause: '/Users/alice' } });
+  assert.doesNotMatch(unsafe.body, /alice|Update route|Cause/);
 });

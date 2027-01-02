@@ -362,6 +362,57 @@ test('updater records bounded failure evidence from the failed operation', async
   assert.doesNotMatch(JSON.stringify(health), /alice|abc/);
 });
 
+// #62, 2027-01-02: polling /Applications/Factory.app on this Mac
+// returned local / installed-build / step-failed / unknown-revision.
+// Contents/Resources existed, but factory-build-commit returned ENOENT.
+test('Factory regression 1: an unstamped local install needs bootstrap before checking for updates', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-bootstrap-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'Factory.app');
+  const stamp = path.join(destination, STAMP);
+  await fs.mkdir(path.dirname(stamp), { recursive: true });
+  const ctx = {
+    app: { isPackaged: true }, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, broadcast: () => {},
+  };
+  const seen = [];
+  const source = updateSource('local', { findRevision: async (sha) => { seen.push(sha); return null; } });
+  const updater = setup(ctx, { route: 'local', platform: 'darwin', destination, execPath: path.join(destination, EXECUTABLE), source });
+  await updater.onSettings('selfUpdate');
+  const { health, message } = updater.state().updater;
+  assert.equal(health.phase, 'bootstrap-required');
+  assert.equal(health.failure, null);
+  assert.match(message, /signed bootstrap/);
+  assert.deepEqual(seen, []);
+  await fs.writeFile(stamp, installed);
+  await updater.onSettings('selfUpdate');
+  assert.deepEqual(seen, [installed]);
+  assert.equal(updater.state().updater.health.phase, 'current');
+});
+
+test('an unreadable installed build records its route and cause', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-cause-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'Factory.app');
+  const ctx = {
+    app: { isPackaged: true }, dataDir: root, getConfig: () => ({ settings: { selfUpdate: true } }),
+    isQuitting: () => false, broadcast: () => {},
+  };
+  const failureFrom = async (source) => {
+    const updater = setup(ctx, { route: 'local', platform: 'darwin', destination, execPath: path.join(destination, EXECUTABLE), source });
+    await updater.onSettings('selfUpdate');
+    const { at, ...failure } = updater.state().updater.health.failure;
+    return failure;
+  };
+  await fs.mkdir(path.dirname(path.join(destination, STAMP)), { recursive: true });
+  await fs.writeFile(path.join(destination, STAMP), 'invalid');
+  const expected = { step: 'installed-build', code: 'step-failed', route: 'local' };
+  assert.deepEqual(await failureFrom(updateSource('local')), { ...expected, cause: 'unknown-revision' });
+  assert.deepEqual(await failureFrom({
+    installed: async () => { throw Object.assign(new Error('/Users/alice'), { code: 'EACCES' }); },
+  }), { ...expected, cause: 'EACCES' });
+});
+
 test('a missing build stamp asks for the signed bootstrap', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'factory-update-stamp-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
